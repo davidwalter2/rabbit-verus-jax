@@ -79,7 +79,6 @@ from .mcstat import (
     _bound_fold_deviation,
     build_mcstat_M,
     check_mcstat_moment_variance,
-    check_pd_convergence,
     compute_mcstat_bb_compensator,
     continuous_m_penalty,
     jackknife_weights,
@@ -103,6 +102,10 @@ from .param_models import (
 logger = logging.getLogger(__name__)
 
 RESTART_MIN_IMPROVEMENT = 1e-9
+
+
+class CurvatureError(RuntimeError):
+    """The floating-parameter curvature cannot define a postfit covariance."""
 
 
 def _default_options(**overrides: Any) -> SimpleNamespace:
@@ -1891,7 +1894,6 @@ class JaxFitter(ObservableUncertaintyMixin):
         self._jit_lin_split_meat_build: Optional[Callable[..., Any]] = None
         self._jit_lin_split_meat_chunk: Optional[Callable[..., Any]] = None
         self._jit_cho_inv: Optional[Callable[..., Any]] = None
-        self._jit_lu_inv: Optional[Callable[..., Any]] = None
         self._lin_pm_table_cached: Optional[tuple[Any, ...]] = None
         self._lin_pm_table_built: bool = False
         self._jit_bin_dgemm_hess_kernels: dict[tuple[Any, ...], tuple[Any, ...]] = {}
@@ -3531,10 +3533,9 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         if active.size > 0:
             b_act = 0.5 * (bread[np.ix_(active, active)] + bread[np.ix_(active, active)].T)
-            cov_act = None
-            cholesky_ok = False
-            lu_ok = False
-
+            if not np.isfinite(b_act).all() or not np.isfinite(g[active]).all():
+                self.status = 1
+                raise CurvatureError("Non-finite postfit gradient or curvature on floating parameters")
             if on_gpu and active.size >= 256:
                 if self._jit_cho_inv is None:
                     @jax.jit
@@ -3545,56 +3546,31 @@ class JaxFitter(ObservableUncertaintyMixin):
                         return 0.5 * (inv_m + inv_m.T)
 
                     self._jit_cho_inv = _cho_inv
-                if self._jit_lu_inv is None:
-                    self._jit_lu_inv = jax.jit(lambda A: 0.5 * (jnp.linalg.inv(A) + jnp.linalg.inv(A).T))
-
-                b_j = jnp.asarray(b_act, dtype=self.dtype)
                 try:
-                    c_j = self._jit_cho_inv(b_j)
-                    c_np = np.asarray(c_j, dtype=np.float64)
-                    if np.all(np.isfinite(c_np)):
-                        cholesky_ok = True
-                        cov_act = c_np
-                        cov_act_j = c_j
-                except Exception:
-                    cholesky_ok = False
-
-                if not cholesky_ok:
-                    try:
-                        c_j = self._jit_lu_inv(b_j)
-                        c_np = np.asarray(c_j, dtype=np.float64)
-                        if np.all(np.isfinite(c_np)):
-                            lu_ok = True
-                            cov_act = c_np
-                            cov_act_j = c_j
-                    except Exception:
-                        lu_ok = False
-            else:
+                    candidate = self._jit_cho_inv(jnp.asarray(b_act, dtype=self.dtype))
+                    cov_act = np.asarray(candidate, dtype=np.float64)
+                    if np.isfinite(cov_act).all():
+                        cov_act_j = candidate
+                except RuntimeError as exc:
+                    if not _is_oom_error(exc):
+                        raise
+                    logger.warning("GPU Cholesky ran out of memory, retrying Cholesky on CPU")
+            if cov_act_j is None:
+                # Also confirm a non-finite GPU factorization on CPU. A generic
+                # inverse or pseudoinverse can hide a saddle point or a flat direction.
+                import scipy.linalg as sl
                 try:
-                    import scipy.linalg as _sl
-
-                    c_fac = _sl.cho_factor(b_act, lower=True, check_finite=False)
-                    c_np = _sl.cho_solve(c_fac, np.eye(active.size, dtype=np.float64), check_finite=False)
-                    if np.all(np.isfinite(c_np)):
-                        cholesky_ok = True
-                        cov_act = 0.5 * (c_np + c_np.T)
-                except Exception:
-                    cholesky_ok = False
-
-                if not cholesky_ok:
-                    try:
-                        cov_act = np.linalg.inv(b_act)
-                        if np.all(np.isfinite(cov_act)):
-                            lu_ok = True
-                        else:
-                            cov_act = None
-                    except np.linalg.LinAlgError:
-                        lu_ok = False
-
-            inv_method = _vd.select_cov_inversion(True, cholesky_ok, lu_ok)
-            if inv_method == _vd.CovInversionMethod.PINV_FALLBACK or cov_act is None:
-                cov_act = np.linalg.pinv(b_act)
-            cov_act = 0.5 * (cov_act + cov_act.T)
+                    factor = sl.cho_factor(b_act, lower=True, check_finite=False)
+                    inverse = sl.cho_solve(factor, np.eye(active.size), check_finite=False)
+                except np.linalg.LinAlgError as exc:
+                    self.status = 1
+                    raise CurvatureError(
+                        f"Postfit curvature is not positive definite on {active.size} floating parameters"
+                    ) from exc
+                cov_act = 0.5 * (inverse + inverse.T)
+                if not np.isfinite(cov_act).all():
+                    self.status = 1
+                    raise CurvatureError("Non-finite inverse of the postfit curvature")
             cov_curv[np.ix_(active, active)] = cov_act
             g_act = g[active]
             if cov_act_j is not None:
@@ -3602,6 +3578,9 @@ class JaxFitter(ObservableUncertaintyMixin):
                 edm = float(0.5 * jnp.dot(g_j, cov_act_j @ g_j))
             else:
                 edm = float(0.5 * (g_act @ cov_act @ g_act))
+            if not np.isfinite(edm) or edm < 0:
+                self.status = 1
+                raise CurvatureError("Invalid EDM from the postfit curvature")
 
         def _sandwich_mul(c_act: np.ndarray, m_act: np.ndarray) -> np.ndarray:
             if on_gpu and c_act.shape[0] >= 256:
@@ -4137,7 +4116,7 @@ class JaxFitter(ObservableUncertaintyMixin):
                 self.edmval = 0.0
                 self.status = 0 if (bool(getattr(res, "success", False)) or grad_norm < 1e-6) else 1
             else:
-                self.status = 0 if (bool(getattr(res, "success", False)) or (np.isfinite(edm) and abs(edm) < 1e-5) or grad_norm < 1e-6) else 1
+                self.status = 0 if np.isfinite(edm) and 0.0 <= edm < 1e-5 else 1
         logger.info(
             f"[minimize] done: method={scipy_method}, nit={getattr(res, 'nit', -1)}, "
             f"nfev={getattr(res, 'nfev', -1)}, nhev={getattr(res, 'nhev', -1)}, "
