@@ -132,6 +132,8 @@ def test_linearized_and_bin_dgemm_exact_parity_vs_ad(
         pv = jnp.asarray(p)
         args = f._current_args()
 
+        assert f._use_loo and f._can_use_linearized_hvp()
+        assert f._can_use_bin_dgemm()
         # Linearized HVP vs exact AD
         hv_lin = f.loss_hessp(p, x)
         hv_ref = np.asarray(f._jit_hessp_only(xv, pv, *args), dtype=np.float64)
@@ -147,7 +149,7 @@ def test_linearized_and_bin_dgemm_exact_parity_vs_ad(
         M_ref = f._assemble_hessian_chunked(f._jit_hessp_meat_chunk, xv, args)
         assert np.max(np.abs(M_dg - M_ref)) < 1e-10
 
-        # Bin-DGEMM Fisher (debiased & full) vs exact AD
+        # Cached Fisher (debiased & full) vs exact AD
         for deb in (True, False):
             F_dg = f.fisher_curvature(x, debiased=deb)
             cfn = f._jit_hessp_fisher_deb_chunk if deb else f._jit_hessp_fisher_full_chunk

@@ -580,6 +580,7 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         self._loo_empty = None
         self._use_loo = False
+        self._has_shared_loo = False
         if self.mcStatDebias == "kfold" and getattr(indata, "norm_folds", None) is None:
             logger.warning("kfold requested without MC-stat folds. Debiasing is inactive.")
         if self.mcStatDebias == "kfold" and getattr(indata, "norm_folds", None) is not None:
@@ -642,6 +643,10 @@ class JaxFitter(ObservableUncertaintyMixin):
             )
             if self._use_loo:
                 _loo.prepare(self, indata, nf_np, sw2f_np, lk_host_raw, lk_f_np, min_ks, max_dev, fold_chunk_bins)
+                self._has_shared_loo = bool(self.mcstat_fold_optout_templates.any()
+                                            or self.mcstat_fold_shared_templates.any())
+                if self._n_folds == 2:
+                    self._jackknife_weights = jackknife_weights(2)
             elif min_ks > 0.0 and getattr(indata, "sumw2_folds", None) is not None:
                 opt_out = opt_out_low_kstat_fold_templates(
                     self._norm_dense_np[:nbf],
@@ -1421,6 +1426,16 @@ class JaxFitter(ObservableUncertaintyMixin):
             proc_zero_var_mask=self.bbstat.proc_zero_var_mask,
         )
 
+    def _profile_correction(self, u, mt, *, kfold, meat):
+        dref, vref = mt[5], mt[6]
+        if kfold and self._use_loo:
+            static_lite = self.bbstat.binByBinStatMode == "lite" and not self.bbstat.dynamic
+            total = self.bbstat.varbeta if static_lite else self.bbstat._indata_sumw2
+            return _loo.profile_correction(
+                u, dref, vref, jnp.sum(mt[4], axis=0), total[:self.nbins], static_lite
+            )
+        return compute_mcstat_bb_compensator(u, dref, vref, fold_debias=kfold, meat=meat)
+
     def _bb_model_variance_jax(self, norm_full: jax.Array) -> Optional[jax.Array]:
         if not self.bbstat.enabled:
             return None
@@ -1606,16 +1621,8 @@ class JaxFitter(ObservableUncertaintyMixin):
         # Exact BB-stat compensator matching upstream Fitter._compute_mcstat_bb_compensator
         if dref_j is not None and vref_j is not None and (kfold_active or meat or (use_kfold and self.mcStatDebias == "continuousM")):
             u = self._mcstat_bb_u(norm_full)
-            if u is not None and kfold_active and self._use_loo:
-                static_lite = self.bbstat.binByBinStatMode == "lite" and not self.bbstat.dynamic
-                total = self.bbstat.varbeta if static_lite else self.bbstat._indata_sumw2
-                data_and_bb = data_and_bb + _loo.profile_correction(
-                    u, dref_j, vref_j, jnp.sum(mt[4], axis=0), total[:self.nbins], static_lite
-                )
-            elif u is not None:
-                data_and_bb = data_and_bb + compute_mcstat_bb_compensator(
-                    u, dref_j, vref_j, fold_debias=kfold_active, meat=meat
-                )
+            if u is not None:
+                data_and_bb = data_and_bb + self._profile_correction(u, mt, kfold=kfold_active, meat=meat)
 
         # Gaussian constraint term on [ParamModel priors | systs]
         lc = _vk.gaussian_constraint_nll(x_phys, x0, self.cw)
@@ -1912,15 +1919,20 @@ class JaxFitter(ObservableUncertaintyMixin):
         """True when exact per-bin cached linearization applies (zero approximation)."""
         return bool(
             (not self.covarianceFit)
-            # The cached linearization and bin DGEMM assume two halves.
-            # Differentiate the actual replica objective by JVP instead.
-            and not self._use_loo
+            # With two folds the two rescaled halves are the delete-one replicas.
+            and (not self._use_loo or self._n_folds == 2)
             and self.systematic_type != "normal"
             and (self.allowNegativeParam or self.npoi == 0)
             and (not self._logk_is_sparse)
             and self._has_logk
             and (not self._regularizers)
         )
+
+    def _transform_fold_deviation(self, delta):
+        """Two-group or two-replica mask and bound, including their derivatives."""
+        if self._has_shared_loo:
+            delta = jnp.where(self._loo_shared, 0., delta)
+        return _bound_fold_deviation(delta, self.mcstat_fold_bound, mode=self.mcstat_fold_bound_form)
 
     def _eval_rnorm_pm(self, x_pm: jax.Array) -> jax.Array:
         rnorm = self.param_model.compute(x_pm, full=False)
@@ -1978,7 +1990,7 @@ class JaxFitter(ObservableUncertaintyMixin):
         kfold_on = bool(use_kfold and (not meat) and self.mcStatDebias == "kfold" and self._norm_folds_j is not None)
         k_folds = int(self._n_folds) if (kfold_on and self._n_folds is not None) else 0
         split_lk = bool(kfold_on and (self._logk_folds_j is not None))
-        use_fold_bound = bool(split_lk and log_normal and self.mcstat_fold_bound > 0.0)
+        use_fold_bound = bool(split_lk and log_normal and (self.mcstat_fold_bound > 0.0 or self._has_shared_loo))
         if kfold_on:
             assert self._jackknife_weights is not None
             w_full, w_A, w_B = self._jackknife_weights
@@ -2036,9 +2048,7 @@ class JaxFitter(ObservableUncertaintyMixin):
                 if comp_on:
                     u = self._mcstat_bb_u(y_in)
                     if u is not None:
-                        val = val + compute_mcstat_bb_compensator(
-                            u, dref_j, vref_j, fold_debias=kfold_on, meat=meat
-                        )
+                        val = val + self._profile_correction(u, mt, kfold=kfold_on, meat=meat)
                 return val
 
             g_full, W_full = self._bin_grad_and_hess_y(_phi_full, y_full)
@@ -2049,10 +2059,10 @@ class JaxFitter(ObservableUncertaintyMixin):
                     z_f_raw = self._logk_folds_matvec(lk_f, mta)
                     if use_fold_bound:
                         u_fb = z_f_raw - z_full[None, :, :]
-                        fb_val = _bound_fold_deviation(u_fb, self.mcstat_fold_bound, mode=self.mcstat_fold_bound_form)
+                        fb_val = self._transform_fold_deviation(u_fb)
                         z_f_eff = z_full[None, :, :] + fb_val
                         _fb_sum = lambda s: jnp.sum(
-                            _bound_fold_deviation(s, self.mcstat_fold_bound, mode=self.mcstat_fold_bound_form)
+                            self._transform_fold_deviation(s)
                         )
                         d1_fb = jax.grad(_fb_sum)(u_fb)
                         d2_fb = jax.grad(lambda s: jnp.sum(jax.grad(_fb_sum)(s)))(u_fb)
@@ -2333,7 +2343,7 @@ class JaxFitter(ObservableUncertaintyMixin):
         fold_active = bool(self.mcStatDebias == "kfold" and self._norm_folds_j is not None)
         k_folds = int(self._n_folds) if (fold_active and self._n_folds is not None) else 0
         split_lk = bool(fold_active and (self._logk_folds_j is not None))
-        use_fold_bound = bool(split_lk and log_normal and self.mcstat_fold_bound > 0.0)
+        use_fold_bound = bool(split_lk and log_normal and (self.mcstat_fold_bound > 0.0 or self._has_shared_loo))
         marg_on = bool(self._mcstat_bb_comp_active and not (debiased and fold_active))
         ext_terms = self.external_terms if debiased else self.external_terms_non_mcstat
         has_ext_or_reg = bool(ext_terms) or (self.regularizer is not None)
@@ -2378,11 +2388,9 @@ class JaxFitter(ObservableUncertaintyMixin):
                     z_f_raw = self._logk_folds_matvec(lk_f, mta)
                     if use_fold_bound:
                         u_fb = z_f_raw - z_full[None, :, :]
-                        z_f_eff = z_full[None, :, :] + _bound_fold_deviation(
-                            u_fb, self.mcstat_fold_bound, mode=self.mcstat_fold_bound_form
-                        )
+                        z_f_eff = z_full[None, :, :] + self._transform_fold_deviation(u_fb)
                         _fb_sum = lambda s: jnp.sum(
-                            _bound_fold_deviation(s, self.mcstat_fold_bound, mode=self.mcstat_fold_bound_form)
+                            self._transform_fold_deviation(s)
                         )
                         d1_fb = jax.grad(_fb_sum)(u_fb)
                     else:
@@ -2401,7 +2409,7 @@ class JaxFitter(ObservableUncertaintyMixin):
                     add_sc = 1.0 if split_lk else (1.0 / k_folds)
                     n0f_expz = nf
                     y_f = nf * rnorm[None, :, :] + add_sc * z_f_eff
-                nref = jnp.sum(jnp.sum(y_f, axis=-1), axis=0)
+                nref = nexp_full if self._use_loo else jnp.sum(jnp.sum(y_f, axis=-1), axis=0)
             else:
                 n0f_expz = jnp.zeros((1,), dtype=self.dtype)
                 y_f = jnp.zeros((1,), dtype=self.dtype)
@@ -2481,7 +2489,7 @@ class JaxFitter(ObservableUncertaintyMixin):
 
             dmta = dp_th if sym else jnp.concatenate([dp_th, d1_tail * dp_th], axis=0)
             has_marg = marg_on and (W_marg.ndim == 3)
-            need_zfull = (not fold_active) or (not split_lk) or use_fold_bound or has_marg
+            need_zfull = self._use_loo or (not fold_active) or (not split_lk) or use_fold_bound or has_marg
             dz_full = self._logk_matvec(lk_obs, dmta, full=False) if need_zfull else None
 
             u_zfull = jnp.zeros((self.nbins, self.nproc), dtype=self.dtype)
@@ -2508,7 +2516,11 @@ class JaxFitter(ObservableUncertaintyMixin):
 
                 dn_f = jnp.sum(dy_f, axis=-1)  # (k, nbins)
                 dn_sum = jnp.sum(dn_f, axis=0)  # (nbins,)
-                if debiased:
+                if self._use_loo:
+                    # The cached y_f are unscaled. At k=2 the replica
+                    # Jacobian is 2 J_f and the replica coefficient is -1/2.
+                    u_n_f = -2.0 * D[None, :] * dn_f if debiased else jnp.zeros_like(dn_f)
+                elif debiased:
                     coeff = k_folds / (k_folds - 1.0)
                     u_n_f = coeff * D[None, :] * (dn_sum[None, :] - dn_f)
                 else:
@@ -2530,11 +2542,12 @@ class JaxFitter(ObservableUncertaintyMixin):
                         u_zf_raw = u_zeff
                 else:
                     u_zfull = u_zfull + jnp.sum(u_zeff, axis=0)
-            else:
+            if not fold_active or self._use_loo:
                 assert dz_full is not None
                 if log_normal:
                     dy_full = y_full * (dz_full * clip_full) + n0_expz * dr
-                    u_n = D * jnp.sum(dy_full, axis=-1)
+                    full_weight = 2.0 if self._use_loo and debiased else 1.0
+                    u_n = full_weight * D * jnp.sum(dy_full, axis=-1)
                     u_zfull = u_zfull + y_full * u_n[:, None] * clip_full
                     u_r_tot = u_r_tot + n0_expz * u_n[:, None]
                 else:
@@ -2607,7 +2620,7 @@ class JaxFitter(ObservableUncertaintyMixin):
         nparams = self.nparams
         nsyst = self.nsyst
         split_lk = self._logk_folds_j is not None
-        use_fold_bound = bool(split_lk and self.mcstat_fold_bound > 0.0)
+        use_fold_bound = bool(split_lk and (self.mcstat_fold_bound > 0.0 or self._has_shared_loo))
 
         def _mta_tail(th: jax.Array) -> jax.Array:
             return _vk.rabbit_half_mthetaalpha(th)[nsyst:]
@@ -2636,11 +2649,9 @@ class JaxFitter(ObservableUncertaintyMixin):
                 if use_fold_bound:
                     z_full = self._logk_matvec(lk_obs, mta, full=False)
                     u_fb = z_f_raw - z_full[None, :, :]
-                    z_f_eff = z_full[None, :, :] + _bound_fold_deviation(
-                        u_fb, self.mcstat_fold_bound, mode=self.mcstat_fold_bound_form
-                    )
+                    z_f_eff = z_full[None, :, :] + self._transform_fold_deviation(u_fb)
                     _fb_sum = lambda s: jnp.sum(
-                        _bound_fold_deviation(s, self.mcstat_fold_bound, mode=self.mcstat_fold_bound_form)
+                        self._transform_fold_deviation(s)
                     )
                     d1_fb = jax.grad(_fb_sum)(u_fb)
                 else:
@@ -3235,7 +3246,9 @@ class JaxFitter(ObservableUncertaintyMixin):
         if self._can_use_linearized_hvp():
             build_j, chunk_j = self._get_linearized_fisher_kernels(debiased=debiased)
             cache = build_j(xv, *args)
-            if self._can_use_bin_dgemm(use_kfold=debiased, meat=False):
+            # The legacy Fisher DGEMM uses sum(J_f) for the full Jacobian.
+            # Split nonlinear variations require the independent full Jacobian.
+            if not self._use_loo and self._can_use_bin_dgemm(use_kfold=debiased, meat=False):
                 return self._assemble_fisher_bin_dgemm(cache, self._model_tensors(), debiased=debiased)
             return self._assemble_hessian_linearized_chunked(chunk_j, cache, self._model_tensors(), extra_factor=1.0)
         chunk_fn = self._jit_hessp_fisher_deb_chunk if debiased else self._jit_hessp_fisher_full_chunk

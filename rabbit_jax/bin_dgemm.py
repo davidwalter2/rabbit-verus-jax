@@ -1363,7 +1363,7 @@ def assemble_hessian_bin_dgemm(
         return jnp.asarray(h_np, dtype=fitter.dtype) if return_jax else h_np
 
     split_lk = bool(kfold_on and (fitter._logk_folds_j is not None))
-    use_fold_bound = bool(split_lk and fitter.mcstat_fold_bound > 0.0)
+    use_fold_bound = bool(split_lk and (fitter.mcstat_fold_bound > 0.0 or fitter._has_shared_loo))
     K = fitter.nsyst
     npr = fitter.nproc
 
@@ -2096,7 +2096,7 @@ def assemble_fisher_bin_dgemm(
     fold_active = bool(fitter.mcStatDebias == "kfold" and fitter._norm_folds_j is not None)
     k_folds = int(fitter._n_folds) if (fold_active and fitter._n_folds is not None) else 0
     split_lk = bool(fold_active and (fitter._logk_folds_j is not None))
-    use_fold_bound = bool(split_lk and fitter.mcstat_fold_bound > 0.0)
+    use_fold_bound = bool(split_lk and (fitter.mcstat_fold_bound > 0.0 or fitter._has_shared_loo))
     K = fitter.nsyst
     npr = fitter.nproc
 
@@ -2640,7 +2640,7 @@ def assemble_split_meat_bin_dgemm(
     assert fitter._n_folds is not None
     k_folds = int(fitter._n_folds)
     split_lk = fitter._logk_folds_j is not None
-    use_fold_bound = bool(split_lk and fitter.mcstat_fold_bound > 0.0)
+    use_fold_bound = bool(split_lk and (fitter.mcstat_fold_bound > 0.0 or fitter._has_shared_loo))
     K = fitter.nsyst
     npr = fitter.nproc
     m_rows = (k_folds * npr) if split_lk else npr
