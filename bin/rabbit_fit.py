@@ -805,6 +805,11 @@ def _run_single_jax_dataset(
                 x_val = float(np.sqrt(val))
             else:
                 x_val = val
+            # Model priors take precedence over a signal default. Only
+            # --setConstraintMinimum below explicitly moves a prior.
+            if (idx < fitter.nparams and fitter.cw_np[idx] > 0.
+                    and getattr(fitter.param_model, "prior_means", None) is not None):
+                continue
             fitter.x[idx] = x_val
             fitter.x0[idx] = x_val
     # Apply --setConstraintMinimum (sets BOTH x0 and x BEFORE Asimov generation!)
@@ -853,6 +858,10 @@ def _run_single_jax_dataset(
     if do_blinding and (dataset_kind != "asimov" or args.blindingFrame != "auto"):
         fitter.blinding.arm(True)
 
+    # Save the actual starting values before loading an external seed.
+    # In frequentist toys x0 contains fluctuated auxiliary observations.
+    prefit_x = np.asarray(fitter.x, dtype=np.float64).copy()
+
     # Restore external postfit / snapshot parameters (and optional covariance) before fitting or --noFit
     if args.externalPostfit is not None:
         fitter.load_fitresult(
@@ -889,10 +898,6 @@ def _run_single_jax_dataset(
     poi_names = all_names[:npoi]
     syst_names = all_names[npoi + npou :]
 
-    prefit_x, _ = _reported_params_and_cov(
-        fitter.x0.copy(),
-        np.eye(npar, dtype=np.float64),
-    )
     prefit_var = np.where(fitter.cw_np > 0.0, 1.0 / np.where(fitter.cw_np > 0.0, fitter.cw_np, 1.0), 0.0)
     if args.prefitUnconstrainedNuisanceUncertainty > 0.0:
         uncon = fitter.cw_np == 0.0
