@@ -17,6 +17,7 @@ import math
 import os
 import pickle
 import re
+import warnings
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1264,6 +1265,8 @@ class JaxFitInputData:
         obj.norm_folds = None
         obj.sumw2_folds = None
         obj.mcstat_fold_k = None
+        obj.mcstat_fold_logk = None
+        obj.mcstat_fold_variation_policy = None
         obj.logk_folds = None
         obj.logk_folds_delta = None
         obj.mcstat_folded_syst_idx = None
@@ -1331,6 +1334,79 @@ class JaxFitInputData:
             )
         values = read_h5_array(responses) if from_file else responses
         return jnp.asarray(values, dtype=self.dtype), procs
+
+    def _load_mcstat_folds(self, f: h5py.File) -> None:
+        """Check nominal and variation layouts before loading the large tensors."""
+        self.norm_folds = self.sumw2_folds = None
+        self.logk_folds = self.logk_folds_delta = self.mcstat_folded_syst_idx = None
+        self.mcstat_fold_k = self.mcstat_fold_logk = self.mcstat_fold_variation_policy = None
+        dense = "hlogk_folds" in f
+        delta = "hlogk_folds_delta" in f
+        indices = "hmcstat_folded_syst_idx" in f
+        if "hnorm_folds" not in f:
+            if dense or delta or indices or "hsumw2_folds" in f:
+                raise ValueError("MC-stat fold tensors require hnorm_folds")
+            return
+
+        def shape(name: str) -> tuple[int, ...]:
+            d = f[name]
+            dims = tuple(int(n) for n in d.attrs.get("original_shape", d.shape))
+            if any(n < 0 for n in dims) or math.prod(dims) != d.size:
+                raise ValueError(f"Invalid {name} logical shape {dims} for {d.size} entries")
+            return dims
+
+        dims = shape("hnorm_folds")
+        k = dims[0] if dims else 0
+        if k < 2 or f.attrs.get("mcstat_fold_k", k) != k:
+            raise ValueError(f"Invalid mcstat_fold_k for hnorm_folds shape {dims}")
+        nominal = self.norm.values if self.sparse else self.norm
+        if "hsumw2_folds" not in f:
+            raise RuntimeError("Missing per-fold variances (hsumw2_folds)")
+        if dims[1:] != nominal.shape or shape("hsumw2_folds") != dims:
+            raise ValueError("Inconsistent MC-stat nominal or variance shapes")
+        if (dense and self.sparse) or (delta and not self.sparse) or indices != delta:
+            raise ValueError("Inconsistent dense/sparse split logk layout or missing systematic indices")
+        self.mcstat_fold_k = k
+        for key in ("mcstat_fold_logk", "mcstat_fold_variation_policy"):
+            value = f.attrs.get(key)
+            setattr(self, key, value.decode() if isinstance(value, bytes) else value)
+
+        if self.mcstat_fold_logk not in (None, "leave_one_out"):
+            raise ValueError(f"Unknown mcstat_fold_logk convention: {self.mcstat_fold_logk!r}")
+        if (dense or delta) and self.mcstat_fold_variation_policy != "shared_per_bin":
+            warnings.warn(
+                "Legacy split MC-stat variations may share low-count responses for only some replicas. "
+                "Recreate the card with the current writer for consistent per-bin sharing.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
+        if dense and shape("hlogk_folds") != (k, *self.logk.shape):
+            raise ValueError("Invalid hlogk_folds shape")
+        if delta:
+            if self.systematic_type == "normal" and f.attrs.get("mcstat_fold_additive_delta") not in (
+                "full_normalization", b"full_normalization"
+            ):
+                raise ValueError("Sparse additive split logk requires full-normalization deltas")
+            key = "hmcstat_folded_syst_idx"
+            index_shape = shape(key)
+            if (len(index_shape) != 1 or index_shape[0] > self.nsyst
+                    or not np.issubdtype(f[key].dtype, np.integer)):
+                raise ValueError(f"Invalid {key} shape or type")
+            idx = read_h5_array(f[key], dtype=np.int64)
+            if not _vn.validate_index_bounds(idx, self.nsyst) or np.unique(idx).size != idx.size:
+                raise ValueError(f"Invalid {key} mapping")
+            if shape("hlogk_folds_delta") != (k, nominal.size, idx.size):
+                raise ValueError("Invalid hlogk_folds_delta shape")
+            self.mcstat_folded_syst_idx = idx
+
+        # Keep host copies so opt-out and sharing can run before device transfer.
+        self.norm_folds = read_h5_array(f["hnorm_folds"])
+        self.sumw2_folds = read_h5_array(f["hsumw2_folds"])
+        if dense:
+            self.logk_folds = read_h5_array(f["hlogk_folds"])
+        if delta:
+            self.logk_folds_delta = read_h5_array(f["hlogk_folds_delta"])
 
     def _load_h5(
         self,
@@ -1472,39 +1548,7 @@ class JaxFitInputData:
                 self.sumw = self.expected_events_nominal()
                 self.sumw2 = _vk.bb_sumw2_from_kstat(self.sumw, kstat)
 
-            if "hnorm_folds" in f.keys():
-                # Keep fold tensors in host NumPy memory so opt-out and noisy-template
-                # sharing run in-place on CPU with zero GPU spike before a single upload.
-                self.norm_folds = read_h5_array(f["hnorm_folds"])
-                self.mcstat_fold_k = int(
-                    f.attrs.get("mcstat_fold_k", self.norm_folds.shape[0])
-                )
-                if "hsumw2_folds" not in f.keys():
-                    raise RuntimeError(
-                        "The input has MC-stat fold templates but no per-fold "
-                        "variances (hsumw2_folds); rewrite it with the current "
-                        "TensorWriter."
-                    )
-                self.sumw2_folds = read_h5_array(f["hsumw2_folds"])
-            else:
-                self.norm_folds = None
-                self.sumw2_folds = None
-                self.mcstat_fold_k = None
-
-            if "hlogk_folds" in f.keys():
-                self.logk_folds = read_h5_array(f["hlogk_folds"])
-            else:
-                self.logk_folds = None
-
-            if "hlogk_folds_delta" in f.keys():
-                self.logk_folds_delta = read_h5_array(f["hlogk_folds_delta"])
-                self.mcstat_folded_syst_idx = read_h5_array(
-                    f["hmcstat_folded_syst_idx"]
-                )
-            else:
-                self.logk_folds_delta = None
-                self.mcstat_folded_syst_idx = None
-
+            self._load_mcstat_folds(f)
             self._finalize_channel_offsets()
             has_dense_lk = (not self.sparse) and (self.nsyst > 0) and (self.logk is not None)
             layout_err = _vn.validate_hdf5_layout(
@@ -1519,7 +1563,9 @@ class JaxFitInputData:
                 has_logk=has_dense_lk,
                 has_folds=self.norm_folds is not None,
                 k_folds=int(self.mcstat_fold_k or 0),
-                fold_nbins=int(self.norm_folds.shape[1]) if self.norm_folds is not None else 0,
+                # The loader checked the fold dimensions against norm above.
+                # For COO cards, shape[1] counts nonzero entries across processes.
+                fold_nbins=self.nbinsfull if self.norm_folds is not None else 0,
             )
             if layout_err != 0:
                 raise ValueError(f"Invalid Rabbit HDF5 layout (Verus layout code {layout_err})")

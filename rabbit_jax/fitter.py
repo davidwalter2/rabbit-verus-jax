@@ -422,6 +422,9 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         # Prepare dense or sparse norm arrays
         self.sparse = isinstance(indata.norm, SparseTensorData)
+        if (self.sparse and getattr(self.options, "mcStatDebias", None) == "kfold"
+                and getattr(indata, "norm_folds", None) is not None):
+            raise NotImplementedError("Sparse MC-stat folds are not supported by the JAX kfold fitter")
         if self.sparse:
             self._norm_sp: SparseTensorData = indata.norm
             self._norm_vals = jnp.asarray(self._norm_sp.values, dtype=self.dtype)
@@ -536,6 +539,15 @@ class JaxFitter(ObservableUncertaintyMixin):
         self._jackknife_weights: Optional[tuple[float, float, float]] = None
 
         if self.mcStatDebias == "kfold" and getattr(indata, "norm_folds", None) is not None:
+            # Leave-one-out responses describe different samples than the
+            # half-split kernels below. At k=2 the two constructions coincide.
+            k = int(indata.norm_folds.shape[0])
+            if k > 2 and getattr(indata, "mcstat_fold_logk", None) == "leave_one_out":
+                raise NotImplementedError(
+                    f"This card uses {k}-fold leave-one-out MC statistics. "
+                    "The JAX kfold fitter currently uses two groups. "
+                    "Use the matching leave-one-out fitter for this card."
+                )
             nf_np = np.array(indata.norm_folds, dtype=np.float64, copy=True)
             sw2f_np = (
                 np.array(indata.sumw2_folds, dtype=np.float64, copy=True)
