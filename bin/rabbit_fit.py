@@ -1144,15 +1144,7 @@ def _run_single_jax_dataset(
             out.update(lcurve_out)
 
         if (not args.noChi2) and (not args.prefitOnly) and (not args.noFit) and (not fitter.constraints):
-            out["chi2"] = float(2.0 * nll_red)
-            out["ndf"] = int(fitter.ndfsat)
-            if args.mapping or args.saveHists:
-                try:
-                    c_res = fitter.chi2_mapping_response()
-                    out["chi2"] = float(c_res["chi2"])
-                    out["ndf"] = int(c_res["ndf"])
-                except Exception:
-                    pass
+            out.update(fitter.saturated_test(nll_red, no_hessian=args.noHessian))
 
         if args.significance is not None:
             targets = args.significance if len(args.significance) > 0 else poi_names

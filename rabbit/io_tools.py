@@ -638,6 +638,11 @@ def write_fitresults_hdf5(
                 for extra in (
                     "chi2",
                     "ndf",
+                    "ndfsat",
+                    "mcstat_gof_q",
+                    "mcstat_gof_pvalue",
+                    "mcstat_gof_mean",
+                    "mcstat_gof_var",
                     "significance",
                     "scans",
                     "limits",
@@ -791,6 +796,9 @@ def write_fitresults_hdf5(
             if r.get("chi2") is not None:
                 g.attrs["chi2"] = float(r["chi2"])
                 g.attrs["ndf"] = int(r.get("ndf", 0))
+            for scalar in ("ndfsat", "mcstat_gof_q", "mcstat_gof_pvalue", "mcstat_gof_mean", "mcstat_gof_var"):
+                if scalar in r:
+                    g.attrs[scalar] = r[scalar]
             if r.get("significance"):
                 gs = g.create_group("significance")
                 for pk, sv in r["significance"].items():

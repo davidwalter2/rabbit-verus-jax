@@ -84,6 +84,7 @@ from .mcstat import (
     jackknife_weights,
     kfold_jackknife_nll,
     mcstat_bb_noise_scales,
+    mcstat_gof,
     mcstat_split_meat,
     minimize_with_mcstat_warmstart,
     opt_out_low_kstat_fold_templates,
@@ -4143,6 +4144,99 @@ class JaxFitter(ObservableUncertaintyMixin):
         return res
 
     # --- Post-fit Diagnostics: Significance, Limits, Scans, Impacts, Chi2 --
+
+    def mcstat_bb_compensator_value(self) -> float:
+        """The changing-variance offset in the objective is not part of the GoF."""
+        if not self._mcstat_bb_comp_active or self._mcstat_debias_suspended:
+            return 0.0
+        mt = self._model_tensors()
+        y = self._expected_norm_jax(jnp.asarray(self.x, dtype=self.dtype), mt)
+        u = self._mcstat_bb_u(y)
+        if u is None:
+            return 0.0
+        return float(self._profile_correction(u, mt, kfold=self._fold_debias_active(), meat=False))
+
+    def _mcstat_gof_bin_inputs(self, with_split=False):
+        """Residual shrinkage and total/split MC to data variance ratios."""
+        norm = self._expected_norm_jax(jnp.asarray(self.x, dtype=self.dtype))
+        nexp = jnp.sum(norm, axis=-1)
+        if self.bbstat.enabled:
+            def total(obs):
+                prediction, _, _ = self.bbstat.profile_and_apply(
+                    nexp, norm, obs, self._varnobs_j, self._lognobs_j,
+                    profile=True, full=False, beta0=self.bbstat.beta0,
+                )
+                return jnp.sum(prediction)
+            shrink = 1. - jax.grad(total)(self._nobs_j)
+        else:
+            shrink = jnp.ones_like(nexp)
+
+        if self.chisqFit:
+            data_var = self._varnobs_j[:self.nbins]
+        elif self.covarianceFit:
+            data_var = jnp.diag(jnp.linalg.inv(self.data_cov_inv_j))[:self.nbins]
+        else:
+            data_var = nexp
+
+        def ratio(num, den):
+            return jnp.where(den != 0., num / jnp.where(den != 0., den, 1.), 0.)
+
+        sumw = jnp.asarray(self._sumw_np[:self.nbins], dtype=self.dtype)
+        sumw2 = jnp.asarray(self._sumw2_np[:self.nbins], dtype=self.dtype)
+        if sumw2.ndim == 2:
+            mc_var = _vk.bb_dynamic_variance(norm, sumw, sumw2)
+        else:
+            nominal = jnp.sum(sumw, axis=-1) if sumw.ndim == 2 else sumw
+            mc_var = sumw2 * jnp.square(ratio(nexp, nominal))
+        rho = ratio(mc_var, data_var)
+        if not with_split:
+            return shrink, rho
+        # Sum after low-stat opt-outs. Shared background variance affects
+        # the full residual, but contributes no jackknife fluctuations.
+        split = jnp.sum(self._sumw2_folds_j, axis=0)
+        if sumw.ndim != 2:
+            raise ValueError("Split MC-stat variance requires per-process sumw")
+        split_var = _vk.bb_dynamic_variance(norm, sumw, split)
+        return shrink, rho, ratio(split_var, data_var)
+
+    def mcstat_gof(self, q: float, trace_AinvH=None) -> dict[str, float]:
+        if not self._fold_debias_active():
+            raise ValueError("MC-stat goodness of fit needs active fold debiasing")
+        k = self._n_folds
+        s, rho, *split = self._mcstat_gof_bin_inputs(with_split=self._use_loo)
+        nfloat = int(np.count_nonzero(~self.frozen_mask))
+        return mcstat_gof(
+            q, s, rho, (k // 2, k - k // 2), nfloat=nfloat,
+            n_constrained=nfloat - self.nfreeparms, trace_AinvH=trace_AinvH,
+            rho_split=split[0] if split else None,
+        )
+
+    def saturated_test(self, reduced_nll=None, *, no_hessian=False):
+        """Persist the saturated statistic separately from mapped residual tests."""
+        nll = self.reduced_nll() if reduced_nll is None else float(reduced_nll)
+        out = {"ndfsat": self.ndfsat, "ndf": self.ndfsat, "chi2": 2.0 * nll}
+        if self._fold_debias_active():
+            trace = None
+            if not no_hessian and self.cov_curv is not None and self.bread is not None:
+                if self.mcStatDebiasCov == "sandwich":
+                    c, h = self.cov, self.bread
+                else:
+                    c, h = self.cov_curv, self.mcstat_meat()
+                trace = float(np.einsum("ij,ji->i", c, h)[~self.frozen_mask].sum())
+            else:
+                logger.warning("MC-stat GoF without a Hessian uses the floating parameter count")
+            q = 2.0 * (nll - self.mcstat_bb_compensator_value())
+            reference = self.mcstat_gof(q, trace)
+            out["chi2"] = q
+            for key in ("q", "pvalue", "mean", "var"):
+                out["mcstat_gof_" + key] = reference[key]
+            logger.info("Fold-debiased saturated test q=%.8g, mean=%.8g, std=%.8g, p=%.8g",
+                        q, reference["mean"], math.sqrt(reference["var"]), reference["pvalue"])
+        elif self.mcstat_debias_active and self.mcStatDebias == "continuousM":
+            # This objective contains a quadratic moment penalty. Never
+            # interpret it as an ordinary chi-square reference.
+            out["mcstat_gof_pvalue"] = float("nan")
+        return out
 
     def profiled_nll_at_poi(self, param: str, value: float, mapping: Any = None) -> float:
         idx = self._parm_to_idx[param]

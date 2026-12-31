@@ -1271,6 +1271,7 @@ def mcstat_gof(
     n_constrained: int = 0,
     trace_AinvH: float | None = None,
     nfloat: int | None = None,
+    rho_split: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Goodness-of-fit reference distribution and p-value matching ``Fitter.mcstat_gof``."""
     s = np.asarray(shrink, dtype=np.float64).reshape(-1)
@@ -1286,8 +1287,18 @@ def mcstat_gof(
     mean1 = float(np.sum(lam) + n_constrained - trace_AinvH)
     c = float(_vk.mcstat_gof_satterthwaite_c(s_j, r_j, float(n_constrained)))
     nu = mean1 / c
-    g_mean = -float(np.sum(s * r))
-    g_var = float(_vk.mcstat_gof_g_var(s_j, r_j, float(a), float(b)))
+    if rho_split is None:
+        # Legacy estimator combining two independent groups of a and b folds.
+        g_mean = -float(np.sum(s * r))
+        g_var = float(_vk.mcstat_gof_g_var(s_j, r_j, float(a), float(b)))
+    else:
+        split = np.asarray(rho_split, dtype=np.float64).reshape(-1)
+        if split.shape != s.shape or a < 1 or b < 1:
+            raise ValueError("Invalid split variance or number of folds")
+        g_mean = -float(np.sum(s * split))
+        # Each of k-1 orthogonal contrasts has the equal-group variance
+        # 2 sum((shrink * rho_split)^2). The jackknife averages them.
+        g_var = float(_vk.mcstat_gof_g_var(s_j, jnp.asarray(split), 1., 1.)) / (a + b - 1)
     g_sigma = float(_vk.positivity_sqrt_init(jnp.asarray(g_var, dtype=jnp.float64)))
 
     if g_sigma > 0.0:
