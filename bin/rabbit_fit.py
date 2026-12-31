@@ -784,6 +784,7 @@ def _run_single_jax_dataset(
     varnobs: Optional[np.ndarray],
     do_blinding: bool,
     mappings: Sequence[Any] = (),
+    toy_rng: Optional[np.random.Generator] = None,
 ) -> dict[str, Any]:
     fitter.defaultassign()
     # Apply --expectSignal if requested (sets initial POI values before Asimov/fit)
@@ -834,6 +835,14 @@ def _run_single_jax_dataset(
         fitter.set_nobs(asimov_obs, asimov_var if fitter.chisqFit else None)
     else:
         fitter.set_nobs(nobs, varnobs)
+        if dataset_kind == "toy":
+            # Draw after all defaults and CLI overrides. Resetting here would
+            # discard both the nuisance centres and the sampled beta0.
+            fitter.toyassign(
+                toy_rng,
+                randomize_parameters=bool(args.toysRandomizeParameters),
+                syst_randomize=args.toysSystRandomize,
+            )
 
     # Save observed & prefit mapping histograms BEFORE arming blinding or fitting (1:1 upstream)
     mappings_out: dict[str, Any] = {}
@@ -1348,20 +1357,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             elif tval > 0:
                 rng = np.random.default_rng(int(args.seed))
                 for ti in range(tval):
-                    fitter.defaultassign()
-                    fitter.set_nobs(data_obs, data_var)
-                    fitter.toyassign(
-                        rng,
-                        randomize_parameters=bool(args.toysRandomizeParameters),
-                        bayesian=(args.toysSystRandomize == "bayesian"),
-                    )
                     results_by_key[f"results_toy_{ti}"] = _run_single_jax_dataset(
                         fitter,
                         indata,
                         args,
                         dataset_kind="toy",
-                        nobs=fitter.nobs_np.copy(),
-                        varnobs=fitter.varnobs_np,
+                        nobs=data_obs,
+                        varnobs=data_var,
+                        toy_rng=rng,
                         do_blinding=False,
                         mappings=mappings,
                     )

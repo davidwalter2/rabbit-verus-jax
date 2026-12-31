@@ -4610,35 +4610,45 @@ class JaxFitter(ObservableUncertaintyMixin):
         *,
         randomize_parameters: bool = False,
         bayesian: bool = False,
+        syst_randomize: Optional[str] = None,
     ) -> None:
-        """Draw independent pseudodata + constraint centres (matching `test_toy_randomization.py`)."""
+        """Generate one sample, preserving randomized auxiliary observations."""
         gen = np.random.default_rng() if rng is None else rng
-        nexp = np.asarray(self.expected_yield(profile=False, full=False), dtype=np.float64)
-        if self.chisqFit:
-            var = self.mc_variance_np if self.chisqVariance == "mc" else (
-                self.varnobs_np if self.varnobs_np is not None else np.maximum(nexp, 0.0)
-            )
-            toy_obs = gen.normal(loc=nexp, scale=np.sqrt(np.maximum(var, 0.0)))
-            self.set_nobs(toy_obs, var)
-        else:
-            toy_obs = gen.poisson(np.maximum(nexp, 0.0)).astype(np.float64)
-            self.set_nobs(toy_obs)
-
-        x0_new = self.x.copy()
+        mode = syst_randomize if syst_randomize is not None else (
+            "bayesian" if bayesian else "frequentist"
+        )
+        if mode not in ("frequentist", "bayesian", "none"):
+            raise ValueError(f"Unknown systematic randomization {mode!r}")
+        if self.covarianceFit:
+            raise ValueError("Poisson toys do not support a full data covariance")
+        initial = self.x.copy()
         con = self.cw_np > 0.0
-        std_x0 = np.where(con, 1.0 / np.sqrt(np.where(con, self.cw_np, 1.0)), 0.0)
-        x0_new = x0_new + gen.normal(0.0, 1.0, size=self.npar) * std_x0
-        self.x0 = x0_new
-
-        if randomize_parameters:
-            x_start = self.x.copy()
-            x_start[con] = x_start[con] + gen.normal(0.0, 1.0, size=int(np.count_nonzero(con))) * std_x0[con]
-            self.x = x_start
-            self.bbstat.randomize_postfit(gen)
-        elif bayesian:
-            self.bbstat.randomize_bayes(gen)
-        else:
+        std = np.zeros_like(self.cw_np)
+        std[con] = 1.0 / np.sqrt(self.cw_np[con])
+        if mode == "frequentist":
+            self.x0 = self.x0 + gen.standard_normal(self.npar) * std
             self.bbstat.randomize_frequentist(gen)
+        elif mode == "bayesian":
+            self.x = initial + gen.standard_normal(self.npar) * std
+            self.bbstat.randomize_bayes(gen)
+        try:
+            nexp = np.asarray(self.expected_yield(profile=False, full=False), dtype=np.float64)
+            if self.chisqFit:
+                var = self.mc_variance_np if self.chisqVariance == "mc" else (
+                    self.varnobs_np if self.varnobs_np is not None else nexp
+                )
+                if not np.all(np.isfinite(var) & (var > 0)):
+                    raise ValueError("Toy variances must be finite and positive")
+                self.set_nobs(gen.normal(nexp, np.sqrt(var)), var)
+            else:
+                self.set_nobs(gen.poisson(nexp).astype(np.float64))
+        finally:
+            self.x = initial
+            self.bbstat.beta_default_assign()
+            self._invalidate_lin_cache()
+        if randomize_parameters:
+            self.x = initial + gen.standard_normal(self.npar) * std
+            self.bbstat.randomize_postfit(gen)
 
 
 def make_fitter(
