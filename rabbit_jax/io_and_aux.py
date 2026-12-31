@@ -1914,6 +1914,8 @@ class SimpleTensorWriter:
         self.dict_data_var: dict[str, np.ndarray] = {}
         self.dict_norm: dict[str, dict[str, np.ndarray]] = {}
         self.dict_sumw2: dict[str, dict[str, np.ndarray]] = {}
+        # Masked destination -> observed source -> process -> response matrix.
+        self.dict_beta_variations: dict[str, dict[str, dict[str, np.ndarray]]] = {}
         self.dict_logkavg: dict[str, dict[str, dict[str, np.ndarray]]] = {}
         self.dict_logkhalfdiff: dict[str, dict[str, dict[str, np.ndarray]]] = {}
         self.pseudodata_names: list[str] = []
@@ -1936,6 +1938,7 @@ class SimpleTensorWriter:
         self.nbinschan[name] = nbins
         self.dict_norm[name] = {}
         self.dict_sumw2[name] = {}
+        self.dict_beta_variations[name] = {}
         self.dict_logkavg[name] = {}
         self.dict_logkhalfdiff[name] = {}
 
@@ -1999,6 +2002,113 @@ class SimpleTensorWriter:
         self.dict_sumw2[channel][name] = variances
         self.dict_logkavg[channel].setdefault(name, {})
         self.dict_logkhalfdiff[channel].setdefault(name, {})
+
+    def add_beta_variations(
+        self,
+        h: Any,
+        process: str,
+        source_channel: str,
+        dest_channel: str,
+        subtract_variance: bool = False,
+    ) -> None:
+        """Correlate a masked yield with one-sigma MC-stat shifts of an observed yield.
+
+        Project by channel axis names, preserving flow only on masked axes that
+        request it. If the destination already includes the correlated variance,
+        set ``subtract_variance`` to retain only its independent contribution.
+        """
+        if self.sparse:
+            raise NotImplementedError("Compact beta variations require dense input")
+        for channel in (source_channel, dest_channel):
+            if channel not in self.channels:
+                raise RuntimeError(f"Unknown channel {channel}")
+        source = self.channels[source_channel]
+        dest = self.channels[dest_channel]
+        if source["masked"]:
+            raise RuntimeError("Beta variations need an unmasked source channel")
+        if source["flow"]:
+            raise NotImplementedError("Beta variations require a source without flow bins")
+        if not dest["masked"]:
+            raise RuntimeError("Beta variations require a masked destination channel")
+        if process not in self.dict_norm[dest_channel]:
+            raise RuntimeError(f"Missing {process} in destination channel {dest_channel}")
+        by_source = self.dict_beta_variations[dest_channel]
+        if process in by_source.get(source_channel, {}):
+            raise RuntimeError(
+                f"Beta variations of {process} from {source_channel} to {dest_channel} "
+                "were already added"
+            )
+
+        axes = dest["axes"] + source["axes"]
+        names = [ax.name for ax in axes]
+        if len(set(names)) != len(names):
+            raise RuntimeError("Beta variations require distinct source and destination axes")
+        for name in names:
+            if name not in h.axes.name:
+                raise RuntimeError(f"Axis {name} not found in beta variation histogram")
+        projected = h.project(*names)
+        slices = []
+        for i, ax in enumerate(projected.axes):
+            if i < len(dest["axes"]) and dest["flow"]:
+                slices.append(slice(None))
+            else:
+                start = int(ax.traits.underflow)
+                slices.append(slice(start, start + ax.size))
+        values = projected.values(flow=True)[tuple(slices)]
+        dest_shape = tuple(ax.extent if dest["flow"] else ax.size for ax in dest["axes"])
+        source_shape = tuple(ax.size for ax in source["axes"])
+        if values.shape != dest_shape + source_shape:
+            raise RuntimeError(
+                f"Beta variations have shape {values.shape}, expected destination bins "
+                f"{dest_shape} and source bins {source_shape}"
+            )
+        response = np.asarray(values, dtype=self.dtype).reshape(
+            self.nbinschan[dest_channel], self.nbinschan[source_channel]
+        )
+        if subtract_variance:
+            from .bbstat import subtract_beta_variation_variance
+
+            self.dict_sumw2[dest_channel][process] = subtract_beta_variation_variance(
+                self.dict_sumw2[dest_channel][process], response,
+                process=process, dest_channel=dest_channel,
+            )
+        elif not np.all(np.isfinite(response)):
+            raise RuntimeError(f"NaN or Inf in beta variations of {process}")
+        by_source.setdefault(source_channel, {})[process] = response
+
+    def _compact_beta_variations(
+        self, channels: dict[str, dict[str, Any]], procs: list[str]
+    ) -> tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Assemble just the masked rows and the affected process columns."""
+        selected = set()
+        for sources in self.dict_beta_variations.values():
+            for source, block in sources.items():
+                for proc in block:
+                    if proc not in self.dict_norm[source]:
+                        raise RuntimeError(
+                            f"Beta variations of {proc} require a nominal process "
+                            f"in source channel {source}"
+                        )
+                    selected.add(proc)
+        if not selected:
+            return None, None
+
+        # Separate offset spaces let channels be registered in arbitrary order.
+        spans = {}
+        sizes = {False: 0, True: 0}
+        for name, info in channels.items():
+            masked = info["masked"]
+            start = sizes[masked]
+            sizes[masked] += self.nbinschan[name]
+            spans[name] = slice(start, sizes[masked])
+        indices = np.array([i for i, p in enumerate(procs) if p in selected], dtype=np.int64)
+        columns = {procs[index]: col for col, index in enumerate(indices)}
+        result = np.zeros((sizes[True], sizes[False], len(indices)), dtype=self.dtype)
+        for dest, sources in self.dict_beta_variations.items():
+            for source, block in sources.items():
+                for proc, response in block.items():
+                    result[spans[dest], spans[source], columns[proc]] = response
+        return result, indices
 
     def book_systematic(
         self,
@@ -2251,6 +2361,7 @@ class SimpleTensorWriter:
             (c, info) for c, info in self.channels.items() if info["masked"]
         ]
         ordered_channel_dict = {c: info for c, info in ordered_channels}
+        beta_responses, beta_procs = self._compact_beta_variations(ordered_channel_dict, procs)
 
         nbins = sum(
             self.nbinschan[c] for c, info in ordered_channels if not info["masked"]
@@ -2337,7 +2448,15 @@ class SimpleTensorWriter:
             constraintweights[syst_to_idx[s]] = 0.0
 
         with h5py.File(outpath, mode="w") as f:
-            _dump_meta_to_h5(f, "meta", meta)
+            # The reference reader expects WUMS protocol metadata when present.
+            try:
+                from wums.ioutils import pickle_dump_h5py
+            except ModuleNotFoundError as exc:
+                if exc.name != "wums":
+                    raise
+                _dump_meta_to_h5(f, "meta", meta)
+            else:
+                pickle_dump_h5py("meta", meta, f)
 
             def _create_str_ds(ds_name: str, values: Sequence[str]) -> None:
                 ds = f.create_dataset(
@@ -2424,6 +2543,11 @@ class SimpleTensorWriter:
                     maxChunkBytes=self.chunkSize,
                 )
             else:
+                if beta_responses is not None:
+                    write_flat_in_chunks(
+                        beta_responses, f, "hbetavariations", maxChunkBytes=self.chunkSize
+                    )
+                    f.create_dataset("hbetavariationsprocs", data=beta_procs)
                 write_flat_in_chunks(norm, f, "hnorm", maxChunkBytes=self.chunkSize)
                 write_flat_in_chunks(logk, f, "hlogk", maxChunkBytes=self.chunkSize)
 
