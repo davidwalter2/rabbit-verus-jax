@@ -65,6 +65,7 @@ def protection_masks(
     max_dev: float,
     systematic_type: str,
     chunk_bins: int,
+    diagnostics: dict[str, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return separate low-statistics and noisy-variation masks.
 
@@ -117,5 +118,7 @@ def protection_masks(
                 norm[rows], nf[:, rows], logk[rows], logk_folds[:, rows],
                 systematic_type == "normal",
             )
+            if diagnostics is not None:
+                diagnostics["maximum"] = max(diagnostics.get("maximum", 0.), float(np.max(dev, initial=0.)))
             shared[rows] = (dev > max_dev) & ~optout[rows]
     return optout, shared

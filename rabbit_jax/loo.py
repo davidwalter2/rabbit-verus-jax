@@ -1,6 +1,7 @@
 """Delete-one MC-stat replicas. Formula kernels come from the Verus IR."""
 from __future__ import annotations
 
+import logging
 import math
 
 import jax.numpy as jnp
@@ -9,6 +10,8 @@ import numpy as np
 from . import _verified_kernels as vk
 from .loo_protection import _replica_nominals, protection_masks
 from .mcstat import bound_fold_deviation
+
+logger = logging.getLogger(__name__)
 
 
 def replica_nominals(folds):
@@ -76,9 +79,10 @@ def prepare(fit, data, nf, vf, logk, lf, min_ks, max_dev, chunk):
     if fit.mcStatDebiasCov == "dataPropagated":
         raise ValueError("dataPropagated covariance does not propagate the fold templates")
     norm = fit._norm_dense_np
+    diagnostics = {}
     optout, shared = protection_masks(
         norm, fit._sumw_np, fit._sumw2_np, nf, vf, logk, lf, min_kstat=min_ks,
-        max_dev=max_dev, systematic_type=fit.systematic_type, chunk_bins=chunk,
+        max_dev=max_dev, systematic_type=fit.systematic_type, chunk_bins=chunk, diagnostics=diagnostics,
     )
     delta = getattr(data, "logk_folds_delta", None)
     if delta is not None:
@@ -97,8 +101,16 @@ def prepare(fit, data, nf, vf, logk, lf, min_ks, max_dev, chunk):
                     d = np.divide(d, n, out=np.zeros_like(d), where=n > 0)
                 else:
                     d[_replica_nominals(nf[:, r, c]) == 0] = 0
-                flag = math.sqrt(len(nf) - 1) * np.max(d, axis=0) > max_dev
+                dev = math.sqrt(len(nf) - 1) * np.max(d, axis=0)
+                diagnostics["maximum"] = max(diagnostics.get("maximum", 0.), float(np.max(dev, initial=0.)))
+                flag = dev > max_dev
                 shared[r, c] = flag & ~optout[r, c]
+    logger.info(
+        "Delete-one MC-stat (%d folds): %d low-statistics templates opted out, "
+        "%d noisy templates shared, maximum scaled deviation %s",
+        len(nf), np.count_nonzero(optout), np.count_nonzero(shared),
+        f"{diagnostics['maximum']:.6g}" if "maximum" in diagnostics else "not evaluated",
+    )
     fit.mcstat_fold_optout_templates = optout
     fit.mcstat_fold_shared_templates = shared
     fit._loo_shared = jnp.asarray((optout | shared)[:fit.nbins])

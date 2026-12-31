@@ -583,10 +583,16 @@ class JaxFitter(ObservableUncertaintyMixin):
         if self.mcStatDebias == "kfold" and getattr(indata, "norm_folds", None) is None:
             logger.warning("kfold requested without MC-stat folds. Debiasing is inactive.")
         if self.mcStatDebias == "kfold" and getattr(indata, "norm_folds", None) is not None:
-            # New TensorWriter cards carry leave-one-out variations. Legacy
-            # dense split tensors contain individual folds and retain their
-            # historical two-group interpretation.
-            self._use_loo = getattr(indata, "mcstat_fold_logk", None) == "leave_one_out"
+            # With two folds the samples omitting the opposite fold *are*
+            # the individual folds. This also holds for untagged old cards.
+            convention = getattr(indata, "mcstat_fold_logk", None)
+            self._use_loo = convention == "leave_one_out"
+            if convention is None and len(indata.norm_folds) == 2:
+                self._use_loo = True
+                logger.warning(
+                    "Untagged two-fold MC-stat card: applying delete-one debiasing "
+                    "and counting only split variance in the BB correction."
+                )
             if self.sparse and not self._use_loo:
                 raise NotImplementedError("Sparse MC-stat folds require a leave_one_out card")
             nf_np = np.array(indata.norm_folds, dtype=np.float64, copy=True)

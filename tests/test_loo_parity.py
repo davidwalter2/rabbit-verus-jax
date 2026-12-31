@@ -87,9 +87,11 @@ def _assert_matrix(matrix, triangle):
     np.testing.assert_allclose(matrix, [[a, b], [b, c]], rtol=1e-10, atol=1e-11)
 
 
-@pytest.mark.parametrize("k", [2, 4, 8])
-def test_partial_split_gamma_lite(k):
+@pytest.mark.parametrize("k,tagged", [(2, False), (2, True), (4, True), (8, True)])
+def test_partial_split_gamma_lite(k, tagged, caplog):
     card = _card(k)
+    if not tagged:
+        card.mcstat_fold_logk = None
     fit = JaxFitter(
         card,
         Mu(card, allowNegativeParam=True),
@@ -101,6 +103,8 @@ def test_partial_split_gamma_lite(k):
             allowNegativeParam=True,
         ),
     )
+    if not tagged:
+        assert "Untagged two-fold MC-stat" in caplog.text
     fit.set_nobs(card.data_obs)
     fit.x = np.array([1.07, 0.65])
     ref = _REFERENCE[k]
@@ -113,3 +117,16 @@ def test_partial_split_gamma_lite(k):
         _assert_matrix(bread, ref[mode])
         _assert_matrix(fit.mcstat_meat(mode), ref[f"{mode}_meat"])
         _assert_matrix(reported, ref[f"{mode}_cov"])
+
+
+def test_delete_one_sharing_is_reported(caplog):
+    import logging
+    card = _card(4)
+    expected = np.sqrt(3.) * np.max(np.abs(card.logk_folds - card.logk))
+    with caplog.at_level(logging.INFO):
+        fit = JaxFitter(card, Mu(card), _default_options(
+            mcStatDebias="kfold", mcStatFoldMaxDeviation=1e-6, mcStatFoldMinKstat=0,
+        ))
+    n = np.count_nonzero(fit.mcstat_fold_shared_templates)
+    assert n == 4
+    assert f"{n} noisy templates shared, maximum scaled deviation {expected:.6g}" in caplog.text

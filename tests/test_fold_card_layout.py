@@ -97,9 +97,10 @@ def test_sparse_split_logk(tmp_path):
             card._load_mcstat_folds(f)
 
 
-def test_multiple_processes_sparse_folds(tmp_path):
+@pytest.mark.parametrize("k", [2, 4])
+def test_multiple_processes_sparse_folds(tmp_path, k):
     """There can be many more stored process entries than bins in COO format."""
-    path = make_card(tmp_path / "sparse_nominal.h5", k=2)
+    path = make_card(tmp_path / "sparse_nominal.h5", k=k)
     with h5py.File(path, "a") as f:
         nominal = read_h5_array(f["hnorm"])
         logk = read_h5_array(f["hlogk"]).reshape(nominal.size, -1)
@@ -108,22 +109,30 @@ def test_multiple_processes_sparse_folds(tmp_path):
             write_sparse(np.column_stack((rows, cols)), arr[rows, cols], arr.shape, f, key + "_sparse")
             del f[key]
         for key in ("hnorm_folds", "hsumw2_folds"):
-            f[key].attrs["original_shape"] = [2, nominal.size]
+            f[key].attrs["original_shape"] = [k, nominal.size]
         del f["hlogk_folds"]
 
     card = FitInputData(path)
-    assert card.sparse and card.norm_folds.shape == (2, card.nbinsfull * card.nproc)
+    assert card.sparse and card.norm_folds.shape == (k, card.nbinsfull * card.nproc)
     assert card.nproc > 1
     JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="none"))
     fit = JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
     assert fit._use_loo
     _, norms = fit._compute_fold_yields_jax(fit.x, fit._model_tensors(), return_norm=True)
-    np.testing.assert_allclose(norms, 2 * card.norm_folds.reshape(norms.shape))
+    raw = card.norm_folds.reshape(norms.shape)
+    expected = (raw.sum(axis=0) - raw[::-1]) * (k / (k - 1))
+    np.testing.assert_allclose(norms, expected)
     with h5py.File(path, "a") as f:
         del f.attrs["mcstat_fold_logk"]
     legacy = FitInputData(path)
-    with pytest.raises(NotImplementedError, match="Sparse MC-stat folds"):
-        JaxFitter(legacy, Mu(legacy), SimpleNamespace(mcStatDebias="kfold"))
+    if k == 2:
+        other = JaxFitter(legacy, Mu(legacy), SimpleNamespace(mcStatDebias="kfold"))
+        assert other._use_loo
+        _, untagged = other._compute_fold_yields_jax(other.x, other._model_tensors(), return_norm=True)
+        np.testing.assert_allclose(untagged, norms)
+    else:
+        with pytest.raises(NotImplementedError, match="Sparse MC-stat folds"):
+            JaxFitter(legacy, Mu(legacy), SimpleNamespace(mcStatDebias="kfold"))
 
 
 def test_unknown_fold_convention(tmp_path):
