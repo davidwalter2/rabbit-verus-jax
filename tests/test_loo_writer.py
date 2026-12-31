@@ -159,3 +159,38 @@ def test_ordinary_zero_nominal_and_variation_cutoff(tmp_path):
     card = FitInputData(w.write(tmp_path))
     assert len(card.systgroups) == 0
     np.testing.assert_allclose(card.logk[:,0,0], [0., np.log(1e-3)])
+
+
+@pytest.mark.parametrize("mode,scale", [("linear", 1.), ("quadratic", np.sqrt(3.))])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_advertised_pair_modes_preserve_fold_responses(tmp_path, mode, scale, sparse):
+    # A caller checks this attribute before passing fold-resolved histograms.
+    w = TensorWriter(sparse=sparse)
+    assert mode in w.fold_symmetrize_modes
+    x = SimpleAxis(name="pt", size=1)
+    f = SimpleAxis(name="fold", size=4)
+    w.add_channel([x], "ch0")
+    nominal = np.array([30., 40., 35., 45.])
+    up = nominal + [2., 3., 1., 7.]
+    down = nominal - [1., 4., 2., 3.]
+
+    def sample(a):
+        return Sample([f, x], a[:, None])
+
+    w.add_process(sample(nominal), "signal", fold_axis=0)
+    w.add_systematic([sample(up), sample(down)], "pdf", "signal", "ch0",
+                     fold_axis=0, symmetrize=mode)
+    w.add_data([150.], "ch0")
+    card = FitInputData(w.write(tmp_path))
+
+    def responses(n, u, d):
+        return np.stack((np.log(u / d) / 2, scale * np.log(u * d / n**2) / 2), axis=-1)
+
+    n, u, d = (a.sum() - a[::-1] for a in (nominal, up, down))
+    expected = responses(n, u, d)
+    if sparse:
+        expected -= responses(nominal.sum(), up.sum(), down.sum())
+        actual = card.logk_folds_delta
+    else:
+        actual = card.logk_folds
+    np.testing.assert_allclose(actual.reshape(4, 2), expected, atol=1e-14, rtol=1e-13)

@@ -1878,6 +1878,10 @@ class SimpleTensorWriter:
     external terms, and beta variations).
     """
 
+    # WRemnants queries this before forwarding the up/down fold templates.
+    # Sparse cards require a symmetric response and exclude None at booking.
+    fold_symmetrize_modes = ("average", "conservative", "linear", "quadratic", None)
+
     def __init__(
         self,
         *,
