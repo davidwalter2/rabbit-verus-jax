@@ -1839,7 +1839,14 @@ class SimpleTensorWriter:
         systematic_type: str = "log_normal",
         chunkSize: int = 1024**2,
         logkepsilon: float = 0.0,
+        allow_negative_expectation: bool = False,
+        add_bin_by_bin_stat_to_data_cov: bool = False,
     ):
+        if add_bin_by_bin_stat_to_data_cov:
+            raise NotImplementedError(
+                "add_bin_by_bin_stat_to_data_cov=True requires data covariance support"
+            )
+        self.allow_negative_expectation = bool(allow_negative_expectation)
         self.sparse = bool(sparse)
         self.dtype = np.dtype(dtype)
         self.idxdtype = np.dtype(np.int64)
@@ -1864,6 +1871,7 @@ class SimpleTensorWriter:
         self.dict_logkavg: dict[str, dict[str, dict[str, np.ndarray]]] = {}
         self.dict_logkhalfdiff: dict[str, dict[str, dict[str, np.ndarray]]] = {}
         self.pseudodata_names: list[str] = []
+        self.dict_pseudodata: dict[str, dict[str, np.ndarray]] = {}
         self.auxiliary: list[AuxiliaryBundle] = []
         self.external_terms: list[dict[str, Any]] = []
         self.mcstat_moment_variance: dict[str, str] = {}
@@ -1887,8 +1895,9 @@ class SimpleTensorWriter:
 
     def _flat_vals_vars(self, h: Any, channel: str) -> tuple[np.ndarray, np.ndarray]:
         if hasattr(h, "values"):
-            vals = np.asarray(h.values(), dtype=self.dtype).reshape(-1)
-            raw_var = h.variances() if hasattr(h, "variances") else None
+            kwargs = {"flow": True} if self.channels[channel]["flow"] else {}
+            vals = np.asarray(h.values(**kwargs), dtype=self.dtype).reshape(-1)
+            raw_var = h.variances(**kwargs) if hasattr(h, "variances") else None
             variances = (
                 np.asarray(raw_var, dtype=self.dtype).reshape(-1)
                 if raw_var is not None
@@ -1911,10 +1920,31 @@ class SimpleTensorWriter:
         self.dict_data_obs[channel] = vals
         self.dict_data_var[channel] = variances
 
+    def add_pseudodata(
+        self, h: Any, name: Optional[str] = None, channel: str = "ch0"
+    ) -> None:
+        """Book an unmasked observation template shared by name across channels."""
+        if self.channels[channel]["masked"]:
+            raise ValueError(f"Cannot add pseudodata to masked channel '{channel}'")
+        if name is None:
+            name = f"pseudodata_{len(self.pseudodata_names)}"
+        if name in self.dict_pseudodata.get(channel, {}):
+            raise ValueError(f"Duplicate pseudodata '{name}' for channel '{channel}'")
+        vals, _ = self._flat_vals_vars(h, channel)
+        if not np.all(np.isfinite(vals)):
+            raise ValueError(f"Non-finite pseudodata '{name}' for channel '{channel}'")
+        if name not in self.pseudodata_names:
+            self.pseudodata_names.append(name)
+        self.dict_pseudodata.setdefault(channel, {})[name] = vals.copy()
+
     def add_process(
         self, h: Any, name: str, channel: str, *, signal: bool = False
     ) -> None:
         vals, variances = self._flat_vals_vars(h, channel)
+        if not np.all(np.isfinite(vals)):
+            raise ValueError(f"Non-finite expectation for '{name}' in channel '{channel}'")
+        if not self.allow_negative_expectation:
+            vals = np.maximum(vals, 0.0)
         if signal:
             self.signals.add(name)
         else:
@@ -2093,7 +2123,12 @@ class SimpleTensorWriter:
         constrained: bool = True,
         noi: bool = False,
         groups: Optional[Sequence[str]] = None,
+        add_to_data_covariance: bool = False,
     ) -> None:
+        if add_to_data_covariance:
+            raise NotImplementedError(
+                "add_to_data_covariance=True requires data covariance support"
+            )
         norm = self.dict_norm[channel][process]
         if isinstance(h, (list, tuple)):
             syst_up, _ = self._flat_vals_vars(h[0], channel)
@@ -2181,6 +2216,7 @@ class SimpleTensorWriter:
         sumw2 = np.zeros((nbinsfull, nproc), dtype=self.dtype)
         data_obs = np.zeros((nbins,), dtype=self.dtype)
         data_var = np.zeros((nbins,), dtype=self.dtype)
+        pseudodata = np.empty((nbins, len(self.pseudodata_names)), dtype=self.dtype)
 
         if self.symmetric_tensor:
             logk = np.zeros((nbinsfull, nproc, nsyst), dtype=self.dtype)
@@ -2214,6 +2250,10 @@ class SimpleTensorWriter:
                             self.dict_logkhalfdiff[chan][proc][syst]
                         )
             if not info["masked"]:
+                for idx, name in enumerate(self.pseudodata_names):
+                    if name not in self.dict_pseudodata.get(chan, {}):
+                        raise ValueError(f"Missing pseudodata '{name}' for channel '{chan}'")
+                    pseudodata[ibin : ibin + nb, idx] = self.dict_pseudodata[chan][name]
                 data_obs[ibin : ibin + nb] = self.dict_data_obs.get(
                     chan, np.zeros((nb,), dtype=self.dtype)
                 )
@@ -2293,7 +2333,7 @@ class SimpleTensorWriter:
                     data_var, f, "hdata_var", maxChunkBytes=self.chunkSize
                 )
             write_flat_in_chunks(
-                np.zeros((nbins, 0), dtype=self.dtype),
+                pseudodata,
                 f,
                 "hpseudodata",
                 maxChunkBytes=self.chunkSize,
