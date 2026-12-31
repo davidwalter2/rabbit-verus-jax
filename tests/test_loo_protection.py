@@ -102,3 +102,30 @@ def test_bad_layout_precedes_mutation():
             min_kstat=2, max_dev=1, systematic_type="normal", chunk_bins=1,
         )
     np.testing.assert_array_equal(nf[:, 0, 0], [1, 7])
+
+
+def test_parallel_protection_reduces_only_retained_peaks(monkeypatch):
+    k, n = 4, 2051
+    norm = np.full((n, 2), 80.)
+    sumw2 = np.full_like(norm, 80.)
+    sumw2[19, 0] = 80.**2
+    lk = np.zeros((n, 2, 256))
+    lf = np.zeros((k, *lk.shape))
+    lf[0, 19, 0, 0] = 777.
+    lf[1, -1, 1, 2] = 0.5
+    lf.setflags(write=False)
+    outputs = []
+    for threads in (1, 3):
+        monkeypatch.setenv("RABBIT_PREPROCESS_THREADS", str(threads))
+        nf = np.broadcast_to(norm / k, (k, *norm.shape)).copy()
+        vf = np.broadcast_to(sumw2 / k, nf.shape).copy()
+        diagnostics = {}
+        low, shared = protection_masks(
+            norm, norm, sumw2, nf, vf, lk, lf, min_kstat=3., max_dev=0.1,
+            systematic_type="log_normal", chunk_bins=128, diagnostics=diagnostics,
+        )
+        assert low[19, 0] and shared[-1, 1] and not shared[19, 0]
+        np.testing.assert_allclose(diagnostics["maximum"], 0.5 * np.sqrt(k - 1))
+        outputs.append((nf, vf, low, shared))
+    for a, b in zip(*outputs):
+        np.testing.assert_array_equal(a, b)

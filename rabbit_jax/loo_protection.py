@@ -102,7 +102,18 @@ def protection_masks(
     shared = np.zeros_like(optout)
     if min_kstat <= 0 and not check_deviation:
         return optout, shared
-    for start in range(0, len(norm), chunk_bins):
+    workers = 1
+    if check_deviation and logk_folds.nbytes >= 32 << 20 and _vn._LIB is not None:
+        workers = _vn.preprocessing_workers()
+        # Each worker owns a private contiguous copy of just its block.
+        # Split the existing scratch budget instead of multiplying it.
+        bytes_per_bin = 8 * int(np.prod(logk_folds.shape[2:])) * len(nf)
+        chunk_bins = min(chunk_bins, max(1, (256 << 20) // (workers * bytes_per_bin)))
+    blocks = range(0, len(norm), chunk_bins)
+    peaks = np.zeros(len(blocks)) if diagnostics is not None and check_deviation else None
+
+    def protect(i):
+        start = blocks[i]
         rows = slice(start, start + chunk_bins)
         if min_kstat > 0:
             # The native routine can copy non-contiguous bin slices. Write its
@@ -118,7 +129,11 @@ def protection_masks(
                 norm[rows], nf[:, rows], logk[rows], logk_folds[:, rows],
                 systematic_type == "normal",
             )
-            if diagnostics is not None:
-                diagnostics["maximum"] = max(diagnostics.get("maximum", 0.), float(np.max(dev, initial=0.)))
+            if peaks is not None:
+                peaks[i] = np.max(dev, where=~optout[rows], initial=0.)
             shared[rows] = (dev > max_dev) & ~optout[rows]
+
+    _vn._map_blocks(protect, len(blocks), workers)
+    if peaks is not None:
+        diagnostics["maximum"] = float(np.max(peaks, initial=0.))
     return optout, shared

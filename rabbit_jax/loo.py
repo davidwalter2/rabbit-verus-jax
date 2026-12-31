@@ -102,7 +102,7 @@ def prepare(fit, data, nf, vf, logk, lf, min_ks, max_dev, chunk):
                 else:
                     d[_replica_nominals(nf[:, r, c]) == 0] = 0
                 dev = math.sqrt(len(nf) - 1) * np.max(d, axis=0)
-                diagnostics["maximum"] = max(diagnostics.get("maximum", 0.), float(np.max(dev, initial=0.)))
+                diagnostics["maximum"] = max(diagnostics.get("maximum", 0.), float(np.max(dev, where=~optout[r, c], initial=0.)))
                 flag = dev > max_dev
                 shared[r, c] = flag & ~optout[r, c]
     logger.info(
