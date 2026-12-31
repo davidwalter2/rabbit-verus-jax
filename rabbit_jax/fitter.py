@@ -78,6 +78,7 @@ from .io_and_aux import (
 from .mcstat import (
     _bound_fold_deviation,
     build_mcstat_M,
+    check_mcstat_moment_variance,
     check_pd_convergence,
     compute_mcstat_bb_compensator,
     continuous_m_penalty,
@@ -336,8 +337,13 @@ class JaxFitter(ObservableUncertaintyMixin):
         cw_pm = np.zeros(self.nparams, dtype=np.float64)
         prior_sigmas = getattr(param_model, "prior_sigmas", None)
         if prior_sigmas is not None:
-            ps = np.asarray(prior_sigmas, dtype=np.float64).ravel()[: self.nparams]
-            ps_fin = np.where(np.isfinite(ps) & (ps > 0.0), ps, 0.0)
+            ps = np.asarray(prior_sigmas, dtype=np.float64)
+            if ps.shape != (self.nparams,):
+                raise ValueError(f"param_model.prior_sigmas must have shape ({self.nparams},)")
+            active = np.isfinite(ps) & (ps > 0.0)
+            if active[:self.npoi].any() and not getattr(param_model, "allowNegativeParam", True):
+                raise ValueError("Gaussian priors on POIs require allowNegativeParam=True")
+            ps_fin = np.where(active, ps, 0.0)
             cw_pm[: ps.size] = np.asarray(
                 _vk.prior_precision_from_sigma(jnp.asarray(ps_fin, dtype=self.dtype)),
                 dtype=np.float64,
@@ -352,6 +358,15 @@ class JaxFitter(ObservableUncertaintyMixin):
         xparam_def = np.asarray(param_model.xparamdefault, dtype=np.float64).ravel()
         if xparam_def.size != self.nparams:
             xparam_def = np.ones(self.nparams, dtype=np.float64)
+        prior_means = getattr(param_model, "prior_means", None)
+        if prior_sigmas is not None and prior_means is not None:
+            means = np.asarray(prior_means, dtype=np.float64)
+            if means.shape != (self.nparams,) or not np.isfinite(means[cw_pm > 0]).all():
+                raise ValueError(
+                    f"param_model.prior_means must have shape ({self.nparams},) "
+                    "with finite values for constrained parameters"
+                )
+            xparam_def = np.where(cw_pm > 0, means, xparam_def)
         self.x0default_np = np.concatenate([xparam_def, np.zeros(self.nsyst, dtype=np.float64)])
         for pname, val_s in getattr(self.options, "setConstraintMinimum", []) or []:
             pname_s = pname.decode("utf-8") if isinstance(pname, bytes) else str(pname)
@@ -450,6 +465,18 @@ class JaxFitter(ObservableUncertaintyMixin):
             )
             or "taper"
         )
+        if self.constraints and self.mcStatDebias != "none":
+            raise ValueError("--constraints with MC-stat debiasing has no supported covariance")
+        if self.chisqVariance == "mc":
+            if self.bbstat.enabled or self.mcStatDebias != "none":
+                raise ValueError(
+                    "--chisqVariance mc would count MC statistics twice with bin-by-bin "
+                    "statistics or MC-stat debiasing"
+                )
+            if not np.all(np.isfinite(self.mc_variance_np) & (self.mc_variance_np > 0)):
+                raise ValueError("--chisqVariance mc requires positive finite MC variances")
+        if self.mcStatDebias == "kfold" and self.mcStatDebiasCov == "dataPropagated":
+            raise ValueError("dataPropagated covariance is only supported for continuousM")
         raw_ext = list(getattr(indata, "external_terms", []) or [])
         filtered_ext = []
         non_mcstat_ext = []
@@ -463,6 +490,17 @@ class JaxFitter(ObservableUncertaintyMixin):
             else:
                 filtered_ext.append(t)
                 non_mcstat_ext.append(t)
+        if self.mcStatDebias == "continuousM":
+            if not self._mcstat_terms_raw:
+                raise ValueError("continuousM requires an MC-stat moment term")
+            conventions = getattr(indata, "mcstat_moment_variance", {})
+            checked = []
+            for term in self._mcstat_terms_raw:
+                variance = conventions.get(str(term["name"]), term.get("mcstat_variance"))
+                if term.get("mcstat_variance") not in (None, variance):
+                    raise ValueError(f"Conflicting MC-stat variance metadata for {term['name']}")
+                checked.append(dict(term, variance=variance))
+            check_mcstat_moment_variance(checked, self.bbstat.enabled)
         self.external_terms = build_jax_external_terms(filtered_ext, self.parms, dtype=self.dtype)
         self.external_terms_non_mcstat = build_jax_external_terms(
             non_mcstat_ext, self.parms, dtype=self.dtype
@@ -479,8 +517,9 @@ class JaxFitter(ObservableUncertaintyMixin):
                     entry = dict(t)
                     entry["indices"] = idx
                     mapped_mc.append(entry)
-            if mapped_mc:
-                self.mcstat_M = build_mcstat_M(mapped_mc, self.npar)
+            if len(mapped_mc) != len(self._mcstat_terms_raw):
+                raise ValueError("Each MC-stat moment must name at least one fitted parameter")
+            self.mcstat_M = build_mcstat_M(mapped_mc, self.npar)
 
         # Prepare logk on host CPU first (ZERO duplicate GPU allocation!),
         # run any k-fold host preprocessing in bounded chunks BEFORE uploading
