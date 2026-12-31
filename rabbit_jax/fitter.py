@@ -85,6 +85,7 @@ from .mcstat import (
     kfold_jackknife_nll,
     mcstat_bb_noise_scales,
     mcstat_gof,
+    mcstat_scan_adjustment,
     mcstat_split_meat,
     minimize_with_mcstat_warmstart,
     opt_out_low_kstat_fold_templates,
@@ -4275,6 +4276,18 @@ class JaxFitter(ObservableUncertaintyMixin):
             self.minimize(mcstat_warm_start=False, compute_postfit=False)
             return self.reduced_nll()
 
+    def _profile_adjustments(self, idx, deltas):
+        """Use the covariance at the global minimum, before any point is frozen."""
+        offsets = np.asarray(deltas, dtype=np.float64).reshape(-1, 1)
+        if not self.mcstat_debias_active or self.mcStatDebiasCov == "curvature":
+            return np.ones(len(offsets))
+        if self.cov_curv is None or self.cov is None:
+            raise ValueError("Adjusted MC-stat profiles need postfit curvature and reported covariance")
+        scales = [self.cov_curv[idx, idx], self.cov[idx, idx]]
+        if not np.all(np.isfinite(scales)) or min(scales) <= 0.:
+            raise ValueError("Adjusted MC-stat profiles require positive finite variances")
+        return mcstat_scan_adjustment(self.cov_curv, self.cov, [idx], offsets)
+
     def significance(self, param: str) -> dict[str, float]:
         if param not in self._parm_to_idx:
             raise ValueError(f"significance: unknown parameter {param!r}")
@@ -4292,8 +4305,9 @@ class JaxFitter(ObservableUncertaintyMixin):
             return {"q0": 0.0, "Z": 0.0, "p0": 0.5, "poi_hat": mu_hat}
 
         nll_min = self.reduced_nll()
+        factor = self._profile_adjustments(idx, [-float(self.x[idx])])[0]
         nll_0 = self.profiled_nll_at_poi(param, 0.0)
-        q0 = float(_vk.profile_q_stat(nll_0, nll_min, 1.0))
+        q0 = float(_vk.profile_q_stat(nll_0, nll_min, factor))
         z0 = float(_vk.positivity_sqrt_init(jnp.asarray(q0, dtype=self.dtype)))
         p0 = float(scipy_norm.sf(z0))
         return {"q0": q0, "Z": z0, "p0": p0, "poi_hat": mu_hat}
@@ -4302,9 +4316,13 @@ class JaxFitter(ObservableUncertaintyMixin):
         self, param: str, scan_range: float = 2.0, n_points: int = 7
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         idx = self._parm_to_idx[param]
+        if self.frozen_mask[idx]:
+            raise ValueError(f"nll_scan: {param} is frozen in this fit")
         x_hat = float(self.x[idx])
+        best = self.reduced_nll()
         sigma = math.sqrt(max(float(self.cov[idx, idx]), 1e-12))
         grid = np.linspace(x_hat - scan_range * sigma, x_hat + scan_range * sigma, int(n_points))
+        factors = self._profile_adjustments(idx, grid - x_hat)
         nlls = np.empty(grid.size, dtype=np.float64)
         edms = np.empty(grid.size, dtype=np.float64)
         saved_x = self.x.copy()
@@ -4323,8 +4341,8 @@ class JaxFitter(ObservableUncertaintyMixin):
         d2nll = np.asarray(
             _vk.profile_q_stat(
                 jnp.asarray(nlls, dtype=self.dtype),
-                jnp.asarray(float(np.min(nlls)), dtype=self.dtype),
-                1.0,
+                jnp.asarray(best, dtype=self.dtype),
+                jnp.asarray(factors, dtype=self.dtype),
             ),
             dtype=np.float64,
         )

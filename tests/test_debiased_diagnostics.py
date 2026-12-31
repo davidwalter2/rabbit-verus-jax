@@ -68,3 +68,35 @@ def test_unsplit_variance_has_no_contrast_term():
     ref = fit.mcstat_gof(1.)
     assert ref["g_sigma"] == ref["g_mean"] == 0.
     assert fit.saturated_test(no_hessian=True)["mcstat_gof_pvalue"] >= 0.
+
+
+@pytest.mark.parametrize("mode,factor", [("sandwich", 0.25), ("curvature", 1.)])
+def test_adjusted_scans_use_global_minimum_even_between_grid_points(monkeypatch, mode, factor):
+    fit = _model(mcStatDebiasCov=mode)
+    fit.cov_curv = np.diag([0.25, 0.1])
+    fit.cov = np.diag([1., 0.1]) if mode == "sandwich" else fit.cov_curv.copy()
+    fit.x = np.array([1., 0.])
+    # An exactly quadratic profile gives a known adjusted Wald statistic.
+    monkeypatch.setattr(fit, "reduced_nll", lambda: 10. + 2. * (fit.x[0] - 1.)**2)
+
+    def minimize(**kwargs):
+        assert fit.frozen_mask[0]
+        fit.cov = np.zeros((2, 2))
+        fit.cov_curv = None
+        fit.edmval = 1.e-12
+
+    monkeypatch.setattr(fit, "minimize", minimize)
+    grid, q, _ = fit.nll_scan("sig", scan_range=1., n_points=4)
+    np.testing.assert_allclose(q, factor * 4. * (grid - 1.)**2)
+    assert np.min(q) > 0.
+    assert fit.significance("sig")["q0"] == 4. * factor
+    np.testing.assert_allclose(fit.cov_curv, np.diag([0.25, 0.1]))
+
+
+def test_sandwich_profile_requires_covariance():
+    fit = _model()
+    fit.cov_curv = None
+    with pytest.raises(ValueError, match="postfit curvature"):
+        fit.significance("sig")
+    with pytest.raises(ValueError, match="postfit curvature"):
+        fit.nll_scan("sig")
