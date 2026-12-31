@@ -34,3 +34,45 @@ def test_only_floating_parameters_enter_postfit_checks():
 def test_nonfinite_gradient_is_not_a_minimum():
     with pytest.raises(CurvatureError, match="gradient"):
         _with_curvature(1., np.nan).compute_postfit_covariances()
+
+
+def test_zero_signal_profile_with_flat_nuisance_preserves_main_fit():
+    card = _card(2)
+    card.logk = card.logk.at[:, 1, 0].set(0.)  # only signal depends on the unconstrained tilt
+    card.constraintweights = np.zeros(1)
+    fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(noBinByBinStat=True))
+    fit.set_nobs(card.norm.sum(axis=1))
+    fit.minimize()
+    assert fit.status == 0
+    # Use a unit scan scale to place the endpoint exactly at zero.
+    fit.cov = fit.cov.copy()
+    fit.cov[0, 0] = 1.
+    before = (fit.x.copy(), fit.cov.copy(), fit.cov_curv.copy(), fit.bread.copy(), fit.edmval)
+    result = fit.significance("sig")
+    data = card.norm.sum(axis=1)
+    null = card.norm[:, 1]
+    expected = 2 * np.sum(null - data + data * np.log(data / null))
+    np.testing.assert_allclose(result["q0"], expected, rtol=1.e-10)
+    grid, q, edm = fit.nll_scan("sig", scan_range=fit.x[0], n_points=3)
+    assert grid[0] == 0. and np.isnan(edm[0])
+    np.testing.assert_allclose(q[0], expected, rtol=1.e-10)
+    assert np.isfinite(q).all() and np.isfinite(edm[1:]).all()
+    for value, original in zip((fit.x, fit.cov, fit.cov_curv, fit.bread, fit.edmval), before):
+        np.testing.assert_array_equal(value, original)
+    assert not fit._has_frozen and not fit.frozen_mask.any() and fit.status == 0
+
+
+def test_profile_exception_restores_beta_and_snapshot(monkeypatch):
+    card = _card(2)
+    fit = JaxFitter(card, Mu(card), _default_options(snapshotFile="global.h5"))
+    fit._profile_beta()
+    saved = fit.bbstat.beta
+    def crash(**kwargs):
+        assert fit.snapshot_file is None and fit.frozen_mask[0]
+        fit.bbstat.beta = None
+        raise RuntimeError("failed point")
+    monkeypatch.setattr(fit, "minimize", crash)
+    with pytest.raises(RuntimeError, match="failed point"):
+        fit.nll_scan("sig")
+    assert fit.bbstat.beta is saved
+    assert fit.snapshot_file == "global.h5" and not fit._has_frozen

@@ -105,7 +105,7 @@ logger = logging.getLogger(__name__)
 RESTART_MIN_IMPROVEMENT = 1e-9
 
 
-class CurvatureError(RuntimeError):
+class CurvatureError(ValueError):
     """The floating-parameter curvature cannot define a postfit covariance."""
 
 
@@ -3742,6 +3742,11 @@ class JaxFitter(ObservableUncertaintyMixin):
                 sci_opts["maxiter"] = int(maxiter)
             if gtol is not None:
                 sci_opts["gtol"] = float(gtol)
+            # SciPy's trust methods test ||g|| < gtol strictly. With
+            # tol=0 a zero gradient at a completely flat profile point can
+            # otherwise enter a singular trust-region subproblem.
+            if scipy_method in ("trust-exact", "trust-krylov", "trust-ncg", "dogleg") and not gtol:
+                sci_opts["gtol"] = np.finfo(np.float64).tiny
             if scipy_method == "trust-krylov" and use_exact_krylov:
                 sci_opts["inexact"] = False
 
@@ -4238,24 +4243,37 @@ class JaxFitter(ObservableUncertaintyMixin):
             out["mcstat_gof_pvalue"] = float("nan")
         return out
 
+    @contextmanager
+    def _profile_state(self, param):
+        """Isolate profile fits, including their freeze and postfit state."""
+        keys = ("x", "frozen_mask", "frozen_params", "_has_frozen", "cov", "cov_curv",
+                "bread", "mcstat_extra_var", "minimizer_result", "status", "edmval",
+                "_last_minimizer_method", "snapshot_file")
+        saved = {k: getattr(self, k) for k in keys}
+        beta = self.bbstat.beta if self.bbstat.enabled else None
+        try:
+            self.x = self.x.copy()
+            self.frozen_mask = self.frozen_mask.copy()
+            self.frozen_params = list(self.frozen_params)
+            self.freeze_params(param)
+            # Profile points must not replace a converged global snapshot.
+            self.snapshot_file = None
+            yield
+        finally:
+            for k, value in saved.items():
+                setattr(self, k, value)
+            if self.bbstat.enabled:
+                self.bbstat.beta = beta
+            self._invalidate_lin_cache()
+
     def profiled_nll_at_poi(self, param: str, value: float, mapping: Any = None) -> float:
         idx = self._parm_to_idx[param]
-        saved_x = self.x.copy()
-        saved_frozen = self.frozen_mask.copy()
-        saved_fnames = list(self.frozen_params)
-        saved_cov = self.cov.copy()
-        saved_res = self.minimizer_result
-        try:
+        check_profile_unblinded(self.blinding, param_index=idx, mapping=mapping)
+        with self._profile_state(param):
             self.x[idx] = float(value)
-            self.freeze_params(param)
-            self.minimize(mcstat_warm_start=False)
+            # An unconstrained signal-only nuisance can be flat at zero signal.
+            self.minimize(mcstat_warm_start=False, compute_postfit=False)
             return self.reduced_nll()
-        finally:
-            self.x = saved_x
-            self.frozen_mask = saved_frozen
-            self.frozen_params = saved_fnames
-            self.cov = saved_cov
-            self.minimizer_result = saved_res
 
     def significance(self, param: str) -> dict[str, float]:
         if param not in self._parm_to_idx:
@@ -4290,22 +4308,18 @@ class JaxFitter(ObservableUncertaintyMixin):
         nlls = np.empty(grid.size, dtype=np.float64)
         edms = np.empty(grid.size, dtype=np.float64)
         saved_x = self.x.copy()
-        saved_frozen = self.frozen_mask.copy()
-        saved_fnames = list(self.frozen_params)
-        saved_cov = self.cov.copy()
-        try:
-            self.freeze_params(param)
+        with self._profile_state(param):
             for k, gv in enumerate(grid):
                 self.x = saved_x.copy()
                 self.x[idx] = float(gv)
-                self.minimize(mcstat_warm_start=False)
+                try:
+                    self.minimize(mcstat_warm_start=False)
+                    edms[k] = self.edmval
+                except CurvatureError as exc:
+                    # The profiled likelihood remains defined at a flat point.
+                    logger.warning("Scan of %s at point %d has no EDM: %s", param, k, exc)
+                    edms[k] = np.nan
                 nlls[k] = self.reduced_nll()
-                edms[k] = self.edmval
-        finally:
-            self.x = saved_x
-            self.frozen_mask = saved_frozen
-            self.frozen_params = saved_fnames
-            self.cov = saved_cov
         d2nll = np.asarray(
             _vk.profile_q_stat(
                 jnp.asarray(nlls, dtype=self.dtype),
@@ -4681,7 +4695,7 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         nll_main = self.reduced_nll()
         nll_warm = sat_fitter.reduced_nll()
-        sat_fitter.minimize(mcstat_warm_start=False)
+        sat_fitter.minimize(mcstat_warm_start=False, compute_postfit=False)
         nll_sat = sat_fitter.reduced_nll()
         deviance = float(_vk.profile_q_stat(nll_main, nll_sat, 1.0))
         return {
