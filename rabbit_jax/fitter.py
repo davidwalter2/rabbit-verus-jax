@@ -682,8 +682,6 @@ class JaxFitter(ObservableUncertaintyMixin):
             self._sumw2_folds_j = jnp.asarray(sw2f_np[:, : self.nbins], dtype=self.dtype)
             if lk_f_np is not None:
                 lk_f_obs = lk_f_np[:, : self.nbins]
-                if not lk_f_obs.flags["C_CONTIGUOUS"]:
-                    lk_f_obs = np.ascontiguousarray(lk_f_obs)
                 k_dim_f = int(self._logk_k_dim) if self._logk_k_dim > 0 else int(
                     lk_f_obs.size // max(1, self._n_folds * self.nbins * self.nproc)
                 )
@@ -703,8 +701,8 @@ class JaxFitter(ObservableUncertaintyMixin):
                     self._logk_folds_hybrid_j, self._logk_folds_hybrid_spec, self._logk_folds_indptr_h = hyb_f
                     self._logk_folds_j = self._logk_folds_hybrid_j
                 else:
-                    self._logk_folds_obs_2d_j = jax.device_put(
-                        lk_f_obs.reshape((self._n_folds * self.nbins * self.nproc, k_dim_f))
+                    self._logk_folds_obs_2d_j = jax.device_put(lk_f_obs).reshape(
+                        (self._n_folds * self.nbins * self.nproc, k_dim_f)
                     )
                     self._logk_folds_j = self._logk_folds_obs_2d_j
                 del lk_f_obs

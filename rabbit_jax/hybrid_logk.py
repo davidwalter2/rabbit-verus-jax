@@ -68,16 +68,17 @@ def build_hybrid_logk_from_host(
     and Pass 2 (single-pass dense-block & process-major CSR packing) to Verus-verified
     native Rust (`verus/src/preprocess.rs`).
     """
-    del chunk_rows  # streaming single-pass verified Rust kernel needs no host chunk slices
     n_rows = int(n_folds) * int(nbins)
     if n_rows <= 0 or nproc <= 0 or k_dim <= 0:
         return None
 
-    arr_3d = np.asarray(arr, dtype=np.float64).reshape((n_rows, int(nproc), int(k_dim)))
+    # Preserve the fold stride. Flattening (fold, bin) would copy all
+    # observed entries when masked bins occupy the tail of every fold.
+    folds = np.asarray(arr).reshape((int(n_folds), int(nbins), int(nproc), int(k_dim)))
     dense_bytes = int(n_rows * nproc * k_dim * 8)
 
     packed = _vn.hybrid_count_and_pack(
-        arr_3d,
+        folds, chunk_rows=chunk_rows,
         thresh_num=thresh_num,
         thresh_den=thresh_den,
         min_dense_bytes=min_dense_bytes,

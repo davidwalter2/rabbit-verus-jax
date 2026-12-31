@@ -76,61 +76,204 @@ def _c_copy(arr: np.ndarray, in_place: bool) -> np.ndarray:
     return np.ascontiguousarray(arr, dtype=np.float64).copy()
 
 
+def preprocessing_workers() -> int:
+    """Limit parallel native scans to the job's CPU affinity and thread budget."""
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    requested = os.environ.get("RABBIT_PREPROCESS_THREADS", os.environ.get("OMP_NUM_THREADS", "8"))
+    return max(1, min(8, available, int(requested.split(",")[0])))
+
+
+def _map_blocks(func, count, workers):
+    if workers == 1 or count <= 1:
+        for i in range(count):
+            func(i)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(workers, count)) as pool:
+            for _ in pool.map(func, range(count)):
+                pass
+
+
+def _pack_native_blocks(
+    folds, chunk_rows, thresh_num, thresh_den, min_dense_bytes, savings_num, savings_den, force,
+):
+    """Plan globally, pack disjoint row ranges with the verified native kernels.
+
+    The observed part of each fold is contiguous even when masked rows
+    separate folds. Never concatenate the uncompressed folds on the host.
+    """
+    nf, nb, nproc, k_dim = folds.shape
+    n_rows = nf * nb
+    dense_bytes = n_rows * nproc * k_dim * 8
+    # Each worker handles at most 16 MiB of input (or one unusually wide
+    # row). Counts fit in uint16, and packed block scratch scales with
+    # this limit, independently of the card size.
+    step = max(1, min(chunk_rows, 65535, (16 << 20) // (nproc * k_dim * 8)))
+    blocks = [(f, r, min(step, nb - r)) for f in range(nf) for r in range(0, nb, step)]
+    workers = preprocessing_workers() if dense_bytes >= (32 << 20) else 1
+    counts = np.empty((len(blocks), nproc, k_dim), dtype=np.uint16)
+
+    def count(i):
+        f, r, nr = blocks[i]
+        part = np.ascontiguousarray(folds[f, r:r + nr], dtype=np.float64)
+        output = np.empty((nproc, k_dim), dtype=np.uint64)
+        if _LIB.rabbit_verus_count_col_nnz_3d(
+            _ptr(part, _F64P), nr, nproc, k_dim, _ptr(output, _U64P)
+        ) != 0:
+            raise RuntimeError("Verus count_col_nnz_3d failed")
+        counts[i] = output
+
+    _map_blocks(count, len(blocks), workers)
+    col_nnz = counts.sum(axis=0, dtype=np.uint64)
+    col_kind = np.empty((nproc, k_dim), dtype=np.uint8)
+    col_dpos = np.empty((nproc, k_dim), dtype=np.uintp)
+    d_counts = np.empty(nproc, dtype=np.uintp)
+    s_nnz_p = np.empty(nproc, dtype=np.uintp)
+    td_cols, ts_nnz = _U64(0), _U64(0)
+    if _LIB.rabbit_verus_classify_and_plan_hybrid(
+        _ptr(col_nnz, _U64P), n_rows, nproc, k_dim, int(thresh_num), int(thresh_den),
+        _ptr(col_kind, _U8P), _ptr(col_dpos, _SZP), _ptr(d_counts, _SZP),
+        _ptr(s_nnz_p, _SZP), _c.byref(td_cols), _c.byref(ts_nnz),
+    ) != 0:
+        raise RuntimeError("Verus classify_and_plan_hybrid failed")
+    est_d, est_s = int(td_cols.value), int(ts_nnz.value)
+    est_db = n_rows * est_d * 8 + est_d * 4
+    est_sb = est_s * 12 + (nproc * n_rows + 1) * 4 if est_s else 0
+    if not force and not _LIB.rabbit_verus_should_use_hybrid_logk(
+        dense_bytes, est_db + est_sb, int(min_dense_bytes), int(savings_num), int(savings_den)
+    ):
+        return None
+    if max(n_rows, est_s, k_dim) > np.iinfo(np.int32).max:
+        raise ValueError("Hybrid logk exceeds the 32-bit sparse index range")
+
+    d_col_off = np.zeros(nproc + 1, dtype=np.uintp)
+    np.cumsum(d_counts, out=d_col_off[1:])
+    d_idxs = np.empty(est_d, dtype=np.int32)
+    if _LIB.rabbit_verus_extract_dense_col_indices(
+        _ptr(col_kind, _U8P), nproc, k_dim, _ptr(d_col_off, _SZP), _ptr(d_idxs, _I32P), est_d
+    ) != 0:
+        raise RuntimeError("Verus extract_dense_col_indices failed")
+    dpids = [p for p in range(nproc) if d_counts[p]]
+    dense = {p: np.empty((n_rows, int(d_counts[p])), dtype=np.float64) for p in dpids}
+    indices = [d_idxs[d_col_off[p]:d_col_off[p + 1]] for p in dpids]
+
+    # CSR order is (process, fold, bin, column). Assign one non-overlapping
+    # interval per (process, block) before any worker starts writing.
+    per_block = np.sum(counts, axis=2, where=(col_kind == 1)[None], dtype=np.int64)
+    del counts
+    offsets = np.empty(nproc * len(blocks) + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(per_block.T.ravel(), out=offsets[1:])
+    if offsets[-1] != est_s:
+        raise RuntimeError("Inconsistent native sparse logk counts")
+    s_data = np.empty(est_s, dtype=np.float64)
+    s_idx = np.empty(est_s, dtype=np.int32)
+    s_indptr = np.empty(nproc * n_rows + 1, dtype=np.int32)
+    s_indptr[0] = 0
+    s_lrows = np.empty(est_s, dtype=np.int32)
+
+    def pack(i):
+        f, r, nr = blocks[i]
+        first = f * nb + r
+        part = np.ascontiguousarray(folds[f, r:r + nr], dtype=np.float64)
+        doff = d_col_off * np.uintp(nr)
+        nsp = int(per_block[i].sum())
+        vals = np.empty(nr * est_d, dtype=np.float64)
+        data = np.empty(nsp, dtype=np.float64)
+        idx = np.empty(nsp, dtype=np.int32)
+        ptr = np.empty(nproc * nr + 1, dtype=np.int32)
+        rows = np.empty(nsp, dtype=np.int32)
+        if _LIB.rabbit_verus_pack_hybrid_logk(
+            _ptr(part, _F64P), nr, nproc, k_dim, _ptr(col_kind, _U8P), _ptr(col_dpos, _SZP),
+            _ptr(doff, _SZP), _ptr(d_counts, _SZP), _ptr(vals, _F64P), vals.size,
+            _ptr(data, _F64P), _ptr(idx, _I32P), _ptr(ptr, _I32P), _ptr(rows, _I32P), nsp,
+        ) != 0:
+            raise RuntimeError("Verus pack_hybrid_logk failed")
+        for p in dpids:
+            dense[p][first:first + nr] = vals[doff[p]:doff[p + 1]].reshape(nr, -1)
+        for p in range(nproc):
+            off = p * len(blocks) + i
+            a, b = int(offsets[off]), int(offsets[off + 1])
+            lo, hi = int(ptr[p * nr]), int(ptr[(p + 1) * nr])
+            if b - a != hi - lo:
+                raise RuntimeError("Input changed between native logk scans")
+            s_data[a:b] = data[lo:hi]
+            s_idx[a:b] = idx[lo:hi]
+            s_lrows[a:b] = rows[lo:hi] + first
+            start = p * n_rows + first + 1
+            s_indptr[start:start + nr] = ptr[p * nr + 1:(p + 1) * nr + 1] - lo + a
+
+    _map_blocks(pack, len(blocks), workers)
+    return dpids, list(dense.values()), indices, s_data, s_idx, s_indptr, s_lrows, est_db, est_sb
+
+
 def hybrid_count_and_pack(
-    arr_3d: np.ndarray, *, thresh_num: int = 1, thresh_den: int = 4,
+    arr_3d: np.ndarray, *, chunk_rows: int = 2048, thresh_num: int = 1, thresh_den: int = 4,
     min_dense_bytes: int = 2 * 1024 * 1024, savings_num: int = 3, savings_den: int = 4, force: bool = False,
 ) -> Optional[tuple[list[int], list[np.ndarray], list[np.ndarray], np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]]:
-    arr_c = np.ascontiguousarray(arr_3d, dtype=np.float64)
-    n_rows, nproc, k_dim = arr_c.shape
-    dense_bytes = int(n_rows * nproc * k_dim * 8)
-    if (not force) and dense_bytes < int(min_dense_bytes):
+    """Accept (rows, processes, columns) or separated observed fold views."""
+    folds = np.asarray(arr_3d)
+    if folds.ndim == 3:
+        folds = folds[None]
+    nf, nb, nproc, k_dim = folds.shape
+    n_rows = nf * nb
+    dense_bytes = n_rows * nproc * k_dim * 8
+    if not force and dense_bytes < int(min_dense_bytes):
         return None
+    if min(nf, nb, nproc, k_dim, chunk_rows) < 1:
+        raise ValueError("Invalid hybrid logk dimensions or block size")
     if _LIB is not None:
-        col_nnz, col_kind, col_dpos = np.empty((nproc, k_dim), dtype=np.uint64), np.empty((nproc, k_dim), dtype=np.uint8), np.empty((nproc, k_dim), dtype=np.uintp)
-        d_counts, s_nnz_p, td_cols, ts_nnz = np.empty((nproc,), dtype=np.uintp), np.empty((nproc,), dtype=np.uintp), _U64(0), _U64(0)
-        if _LIB.rabbit_verus_count_col_nnz_3d(_ptr(arr_c, _F64P), n_rows, nproc, k_dim, _ptr(col_nnz, _U64P)) != 0:
-            raise RuntimeError("Verus count_col_nnz_3d failed")
-        if _LIB.rabbit_verus_classify_and_plan_hybrid(_ptr(col_nnz, _U64P), n_rows, nproc, k_dim, int(thresh_num), int(thresh_den), _ptr(col_kind, _U8P), _ptr(col_dpos, _SZP), _ptr(d_counts, _SZP), _ptr(s_nnz_p, _SZP), _c.byref(td_cols), _c.byref(ts_nnz)) != 0:
-            raise RuntimeError("Verus classify_and_plan_hybrid failed")
-        est_d, est_s = int(td_cols.value), int(ts_nnz.value)
-        est_db, est_sb = int(n_rows * est_d * 8 + est_d * 4), (int(est_s * 12 + (nproc * n_rows + 1) * 4) if est_s > 0 else 0)
-        if (not force) and not _LIB.rabbit_verus_should_use_hybrid_logk(dense_bytes, est_db + est_sb, int(min_dense_bytes), int(savings_num), int(savings_den)):
-            return None
-        d_col_off = np.zeros((nproc + 1,), dtype=np.uintp); np.cumsum(d_counts, out=d_col_off[1:])
-        d_idxs = np.empty((est_d,), dtype=np.int32)
-        if _LIB.rabbit_verus_extract_dense_col_indices(_ptr(col_kind, _U8P), nproc, k_dim, _ptr(d_col_off, _SZP), _ptr(d_idxs, _I32P), est_d) != 0:
-            raise RuntimeError("Verus extract_dense_col_indices failed")
-        d_val_off = (d_col_off * np.uintp(n_rows)).astype(np.uintp)
-        d_vals, s_data, s_idx, s_indptr, s_lrows = np.empty((int(d_val_off[-1]),), dtype=np.float64), np.empty((est_s,), dtype=np.float64), np.empty((est_s,), dtype=np.int32), np.empty((nproc * n_rows + 1,), dtype=np.int32), np.empty((est_s,), dtype=np.int32)
-        if _LIB.rabbit_verus_pack_hybrid_logk(_ptr(arr_c, _F64P), n_rows, nproc, k_dim, _ptr(col_kind, _U8P), _ptr(col_dpos, _SZP), _ptr(d_val_off, _SZP), _ptr(d_counts, _SZP), _ptr(d_vals, _F64P), d_vals.size, _ptr(s_data, _F64P), _ptr(s_idx, _I32P), _ptr(s_indptr, _I32P), _ptr(s_lrows, _I32P), est_s) != 0:
-            raise RuntimeError("Verus pack_hybrid_logk failed")
-        dpids = [p for p in range(nproc) if int(d_counts[p]) > 0]
-        dblks = [d_vals[int(d_val_off[p]) : int(d_val_off[p + 1])].reshape((n_rows, int(d_counts[p]))) for p in dpids]
-        dixs = [d_idxs[int(d_col_off[p]) : int(d_col_off[p + 1])] for p in dpids]
-        return dpids, dblks, dixs, s_data, s_idx, s_indptr, s_lrows, est_db, est_sb
+        return _pack_native_blocks(
+            folds, chunk_rows, thresh_num, thresh_den, min_dense_bytes, savings_num, savings_den, force,
+        )
+
+    # Portable NumPy fallback. Count within individual folds to avoid
+    # materializing a full contiguous copy when masked bins separate them.
     from . import _verified_dispatch as _vd
-    col_nnz = np.count_nonzero(arr_c, axis=0)
-    dpids, dixs, sc_p, est_db, est_s = [], [], [], 0, 0
+    col_nnz = sum(np.count_nonzero(f, axis=0) for f in folds)
+    dpids, dixs, sparse_cols, est_db, est_s = [], [], [], 0, 0
     for p in range(nproc):
         dl, sl, _ = _vd.partition_columns(col_nnz[p].tolist(), n_rows, thresh_num, thresh_den)
         da, sa = np.asarray(dl, dtype=np.int32), np.asarray(sl, dtype=np.int32)
-        sc_p.append(sa)
+        sparse_cols.append(sa)
         if da.size:
-            dpids.append(p); dixs.append(da); est_db += int(n_rows * da.size * 8 + da.size * 4)
-        est_s += int(col_nnz[p, sa].sum()) if sa.size else 0
-    est_sb = int(est_s * 12 + (nproc * n_rows + 1) * 4) if est_s else 0
-    if (not force) and not _vd.should_use_hybrid_logk(dense_bytes, est_db + est_sb, min_dense_bytes, savings_num, savings_den):
+            dpids.append(p)
+            dixs.append(da)
+            est_db += n_rows * da.size * 8 + da.size * 4
+        est_s += int(col_nnz[p, sa].sum())
+    est_sb = est_s * 12 + (nproc * n_rows + 1) * 4 if est_s else 0
+    if not force and not _vd.should_use_hybrid_logk(
+        dense_bytes, est_db + est_sb, min_dense_bytes, savings_num, savings_den
+    ):
         return None
-    dblks = [np.ascontiguousarray(arr_c[:, p, da]) for p, da in zip(dpids, dixs)]
-    sd_l, si_l, sr_l, s_indptr = [], [], [], np.zeros((nproc * n_rows + 1,), dtype=np.int32)
-    for p, sa in enumerate(sc_p):
-        if sa.size:
-            sub = arr_c[:, p, sa]; rz, cz = np.nonzero(sub)
-            if rz.size:
-                sd_l.append(sub[rz, cz]); si_l.append(sa[cz]); sr_l.append(rz.astype(np.int32))
-                s_indptr[p * n_rows + 1 : (p + 1) * n_rows + 1] = np.bincount(rz, minlength=n_rows)
-    np.cumsum(s_indptr, out=s_indptr)
-    return dpids, dblks, dixs, (np.concatenate(sd_l) if sd_l else np.zeros((0,), dtype=np.float64)), (np.concatenate(si_l) if si_l else np.zeros((0,), dtype=np.int32)), s_indptr, (np.concatenate(sr_l) if sr_l else np.zeros((0,), dtype=np.int32)), est_db, est_sb
+    if max(n_rows, est_s, k_dim) > np.iinfo(np.int32).max:
+        raise ValueError("Hybrid logk exceeds the 32-bit sparse index range")
+    dense = [np.empty((n_rows, da.size), np.float64) for da in dixs]
+    data = np.empty(est_s, dtype=np.float64)
+    indices = np.empty(est_s, dtype=np.int32)
+    ptr = np.zeros(nproc * n_rows + 1, dtype=np.int32)
+    rows = np.empty(est_s, dtype=np.int32)
+    pos = 0
+    for p, sa in enumerate(sparse_cols):
+        for f, fold in enumerate(folds):
+            for start in range(0, nb, chunk_rows):
+                part = fold[start:start + chunk_rows, p]
+                first = f * nb + start
+                if p in dpids:
+                    j = dpids.index(p)
+                    dense[j][first:first + len(part)] = part[:, dixs[j]]
+                if sa.size:
+                    sub = part[:, sa]
+                    rz, cz = np.nonzero(sub)
+                    dest = slice(pos, pos + rz.size)
+                    data[dest] = sub[rz, cz]
+                    indices[dest] = sa[cz]
+                    rows[dest] = rz + first
+                    pos += rz.size
+                    offset = p * n_rows + first + 1
+                    ptr[offset:offset + len(part)] = np.bincount(rz, minlength=len(part))
+    np.cumsum(ptr, out=ptr)
+    return dpids, dense, dixs, data, indices, ptr, rows, est_db, est_sb
 
 
 def compute_chunk_sparse_caps(s_indptr_host: np.ndarray, n_folds: int, nbins: int, nproc: int, chunk_bins: int) -> tuple[int, ...]:
