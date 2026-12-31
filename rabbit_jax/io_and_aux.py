@@ -1106,7 +1106,8 @@ class JaxFitInputData:
     ``hdata_var``, ``hdata_cov_inv``, ``hsumw`` / ``hsumw2`` / ``hkstat``,
     ``hconstraintweights``, ``hnoiidxs``, ``external_terms`` (dense & sparse,
     with ``mcstat_variance`` moment detection), ``auxiliary`` bundles,
-    ``hbetavariations``, and k-fold debiasing tensors (``hnorm_folds``,
+    legacy full-bin or compact masked-bin ``hbetavariations`` with optional
+    ``hbetavariationsprocs``, and k-fold debiasing tensors (``hnorm_folds``,
     ``hsumw2_folds``, ``hlogk_folds``, ``hlogk_folds_delta``,
     ``hmcstat_folded_syst_idx``).
     """
@@ -1150,6 +1151,7 @@ class JaxFitInputData:
         data_var: Optional[np.ndarray] = None,
         data_cov_inv: Optional[np.ndarray] = None,
         betavar: Optional[np.ndarray] = None,
+        betavar_procs: Optional[np.ndarray] = None,
         channel_info: Optional[dict[str, dict[str, Any]]] = None,
         symmetric_tensor: bool = True,
         systematic_type: str = "log_normal",
@@ -1212,14 +1214,12 @@ class JaxFitInputData:
             if constraintweights is not None
             else jnp.ones((len(obj.systs),), dtype=obj.dtype)
         )
-        obj.betavar = (
-            jnp.asarray(betavar, dtype=obj.dtype) if betavar is not None else None
-        )
 
         obj.nbins = int(obj.data_obs.shape[-1])
         obj.nbinsfull = int(obj.norm.shape[0])
         obj.nbinsmasked = obj.nbinsfull - obj.nbins
         obj.nproc = int(len(obj.procs))
+        obj.betavar, obj.betavar_procs = obj._beta_responses(betavar, betavar_procs)
         obj.nsyst = int(len(obj.systs))
         obj.nsystnoconstraint = int(len(obj.systsnoconstraint))
         obj.nsignals = int(len(obj.signals))
@@ -1290,6 +1290,47 @@ class JaxFitInputData:
             info["start"] = ibin
             info["stop"] = ibin + size
             ibin += size
+
+    def _beta_responses(
+        self,
+        responses: Optional[Union[h5py.Dataset, np.ndarray]],
+        indices: Optional[Union[h5py.Dataset, np.ndarray]],
+    ) -> tuple[Optional[jax.Array], Optional[np.ndarray]]:
+        """Validate the process map and logical shape before loading the response tensor.
+
+        Cards without a map retain the legacy full-bin layout. A process map
+        identifies compact masked-only rows, even if it names every process.
+        """
+        if responses is None:
+            if indices is not None:
+                raise ValueError("hbetavariationsprocs requires hbetavariations")
+            return None, None
+
+        procs = None
+        if indices is None:
+            expected = (self.nbinsfull, self.nbins, self.nproc)
+        else:
+            if self.sparse:
+                raise NotImplementedError("Compact beta variations require dense input")
+            if (
+                indices.ndim != 1
+                or not 0 < indices.size <= self.nproc
+                or not np.issubdtype(indices.dtype, np.integer)
+            ):
+                raise ValueError("hbetavariationsprocs must be a nonempty integer vector")
+            procs = np.asarray(indices, dtype=np.int64)
+            if not _vn.validate_index_bounds(procs, self.nproc) or np.unique(procs).size != procs.size:
+                raise ValueError(f"hbetavariationsprocs requires unique indices in [0, {self.nproc})")
+            expected = (self.nbinsmasked, self.nbins, procs.size)
+
+        from_file = isinstance(responses, h5py.Dataset)
+        shape = responses.attrs.get("original_shape", responses.shape) if from_file else responses.shape
+        if not np.array_equal(shape, expected) or responses.size != math.prod(expected):
+            raise ValueError(
+                f"hbetavariations has shape {shape} and {responses.size} entries, expected {expected}"
+            )
+        values = read_h5_array(responses) if from_file else responses
+        return jnp.asarray(values, dtype=self.dtype), procs
 
     def _load_h5(
         self,
@@ -1377,16 +1418,14 @@ class JaxFitInputData:
                 self.logk = read_h5_array(f["hlogk"])
                 self.logk_csr = None
 
-            if "hbetavariations" in f.keys():
-                self.betavar = jnp.asarray(read_h5_array(f["hbetavariations"]))
-            else:
-                self.betavar = None
-
             self.dtype = self.data_obs.dtype
             self.nbins = int(self.data_obs.shape[-1])
             self.nbinsfull = int(self.norm.shape[0])
             self.nbinsmasked = self.nbinsfull - self.nbins
             self.nproc = int(len(self.procs))
+            self.betavar, self.betavar_procs = self._beta_responses(
+                f.get("hbetavariations"), f.get("hbetavariationsprocs")
+            )
             self.nsyst = int(len(self.systs))
             self.nsystnoconstraint = int(len(self.systsnoconstraint))
             self.nsignals = int(len(self.signals))
