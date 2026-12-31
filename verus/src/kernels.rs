@@ -1,4 +1,4 @@
-//! Verified builders for all 163 Rabbit statistical, parametric-model, direct-Hessian,
+//! Verified builders for all Rabbit statistical, parametric-model, direct-Hessian,
 //! MC-stat debiasing, systematic-morphing, constraint, diagnostic, trust-region, and impact kernels.
 
 use vstd::prelude::*;
@@ -170,6 +170,15 @@ pub const KID_TRUST_REGION_RHO: usize = 159;
 pub const KID_TRUST_REGION_CAUCHY_ALPHA: usize = 160;
 pub const KID_TRUST_REGION_RADIUS_UPDATE: usize = 161;
 pub const KID_COV_TO_CORR_MATRIX: usize = 162;
+pub const KID_MCSTAT_LOO_COMBINE: usize = 163;
+pub const KID_MCSTAT_LOO_RESCALE: usize = 164;
+pub const KID_MCSTAT_LOO_RADIUS_SQUARED: usize = 165;
+pub const KID_MCSTAT_LOO_TAPER: usize = 166;
+pub const KID_MCSTAT_LOO_TANH: usize = 167;
+pub const KID_MCSTAT_LOO_SPLIT_FRACTION: usize = 168;
+pub const KID_MCSTAT_LOO_PROFILE_CORRECTION: usize = 169;
+pub const KID_MCSTAT_LOO_UNDERPOPULATED: usize = 170;
+pub const KID_MCSTAT_LOO_SHARED_ADDITIVE: usize = 171;
 
 /// Verified inline helper emitting the NaN-free double-where positive root of
 /// `a * x^2 + bb * x + c = 0`.
@@ -4641,21 +4650,242 @@ pub fn build_cov_to_corr_matrix() -> (k: Kernel)
     b.finish(out, Rank::Mat2D)
 }
 
+/// 163: Combine the full term and the sum of the delete-one terms.
+pub fn build_mcstat_loo_combine() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 172,
+        k.name_id == KID_MCSTAT_LOO_COMBINE,
+        k.n_params == 3,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(KID_MCSTAT_LOO_COMBINE, vec![Rank::Any, Rank::Any, Rank::Any]);
+    let full = b.param(0);
+    let replica_sum = b.param(1);
+    let k_val = b.param(2);
+    proof { lemma_loo_weights(2); }
+    let one = b.c(ConstVal::Int(1));
+    let valid = b.gt(k_val, one);
+    let left = b.sub(k_val, one);
+    let weight = b.safe_div(left, k_val, valid);
+    let full_term = b.mul(k_val, full);
+    let sub = b.mul(weight, replica_sum);
+    let out = b.sub(full_term, sub);
+    b.finish(out, Rank::Any)
+}
+
+/// 164: Normalize the retained fraction of the events back to the full sample.
+pub fn build_mcstat_loo_rescale() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 172,
+        k.name_id == KID_MCSTAT_LOO_RESCALE,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(KID_MCSTAT_LOO_RESCALE, vec![Rank::Any, Rank::Any]);
+    let exclusive_sum = b.param(0);
+    let k_val = b.param(1);
+    let one = b.c(ConstVal::Int(1));
+    let valid = b.gt(k_val, one);
+    let left = b.sub(k_val, one);
+    let scale = b.safe_div(k_val, left, valid);
+    let out = b.mul(exclusive_sum, scale);
+    b.finish(out, Rank::Any)
+}
+
+/// 165: Joint squared displacement for the replicas, in units of the bound.
+pub fn build_mcstat_loo_radius_squared() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 172,
+        k.name_id == KID_MCSTAT_LOO_RADIUS_SQUARED,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(KID_MCSTAT_LOO_RADIUS_SQUARED, vec![Rank::Any, Rank::Any]);
+    let sum_sq = b.param(0);
+    let k_val = b.param(1);
+    let one = b.c(ConstVal::Int(1));
+    let valid = b.gt(k_val, one);
+    let left = b.sub(k_val, one);
+    let weight = b.safe_div(left, k_val, valid);
+    let out = b.mul(weight, sum_sq);
+    b.finish(out, Rank::Any)
+}
+
+/// 166: Apply a common rational taper to all leave-one-out responses.
+pub fn build_mcstat_loo_taper() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 172,
+        k.name_id == KID_MCSTAT_LOO_TAPER,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(KID_MCSTAT_LOO_TAPER, vec![Rank::Any, Rank::Any]);
+    let x_dev = b.param(0);
+    let radius_sq = b.param(1);
+    let zero = b.c(ConstVal::Int(0));
+    let one = b.c(ConstVal::Int(1));
+    let den = b.add(one, radius_sq);
+    let valid = b.gt(den, zero);
+    let out = b.safe_div(x_dev, den, valid);
+    b.finish(out, Rank::Any)
+}
+
+/// 167: Analytically continue tanh(s)/s through zero including its derivatives.
+pub fn build_mcstat_loo_tanh() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 172,
+        k.name_id == KID_MCSTAT_LOO_TANH,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(KID_MCSTAT_LOO_TANH, vec![Rank::Any, Rank::Any]);
+    let x_dev = b.param(0);
+    let radius_sq = b.param(1);
+    let one = b.c(ConstVal::Int(1));
+    let threshold = b.c(ConstVal::Floor1e6);
+    let small = b.lt(radius_sq, threshold);
+    let regular = b.where_(small, one, radius_sq);
+    let s = b.sqrt_safe(regular);
+    let th = b.tanh(s);
+    let quotient = b.div(th, s);
+    let third = b.c(ConstVal::Rat(1, 3));
+    let coeff = b.c(ConstVal::Rat(2, 15));
+    let linear = b.mul(third, radius_sq);
+    let quadratic = b.sq(radius_sq);
+    let tail = b.mul(coeff, quadratic);
+    let leading = b.sub(one, linear);
+    let series = b.add(leading, tail);
+    let factor = b.where_(small, series, quotient);
+    let out = b.mul(x_dev, factor);
+    b.finish(out, Rank::Any)
+}
+
+/// 168: Fraction of each reference variance from processes with split MC.
+pub fn build_mcstat_loo_split_fraction() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 172,
+        k.name_id == KID_MCSTAT_LOO_SPLIT_FRACTION,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(KID_MCSTAT_LOO_SPLIT_FRACTION, vec![Rank::Any, Rank::Any]);
+    let split_var = b.param(0);
+    let total_var = b.param(1);
+    let zero = b.c(ConstVal::Int(0));
+    let valid = b.gt(total_var, zero);
+    let ratio = b.safe_div(split_var, total_var, valid);
+    let out = b.where_(valid, ratio, zero);
+    b.finish(out, Rank::Any)
+}
+
+/// 169: Per-bin profile correction for a mix of split and unsplit processes.
+pub fn build_mcstat_loo_profile_correction() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 172,
+        k.name_id == KID_MCSTAT_LOO_PROFILE_CORRECTION,
+        k.n_params == 4,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(KID_MCSTAT_LOO_PROFILE_CORRECTION, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any]);
+    let split_var = b.param(0);
+    let cur_var = b.param(1);
+    let split_ref = b.param(2);
+    let ref_var = b.param(3);
+    let zero = b.c(ConstVal::Int(0));
+    let half = b.c(ConstVal::Rat(1, 2));
+    let active = b.gt(ref_var, zero);
+    let valid = b.gt(cur_var, zero);
+    let current = b.safe_div(split_var, cur_var, valid);
+    let reference = b.safe_div(split_ref, ref_var, active);
+    let delta = b.sub(current, reference);
+    let term = b.mul(half, delta);
+    let out = b.where_(active, term, zero);
+    b.finish(out, Rank::Any)
+}
+
+/// Numeric 0/1 mask. Compare squared yield with threshold times variance
+/// directly, including the zero-variance boundary without division.
+pub fn build_mcstat_loo_underpopulated() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 172,
+        k.name_id == KID_MCSTAT_LOO_UNDERPOPULATED,
+        k.n_params == 3,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(KID_MCSTAT_LOO_UNDERPOPULATED, vec![Rank::Any, Rank::Any, Rank::Any]);
+    let retained = b.param(0);
+    let variance = b.param(1);
+    let threshold = b.param(2);
+    let square = b.sq(retained);
+    let min_square = b.mul(variance, threshold);
+    let low = b.lt(square, min_square);
+    let one = b.c(ConstVal::Int(1));
+    let zero = b.c(ConstVal::Int(0));
+    let out = b.where_(low, one, zero);
+    b.finish(out, Rank::Any)
+}
+
+/// Share an additive variation in proportion to the retained nominal where
+/// possible. Signed or empty templates use the retained event fraction.
+pub fn build_mcstat_loo_shared_additive() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 172,
+        k.name_id == KID_MCSTAT_LOO_SHARED_ADDITIVE,
+        k.n_params == 4,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_MCSTAT_LOO_SHARED_ADDITIVE, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let retained = b.param(0);
+    let positive_full = b.param(1);
+    let k_val = b.param(2);
+    let response = b.param(3);
+    let zero = b.c(ConstVal::Int(0));
+    let one = b.c(ConstVal::Int(1));
+    let valid = b.gt(positive_full, zero);
+    let ratio = b.safe_div(retained, positive_full, valid);
+    let left = b.sub(k_val, one);
+    let valid_k = b.gt(k_val, one);
+    let fraction = b.safe_div(left, k_val, valid_k);
+    let scale = b.where_(valid, ratio, fraction);
+    let out = b.mul(scale, response);
+    b.finish(out, Rank::Any)
+}
+
 /// Verified helper pushing one verified kernel while preserving the `forall` invariant in O(1) Z3 work.
 fn push_verified(ks: &mut Vec<Kernel>, k: Kernel)
     requires
         spec_well_scoped_kernel(k),
         spec_ad_safe_kernel(k),
-        k.name_id < 163,
+        k.name_id < 172,
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 163
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 172
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 1,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 163
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 172
         },
 {
     ks.push(k);
@@ -4665,13 +4895,13 @@ fn push_group_core(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 163
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 172
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 163
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 172
         },
 {
     push_verified(ks, build_rabbit_half_mthetaalpha());
@@ -4707,13 +4937,13 @@ fn push_group_param_and_hess(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 163
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 172
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 163
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 172
         },
 {
     push_verified(ks, build_shared_mu_scale());
@@ -4749,13 +4979,13 @@ fn push_group_mcstat_bb_cons(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 163
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 172
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 32,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 163
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 172
         },
 {
     push_verified(ks, build_continuous_m_penalty());
@@ -4796,13 +5026,13 @@ fn push_group_param_and_dh_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 163
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 172
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 17,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 163
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 172
         },
 {
     push_verified(ks, build_gram_schmidt_center());
@@ -4828,13 +5058,13 @@ fn push_group_bb_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 163
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 172
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 21,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 163
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 172
         },
 {
     push_verified(ks, build_bb_gamma_full_log_param_x());
@@ -4864,13 +5094,13 @@ fn push_group_mcstat_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 163
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 172
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 11,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 163
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 172
         },
 {
     push_verified(ks, build_mcstat_jackknife_w_full());
@@ -4890,13 +5120,13 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 163
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 172
         },
     ensures
-        final(ks)@.len() == old(ks)@.len() + 28,
+        final(ks)@.len() == old(ks)@.len() + 37,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 163
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 172
         },
 {
     push_verified(ks, build_schur_face_release_curvature());
@@ -4927,15 +5157,24 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     push_verified(ks, build_trust_region_cauchy_alpha());
     push_verified(ks, build_trust_region_radius_update());
     push_verified(ks, build_cov_to_corr_matrix());
+    push_verified(ks, build_mcstat_loo_combine());
+    push_verified(ks, build_mcstat_loo_rescale());
+    push_verified(ks, build_mcstat_loo_radius_squared());
+    push_verified(ks, build_mcstat_loo_taper());
+    push_verified(ks, build_mcstat_loo_tanh());
+    push_verified(ks, build_mcstat_loo_split_fraction());
+    push_verified(ks, build_mcstat_loo_profile_correction());
+    push_verified(ks, build_mcstat_loo_underpopulated());
+    push_verified(ks, build_mcstat_loo_shared_additive());
 }
 
-/// Collect all 163 Verus-verified Rabbit kernels in canonical order.
+/// Collect all Verus-verified Rabbit kernels in canonical order.
 pub fn build_all_verified_kernels() -> (ks: Vec<Kernel>)
     ensures
-        ks@.len() == 163,
+        ks@.len() == 172,
         forall|i: int| 0 <= i < ks@.len() ==> {
             let k = #[trigger] ks@[i];
-            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 163
+            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 172
         },
 {
     let mut ks: Vec<Kernel> = Vec::new();

@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 163 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 172 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -1931,6 +1931,108 @@ def cov_to_corr_matrix(cov_mat):
     return _v15
 
 
+def mcstat_loo_combine(full, replica_sum, k_val):
+    _v3 = 1.0
+    _v4 = (k_val > _v3)
+    _v5 = (k_val - _v3)
+    _v6 = (_v5 / jnp.where(_v4, k_val, 1.0))
+    _v7 = (k_val * full)
+    _v8 = (_v6 * replica_sum)
+    _v9 = (_v7 - _v8)
+    return _v9
+
+
+def mcstat_loo_rescale(exclusive_sum, k_val):
+    _v2 = 1.0
+    _v3 = (k_val > _v2)
+    _v4 = (k_val - _v2)
+    _v5 = (k_val / jnp.where(_v3, _v4, 1.0))
+    _v6 = (exclusive_sum * _v5)
+    return _v6
+
+
+def mcstat_loo_radius_squared(sum_sq, k_val):
+    _v2 = 1.0
+    _v3 = (k_val > _v2)
+    _v4 = (k_val - _v2)
+    _v5 = (_v4 / jnp.where(_v3, k_val, 1.0))
+    _v6 = (_v5 * sum_sq)
+    return _v6
+
+
+def mcstat_loo_taper(x_dev, radius_sq):
+    _v2 = 0.0
+    _v3 = 1.0
+    _v4 = (_v3 + radius_sq)
+    _v5 = (_v4 > _v2)
+    _v6 = (x_dev / jnp.where(_v5, _v4, 1.0))
+    return _v6
+
+
+def mcstat_loo_tanh(x_dev, radius_sq):
+    _v2 = 1.0
+    _v3 = 1e-6
+    _v4 = (radius_sq < _v3)
+    _v5 = jnp.where(_v4, _v2, radius_sq)
+    _v6 = jnp.where(_v5 > 0.0, jnp.sqrt(jnp.where(_v5 > 0.0, _v5, 1.0)), 0.0)
+    _v7 = jnp.tanh(_v6)
+    _v8 = (_v7 / _v6)
+    _v9 = (1.0 / 3.0)
+    _v10 = (2.0 / 15.0)
+    _v11 = (_v9 * radius_sq)
+    _v12 = jnp.square(radius_sq)
+    _v13 = (_v10 * _v12)
+    _v14 = (_v2 - _v11)
+    _v15 = (_v14 + _v13)
+    _v16 = jnp.where(_v4, _v15, _v8)
+    _v17 = (x_dev * _v16)
+    return _v17
+
+
+def mcstat_loo_split_fraction(split_var, total_var):
+    _v2 = 0.0
+    _v3 = (total_var > _v2)
+    _v4 = (split_var / jnp.where(_v3, total_var, 1.0))
+    _v5 = jnp.where(_v3, _v4, _v2)
+    return _v5
+
+
+def mcstat_loo_profile_correction(split_var, cur_var, split_ref, ref_var):
+    _v4 = 0.0
+    _v5 = (1.0 / 2.0)
+    _v6 = (ref_var > _v4)
+    _v7 = (cur_var > _v4)
+    _v8 = (split_var / jnp.where(_v7, cur_var, 1.0))
+    _v9 = (split_ref / jnp.where(_v6, ref_var, 1.0))
+    _v10 = (_v8 - _v9)
+    _v11 = (_v5 * _v10)
+    _v12 = jnp.where(_v6, _v11, _v4)
+    return _v12
+
+
+def mcstat_loo_underpopulated(retained, variance, threshold):
+    _v3 = jnp.square(retained)
+    _v4 = (variance * threshold)
+    _v5 = (_v3 < _v4)
+    _v6 = 1.0
+    _v7 = 0.0
+    _v8 = jnp.where(_v5, _v6, _v7)
+    return _v8
+
+
+def mcstat_loo_shared_additive(retained, positive_full, k_val, response):
+    _v4 = 0.0
+    _v5 = 1.0
+    _v6 = (positive_full > _v4)
+    _v7 = (retained / jnp.where(_v6, positive_full, 1.0))
+    _v8 = (k_val - _v5)
+    _v9 = (k_val > _v5)
+    _v10 = (_v8 / jnp.where(_v9, k_val, 1.0))
+    _v11 = jnp.where(_v6, _v7, _v10)
+    _v12 = (_v11 * response)
+    return _v12
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2095,4 +2197,13 @@ __all__ = [
     "trust_region_cauchy_alpha",
     "trust_region_radius_update",
     "cov_to_corr_matrix",
+    "mcstat_loo_combine",
+    "mcstat_loo_rescale",
+    "mcstat_loo_radius_squared",
+    "mcstat_loo_taper",
+    "mcstat_loo_tanh",
+    "mcstat_loo_split_fraction",
+    "mcstat_loo_profile_correction",
+    "mcstat_loo_underpopulated",
+    "mcstat_loo_shared_additive",
 ]

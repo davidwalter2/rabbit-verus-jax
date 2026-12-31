@@ -40,6 +40,7 @@ import numpy as np
 from scipy import sparse as sp_sparse
 
 from . import _verified_kernels as _vk
+from . import loo_writer as _folds
 from . import _verus_native as _vn
 
 try:
@@ -1884,7 +1885,8 @@ class SimpleTensorWriter:
         dtype: Any = np.float64,
         systematic_type: str = "log_normal",
         chunkSize: int = 1024**2,
-        logkepsilon: float = 0.0,
+        logkepsilon: float = math.log(1e-3),
+        mcstat_fold_min_kstat: float = 3.0,
         allow_negative_expectation: bool = False,
         add_bin_by_bin_stat_to_data_cov: bool = False,
     ):
@@ -1900,6 +1902,12 @@ class SimpleTensorWriter:
         self.symmetric_tensor = True
         self.chunkSize = int(chunkSize)
         self.logkepsilon = float(logkepsilon)
+        self.mcstat_fold_min_kstat = float(mcstat_fold_min_kstat)
+        if not math.isfinite(self.mcstat_fold_min_kstat) or self.mcstat_fold_min_kstat < 0:
+            raise ValueError("mcstat_fold_min_kstat must be finite and nonnegative")
+        self._folded: dict[tuple[str, str], _folds.FoldedProcess] = {}
+        self._fold_count: Optional[int] = None
+        self._implicit_groups: set[str] = set()
 
         self.channels: dict[str, dict[str, Any]] = {}
         self.nbinschan: dict[str, int] = {}
@@ -1987,9 +1995,17 @@ class SimpleTensorWriter:
         self.dict_pseudodata.setdefault(channel, {})[name] = vals.copy()
 
     def add_process(
-        self, h: Any, name: str, channel: str, *, signal: bool = False
+        self, h: Any, name: str, channel: str = "ch0", signal: bool = False,
+        variances: Any = None, fold_axis: Optional[Union[str, int]] = None,
     ) -> None:
-        vals, variances = self._flat_vals_vars(h, channel)
+        if name in self.dict_norm[channel]:
+            raise ValueError(f"Duplicate process {name} in channel {channel}")
+        folded = None
+        if fold_axis is not None:
+            vals, variances, folded = _folds.book_nominal(self, h, name, channel, fold_axis, variances)
+        else:
+            vals, stored = self._flat_vals_vars(h, channel)
+            variances = stored if variances is None else _folds._variance_override(self, variances, channel)
         if not np.all(np.isfinite(vals)):
             raise ValueError(f"Non-finite expectation for '{name}' in channel '{channel}'")
         if not self.allow_negative_expectation:
@@ -1998,6 +2014,9 @@ class SimpleTensorWriter:
             self.signals.add(name)
         else:
             self.bkgs.add(name)
+        if folded is not None:
+            self._fold_count = len(folded.nominal)
+            self._folded[channel, name] = folded
         self.dict_norm[channel][name] = vals
         self.dict_sumw2[channel][name] = variances
         self.dict_logkavg[channel].setdefault(name, {})
@@ -2124,7 +2143,9 @@ class SimpleTensorWriter:
             self.systsnoconstraint.add(name)
         if noi:
             self.systsnoi.add(name)
-        if groups:
+        if groups is None:
+            self._implicit_groups.add(name)
+        else:
             for g in groups:
                 self.dict_systgroups.setdefault(g, set()).add(name)
 
@@ -2280,12 +2301,24 @@ class SimpleTensorWriter:
         noi: bool = False,
         groups: Optional[Sequence[str]] = None,
         add_to_data_covariance: bool = False,
+        as_difference: bool = False,
+        fold_axis: Optional[Union[str, int]] = None,
     ) -> None:
         if add_to_data_covariance:
             raise NotImplementedError(
                 "add_to_data_covariance=True requires data covariance support"
             )
+        if fold_axis is not None:
+            return _folds.book_variation(
+                self, h, name, process, channel, fold_axis, kfactor=kfactor, mirror=mirror,
+                symmetrize=symmetrize, as_difference=as_difference, constrained=constrained,
+                noi=noi, groups=groups,
+            )
         norm = self.dict_norm[channel][process]
+        if as_difference:
+            def absolute(item):
+                return norm + self._flat_vals_vars(item, channel)[0]
+            h = [absolute(item) for item in h] if isinstance(h, (list, tuple)) else absolute(h)
         if isinstance(h, (list, tuple)):
             syst_up, _ = self._flat_vals_vars(h[0], channel)
             syst_dn, _ = self._flat_vals_vars(h[1], channel)
@@ -2419,6 +2452,8 @@ class SimpleTensorWriter:
                 )
             ibin += nb
 
+        # A zero nominal has no row in the sparse representation either.
+        logk[norm == 0] = 0.0
         os.makedirs(str(outfolder), exist_ok=True)
         outpath = os.path.join(str(outfolder), outfilename)
         if not outpath.endswith((".hdf5", ".h5")):
@@ -2437,9 +2472,16 @@ class SimpleTensorWriter:
         syst_to_idx = {s: i for i, s in enumerate(systs)}
         systsnoconstraint = list(natural_sort(self.systsnoconstraint))
         noiidxs = [syst_to_idx[n] for n in natural_sort(self.systsnoi)]
-        systgroups = list(natural_sort(self.dict_systgroups.keys()))
+        # Resolve implicit groups only after every channel has been booked.
+        # Fold cards follow the TensorWriter convention of one default group
+        # per nuisance. Ordinary cards retain their explicit impact labels.
+        groups = {g: members.copy() for g, members in self.dict_systgroups.items()}
+        if self._fold_count is not None:
+            for name in self._implicit_groups:
+                groups.setdefault(name, set()).add(name)
+        systgroups = list(natural_sort(groups))
         systgroupidxs = [
-            np.array([syst_to_idx[s] for s in self.dict_systgroups[g]], dtype=np.int32)
+            np.array(sorted(syst_to_idx[s] for s in groups[g]), dtype=np.int32)
             for g in systgroups
         ]
 
@@ -2551,6 +2593,7 @@ class SimpleTensorWriter:
                 write_flat_in_chunks(norm, f, "hnorm", maxChunkBytes=self.chunkSize)
                 write_flat_in_chunks(logk, f, "hlogk", maxChunkBytes=self.chunkSize)
 
+            _folds.write_folds(self, f, norm, logk, ordered_channels, procs, systs)
             write_auxiliary_to_h5(f, self.auxiliary, maxChunkBytes=self.chunkSize)
 
         return outpath

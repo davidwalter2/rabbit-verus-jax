@@ -1,5 +1,7 @@
 # rabbit-verus-jax
 
+See [Delete-one MC-stat fits](docs/LEAVE_ONE_OUT.md) for folded card production, estimator selection and validation.
+
 A standalone, TensorFlow-free drop-in replacement for [`WMass/rabbit`](https://github.com/WMass/rabbit) built around **one** engine: **a Verus-verified array-expression IR that generates the FP64 JAX kernels the fitter executes.**
 
 ```

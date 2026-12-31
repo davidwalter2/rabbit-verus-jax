@@ -20,15 +20,19 @@ def make_card(path, k=4):
     return path
 
 
-def test_tagged_leave_one_out_requires_matching_fitter(tmp_path):
+def test_tagged_leave_one_out_uses_matching_fitter(tmp_path):
     path = make_card(tmp_path / "folded.h5")
     card = FitInputData(path)
     assert card.mcstat_fold_logk == "leave_one_out"
     assert card.mcstat_fold_variation_policy == "shared_per_bin"
     # Ordinary fits can still read this file.
     JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="none"))
-    with pytest.raises(NotImplementedError, match="4-fold leave-one-out"):
-        JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
+    fit = JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
+    assert fit._use_loo and fit._fold_debias_active()
+    replicas = fit._compute_fold_yields_jax(fit.x, fit._model_tensors())
+    assert replicas.shape == (4, card.nbins)
+    with pytest.raises(ValueError, match="Cannot pool"):
+        fit._compute_fold_yields_jax(fit.x, fit._model_tensors(), halves=True)
 
 
 def test_two_folds_still_accepted(tmp_path):
@@ -111,8 +115,15 @@ def test_multiple_processes_sparse_folds(tmp_path):
     assert card.sparse and card.norm_folds.shape == (2, card.nbinsfull * card.nproc)
     assert card.nproc > 1
     JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="none"))
+    fit = JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
+    assert fit._use_loo
+    _, norms = fit._compute_fold_yields_jax(fit.x, fit._model_tensors(), return_norm=True)
+    np.testing.assert_allclose(norms, 2 * card.norm_folds.reshape(norms.shape))
+    with h5py.File(path, "a") as f:
+        del f.attrs["mcstat_fold_logk"]
+    legacy = FitInputData(path)
     with pytest.raises(NotImplementedError, match="Sparse MC-stat folds"):
-        JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
+        JaxFitter(legacy, Mu(legacy), SimpleNamespace(mcStatDebias="kfold"))
 
 
 def test_unknown_fold_convention(tmp_path):
@@ -121,3 +132,13 @@ def test_unknown_fold_convention(tmp_path):
         f.attrs["mcstat_fold_logk"] = "unknown"
     with pytest.raises(ValueError, match="mcstat_fold_logk"):
         FitInputData(path)
+
+
+def test_legacy_estimator_identified(tmp_path, caplog):
+    path = make_card(tmp_path / "legacy.h5")
+    with h5py.File(path, "a") as f:
+        del f.attrs["mcstat_fold_logk"]
+    card = FitInputData(path)
+    fit = JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
+    assert fit._fold_debias_active() and not fit._use_loo
+    assert "legacy two-group" in caplog.text

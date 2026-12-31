@@ -3,7 +3,7 @@
 Verifies:
   1. `rabbit_jax/_verified_kernels.py` matches the Verus-verified Rust emitter
      (`emit_rabbit_jax --check`) byte-for-byte — zero hand-edited drift.
-  2. All 163 Verus-generated kernels execute cleanly under `jax.jit` and
+  2. All Verus-generated kernels execute cleanly under `jax.jit` and
      produce finite FP64 values & gradients at critical edge cases
      (`nobs == 0`, `nexp == nobs`, `disc == 0`, `beta0 == 0`, empty sparse
      `logk`, `|u| < 1e-4` Taylor switch, `betamask == True`, negative
@@ -38,7 +38,7 @@ from rabbit_jax import _verified_kernels as vk  # noqa: E402
 def test_verified_kernels_match_verus_emitter_byte_for_byte():
     gen_py = _PY_ROOT / "rabbit_jax" / "_verified_kernels.py"
     assert gen_py.is_file(), f"Missing generated kernels file: {gen_py}"
-    assert len(vk.__all__) == 163
+    assert len(vk.__all__) == 172
     bin_path = _REPO_ROOT / "verus" / "build" / "emit_rabbit_jax"
     if not bin_path.is_file():
         bin_path = _REPO_ROOT / "verus_jax" / "build" / "emit_rabbit_jax"

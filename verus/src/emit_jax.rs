@@ -4,7 +4,7 @@
 //!
 //! 100% inside `verus!{}`: 0 `admit`, 0 `assume`, 0 `external_body`, 0 `assume_specification`.
 //! Verus statically proves:
-//!   - Every kernel ID `0..163` maps to a total signature.
+//!   - Every kernel ID `0..172` maps to a total signature.
 //!   - `Expr::Exp(_)` is statically unreachable on AD-safe kernels (`spec_ad_safe_expr`).
 //!   - `emit_module` is total and panic-free on all well-scoped, AD-safe kernels.
 
@@ -351,9 +351,9 @@ fn kernel_sig_90_130(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     }
 }
 
-fn kernel_sig_130_163(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
+fn kernel_sig_130_172(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        130 <= name_id && name_id < 163,
+        130 <= name_id && name_id < 172,
 {
     if name_id == KID_MCSTAT_SPLIT_MEAT_COV_APPLY {
         ("mcstat_split_meat_cov_apply", vec!["v_val", "u_val", "vu_val", "vsum_val"])
@@ -419,6 +419,24 @@ fn kernel_sig_130_163(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
         ("trust_region_cauchy_alpha", vec!["grad_vec", "hess_mat", "tr_radius"])
     } else if name_id == KID_TRUST_REGION_RADIUS_UPDATE {
         ("trust_region_radius_update", vec!["tr_radius", "step_norm", "rho", "max_radius"])
+    } else if name_id == KID_MCSTAT_LOO_COMBINE {
+        ("mcstat_loo_combine", vec!["full", "replica_sum", "k_val"])
+    } else if name_id == KID_MCSTAT_LOO_RESCALE {
+        ("mcstat_loo_rescale", vec!["exclusive_sum", "k_val"])
+    } else if name_id == KID_MCSTAT_LOO_RADIUS_SQUARED {
+        ("mcstat_loo_radius_squared", vec!["sum_sq", "k_val"])
+    } else if name_id == KID_MCSTAT_LOO_TAPER {
+        ("mcstat_loo_taper", vec!["x_dev", "radius_sq"])
+    } else if name_id == KID_MCSTAT_LOO_TANH {
+        ("mcstat_loo_tanh", vec!["x_dev", "radius_sq"])
+    } else if name_id == KID_MCSTAT_LOO_SPLIT_FRACTION {
+        ("mcstat_loo_split_fraction", vec!["split_var", "total_var"])
+    } else if name_id == KID_MCSTAT_LOO_PROFILE_CORRECTION {
+        ("mcstat_loo_profile_correction", vec!["split_var", "cur_var", "split_ref", "ref_var"])
+    } else if name_id == KID_MCSTAT_LOO_UNDERPOPULATED {
+        ("mcstat_loo_underpopulated", vec!["retained", "variance", "threshold"])
+    } else if name_id == KID_MCSTAT_LOO_SHARED_ADDITIVE {
+        ("mcstat_loo_shared_additive", vec!["retained", "positive_full", "k_val", "response"])
     } else {
         ("cov_to_corr_matrix", vec!["cov_mat"])
     }
@@ -426,7 +444,7 @@ fn kernel_sig_130_163(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
 
 fn kernel_signature(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        name_id < 163,
+        name_id < 172,
 {
     if name_id < 45 {
         kernel_sig_0_45(name_id)
@@ -435,7 +453,7 @@ fn kernel_signature(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     } else if name_id < 130 {
         kernel_sig_90_130(name_id)
     } else {
-        kernel_sig_130_163(name_id)
+        kernel_sig_130_172(name_id)
     }
 }
 
@@ -610,7 +628,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
             let k = #[trigger] kernels@[i];
             spec_well_scoped_kernel(k)
                 && spec_ad_safe_kernel(k)
-                && k.name_id < 163
+                && k.name_id < 172
         },
 {
     let mut out: Vec<u8> = Vec::new();
@@ -641,7 +659,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
                 let k = #[trigger] kernels@[i];
                 spec_well_scoped_kernel(k)
                     && spec_ad_safe_kernel(k)
-                    && k.name_id < 163
+                    && k.name_id < 172
             },
         decreases nk - ki,
     {

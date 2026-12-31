@@ -38,6 +38,7 @@ from scipy.stats import norm as scipy_norm
 
 from . import _verified_dispatch as _vd
 from . import _verified_kernels as _vk
+from . import loo as _loo
 from . import bin_dgemm as _bd
 from .bbstat import JaxBinByBinStat
 from .bin_dgemm import _is_oom_error
@@ -422,9 +423,6 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         # Prepare dense or sparse norm arrays
         self.sparse = isinstance(indata.norm, SparseTensorData)
-        if (self.sparse and getattr(self.options, "mcStatDebias", None) == "kfold"
-                and getattr(indata, "norm_folds", None) is not None):
-            raise NotImplementedError("Sparse MC-stat folds are not supported by the JAX kfold fitter")
         if self.sparse:
             self._norm_sp: SparseTensorData = indata.norm
             self._norm_vals = jnp.asarray(self._norm_sp.values, dtype=self.dtype)
@@ -538,16 +536,17 @@ class JaxFitter(ObservableUncertaintyMixin):
         self._n_folds: Optional[int] = None
         self._jackknife_weights: Optional[tuple[float, float, float]] = None
 
+        self._loo_empty = None
+        self._use_loo = False
+        if self.mcStatDebias == "kfold" and getattr(indata, "norm_folds", None) is None:
+            logger.warning("kfold requested without MC-stat folds. Debiasing is inactive.")
         if self.mcStatDebias == "kfold" and getattr(indata, "norm_folds", None) is not None:
-            # Leave-one-out responses describe different samples than the
-            # half-split kernels below. At k=2 the two constructions coincide.
-            k = int(indata.norm_folds.shape[0])
-            if k > 2 and getattr(indata, "mcstat_fold_logk", None) == "leave_one_out":
-                raise NotImplementedError(
-                    f"This card uses {k}-fold leave-one-out MC statistics. "
-                    "The JAX kfold fitter currently uses two groups. "
-                    "Use the matching leave-one-out fitter for this card."
-                )
+            # New TensorWriter cards carry leave-one-out variations. Legacy
+            # dense split tensors contain individual folds and retain their
+            # historical two-group interpretation.
+            self._use_loo = getattr(indata, "mcstat_fold_logk", None) == "leave_one_out"
+            if self.sparse and not self._use_loo:
+                raise NotImplementedError("Sparse MC-stat folds require a leave_one_out card")
             nf_np = np.array(indata.norm_folds, dtype=np.float64, copy=True)
             sw2f_np = (
                 np.array(indata.sumw2_folds, dtype=np.float64, copy=True)
@@ -555,7 +554,20 @@ class JaxFitter(ObservableUncertaintyMixin):
                 else np.zeros_like(nf_np)
             )
             self._n_folds = int(nf_np.shape[0])
-            self._jackknife_weights = jackknife_weights(self._n_folds)
+            if self._use_loo:
+                if self._n_folds < 2 or getattr(indata, "sumw2_folds", None) is None:
+                    raise ValueError("Delete-one fitting requires at least two folds and their variances")
+                if self.sparse:
+                    nf_np = _loo.expand_nominals(nf_np, indata.norm)
+                    sw2f_np = _loo.expand_nominals(sw2f_np, indata.norm)
+            else:
+                if self._n_folds > 2:
+                    logger.warning(
+                        "Using legacy two-group MC-stat debiasing for %d untagged folds. "
+                        "Rewrite the card with the current TensorWriter for delete-one debiasing.",
+                        self._n_folds,
+                    )
+                self._jackknife_weights = jackknife_weights(self._n_folds)
             nbf = int(nf_np.shape[1])
 
             min_ks = float(getattr(self.options, "mcStatFoldMinKstat", 0.0) or 0.0)
@@ -564,7 +576,7 @@ class JaxFitter(ObservableUncertaintyMixin):
             lk_f_np: Optional[np.ndarray] = None
             if getattr(indata, "logk_folds", None) is not None:
                 lk_f_raw = indata.logk_folds
-                if isinstance(lk_f_raw, np.ndarray) and lk_f_raw.dtype == np.float64 and lk_f_raw.flags.writeable:
+                if isinstance(lk_f_raw, np.ndarray) and lk_f_raw.dtype == np.float64 and (self._use_loo or lk_f_raw.flags.writeable):
                     lk_f_np = lk_f_raw
                 else:
                     lk_f_np = np.array(lk_f_raw, dtype=np.float64, copy=True)
@@ -580,7 +592,9 @@ class JaxFitter(ObservableUncertaintyMixin):
                 512 * 1024 * 1024,
                 1024,
             )
-            if min_ks > 0.0 and getattr(indata, "sumw2_folds", None) is not None:
+            if self._use_loo:
+                _loo.prepare(self, indata, nf_np, sw2f_np, lk_host_raw, lk_f_np, min_ks, max_dev, fold_chunk_bins)
+            elif min_ks > 0.0 and getattr(indata, "sumw2_folds", None) is not None:
                 opt_out = opt_out_low_kstat_fold_templates(
                     self._norm_dense_np[:nbf],
                     sumw_np[:nbf],
@@ -598,7 +612,7 @@ class JaxFitter(ObservableUncertaintyMixin):
                 sw2f_np = opt_out["sumw2_folds"]
                 lk_f_np = opt_out.get("logk_folds", lk_f_np)
 
-            if max_dev > 0.0 and lk_f_np is not None and lk_host_raw is not None:
+            if not self._use_loo and max_dev > 0.0 and lk_f_np is not None and lk_host_raw is not None:
                 shared = share_noisy_fold_templates(
                     self._norm_dense_np[:nbf],
                     nf_np,
@@ -706,6 +720,17 @@ class JaxFitter(ObservableUncertaintyMixin):
             (self.mcStatDebias == "continuousM" and self.mcstat_M is not None)
             or self._fold_debias_active()
         )
+
+        # Additive templates are linearized at the physical model default.
+        # A change of signal strength must not rescale the contracted shift.
+        self._additive_scale = None
+        if self.systematic_type == "normal":
+            self._additive_scale = jnp.ones((1, self.nproc), dtype=self.dtype)
+            if self.nparams:
+                default = jnp.asarray(xparam_def, dtype=self.dtype)
+                if not self.allowNegativeParam and self.npoi:
+                    default = default.at[:self.npoi].set(_vk.positivity_square_map(default[:self.npoi]))
+                self._additive_scale = self.param_model.compute(default, full=True)
 
         # Initialize observation state
         self._nobs_j = jnp.asarray(self.nobs_np, dtype=self.dtype)
@@ -879,6 +904,7 @@ class JaxFitter(ObservableUncertaintyMixin):
         self, nobs: Any, varnobs: Optional[Any] = None
     ) -> None:
         n_arr = np.asarray(nobs, dtype=np.float64).ravel()[: self.nbins]
+        _loo.check_observations(self, n_arr)
         self.nobs_np = n_arr
         self._nobs_j = jnp.asarray(n_arr, dtype=self.dtype)
         self._lognobs_j = jnp.log(jnp.where(self._nobs_j > 0.0, self._nobs_j, 1.0))
@@ -1171,20 +1197,21 @@ class JaxFitter(ObservableUncertaintyMixin):
         if self._logk_is_sparse:
             nnz_norm = int(self._norm_vals.shape[0])
             if self.systematic_type == "normal":
-                return _vk.expected_norm_sparse_normal(
-                    self._norm_vals,
+                delta = _vk.expected_norm_sparse_normal(
+                    jnp.zeros_like(self._norm_vals),
                     self._norm_rows,
                     self._norm_cols,
                     self._lk_vals,
                     self._lk_rows,
                     self._lk_cols,
                     mta,
-                    rnorm,
+                    self._additive_scale[:nb],
                     nnz_norm,
                     self.nbinsfull,
                     self.nproc,
                     nb,
                 )
+                return _vk.mcstat_fold_yield_normal(norm_dense_j[:nb], rnorm, delta, 1.0)
             return _vk.expected_norm_sparse_log_normal(
                 self._norm_vals,
                 self._norm_rows,
@@ -1206,13 +1233,14 @@ class JaxFitter(ObservableUncertaintyMixin):
             assert lk_buf is not None
             delta = hybrid_logk_matvec(lk_buf, spec, mta)
             if self.systematic_type == "normal":
-                return (norm_dense_j[:nb] + delta) * rnorm
+                return _vk.mcstat_fold_yield_normal(norm_dense_j[:nb], rnorm, delta, self._additive_scale[:nb])
             return norm_dense_j[:nb] * jnp.exp(jnp.clip(delta, -500.0, 500.0)) * rnorm
 
         lk_2d = self._logk_full_2d_j if full else logk_obs_2d_j
         assert lk_2d is not None
         if self.systematic_type == "normal":
-            return _vk.expected_norm_dense_normal(norm_dense_j, lk_2d, mta, rnorm, nb, self.nproc)
+            delta = jnp.matmul(lk_2d, mta).reshape((nb, self.nproc))
+            return _vk.mcstat_fold_yield_normal(norm_dense_j[:nb], rnorm, delta, self._additive_scale[:nb])
         return _vk.expected_norm_dense_log_normal(norm_dense_j, lk_2d, mta, rnorm, nb, self.nproc)
 
     def _compute_fold_yields_jax(
@@ -1231,6 +1259,15 @@ class JaxFitter(ObservableUncertaintyMixin):
         assert nf is not None
         k = int(self._n_folds) if self._n_folds is not None else int(nf.shape[0])
         split = lk_f_2d is not None
+
+        if self._use_loo:
+            if halves:
+                raise ValueError("Cannot pool leave-one-out replicas into halves")
+            _, rnorm, theta = self._rnorm_and_theta(x, full=False)
+            mta = _rabbit_half_mthetaalpha(theta, self.symmetric_tensor)
+            norms = _loo.replica_norms(self, nf, logk_obs_2d_j, lk_f_2d, rnorm, theta, mta)
+            yields = jnp.sum(norms, axis=-1)
+            return (yields, norms) if return_norm else yields
 
         if halves and split:
             out = self._compute_fold_yields_jax(
@@ -1271,7 +1308,9 @@ class JaxFitter(ObservableUncertaintyMixin):
         if log_normal:
             normcentral = rnorm[None, :, :] * jnp.exp(jnp.clip(logsnorm, -500.0, 500.0)) * norm_t
         else:
-            normcentral = norm_t * rnorm[None, :, :] + add_scale * logsnorm
+            normcentral = _vk.mcstat_fold_yield_normal(
+                norm_t, rnorm, logsnorm, add_scale * self._additive_scale[:self.nbins]
+            )
 
         nexp = jnp.sum(normcentral, axis=-1)
         if return_norm:
@@ -1379,6 +1418,28 @@ class JaxFitter(ObservableUncertaintyMixin):
                     lbeta_val = lb
         return self._data_nll_scalar(nexp_p, nobs, varnobs) + lbeta_val
 
+    def _replica_loss_sum(self, x, mt, nobs, lognobs, varnobs, beta0, *,
+                          profile=True, full_nll=False, raw=None):
+        """Profile each replica independently, keeping the full-sample kstat."""
+        yields, norms = self._compute_fold_yields_jax(
+            x, mt, return_norm=True, norm_folds_override=raw
+        )
+
+        def one(n, norm):
+            fixed = None
+            if not profile and self.bbstat.enabled:
+                _, _, beta = self.bbstat.profile_and_apply(
+                    n, norm, nobs, varnobs, lognobs, profile=True, full=False,
+                    add_ubeta=False, beta0=beta0,
+                )
+                if beta is not None:
+                    fixed = jax.lax.stop_gradient(beta)
+            return self._profile_single_term(
+                n, norm, nobs, lognobs, varnobs, beta0, profile=profile,
+                full_nll=full_nll, add_ubeta=False, fixed_beta=fixed,
+            )
+        return jnp.sum(jax.vmap(one)(yields, norms))
+
     def _compute_nll_jax(
         self,
         x: jax.Array,
@@ -1428,7 +1489,12 @@ class JaxFitter(ObservableUncertaintyMixin):
             fixed_beta=fixed_beta,
         )
 
-        if kfold_active:
+        if kfold_active and self._use_loo:
+            replica_sum = self._replica_loss_sum(
+                x, mt, nobs, lognobs, varnobs, beta0, profile=profile, full_nll=full_nll
+            )
+            data_and_bb = _vk.mcstat_loo_combine(full_term, replica_sum, self._n_folds)
+        elif kfold_active:
             assert self._jackknife_weights is not None
             w_full, w_A, w_B = self._jackknife_weights
             n_halves, norm_halves = self._compute_fold_yields_jax(
@@ -1492,7 +1558,13 @@ class JaxFitter(ObservableUncertaintyMixin):
         # Exact BB-stat compensator matching upstream Fitter._compute_mcstat_bb_compensator
         if dref_j is not None and vref_j is not None and (kfold_active or meat or (use_kfold and self.mcStatDebias == "continuousM")):
             u = self._mcstat_bb_u(norm_full)
-            if u is not None:
+            if u is not None and kfold_active and self._use_loo:
+                static_lite = self.bbstat.binByBinStatMode == "lite" and not self.bbstat.dynamic
+                total = self.bbstat.varbeta if static_lite else self.bbstat._indata_sumw2
+                data_and_bb = data_and_bb + _loo.profile_correction(
+                    u, dref_j, vref_j, jnp.sum(mt[4], axis=0), total[:self.nbins], static_lite
+                )
+            elif u is not None:
                 data_and_bb = data_and_bb + compute_mcstat_bb_compensator(
                     u, dref_j, vref_j, fold_debias=kfold_active, meat=meat
                 )
@@ -1566,7 +1638,13 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         fold_active = self.mcStatDebias == "kfold" and model_tensors[2] is not None
 
-        if fold_active:
+        if fold_active and self._use_loo:
+            # The full sample can differ from the replica mean after a
+            # nonlinear variation. Use its actual yield for both curvatures.
+            per_fold = self._compute_fold_yields_jax(x, model_tensors) if debiased else None
+            n_sumfold = nexp_full
+            nref = jax.lax.stop_gradient(nexp_full)
+        elif fold_active:
             per_fold = self._compute_fold_yields_jax(x, model_tensors, halves=False, return_norm=False)
             assert isinstance(per_fold, jax.Array)
             n_sumfold = jnp.sum(per_fold, axis=0)
@@ -1602,8 +1680,11 @@ class JaxFitter(ObservableUncertaintyMixin):
         if fold_active and debiased:
             assert per_fold is not None and self._n_folds is not None
             r_f = per_fold - jax.lax.stop_gradient(per_fold)
-            coeff = self._n_folds / (self._n_folds - 1.0)
-            s_gn = 0.5 * coeff * (_quad(r_sum) - _quad(r_f))
+            if self._use_loo:
+                s_gn = 0.5 * _vk.mcstat_loo_combine(_quad(r_sum), _quad(r_f), self._n_folds)
+            else:
+                coeff = self._n_folds / (self._n_folds - 1.0)
+                s_gn = 0.5 * coeff * (_quad(r_sum) - _quad(r_f))
         else:
             s_gn = 0.5 * _quad(r_sum)
 
@@ -1784,6 +1865,10 @@ class JaxFitter(ObservableUncertaintyMixin):
         """True when exact per-bin cached linearization applies (zero approximation)."""
         return bool(
             (not self.covarianceFit)
+            # The cached linearization and bin DGEMM assume two halves.
+            # Differentiate the actual replica objective by JVP instead.
+            and not self._use_loo
+            and self.systematic_type != "normal"
             and (self.allowNegativeParam or self.npoi == 0)
             and (not self._logk_is_sparse)
             and self._has_logk
@@ -3130,10 +3215,12 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         use_jit = bool(getattr(self.options, "jitCompile", True))
         wrap = jax.jit if use_jit else (lambda fn: fn)
-        assert self._jackknife_weights is not None
-        _, w_A, w_B = self._jackknife_weights
-
-        def _half_loss(x, F, nobs, lognobs, varnobs, beta0, mt):
+        def _replica_loss(x, F, nobs, lognobs, varnobs, beta0, mt):
+            if self._use_loo:
+                total = self._replica_loss_sum(x, mt, nobs, lognobs, varnobs, beta0, raw=F)
+                return _vk.mcstat_loo_combine(0.0, total, self._n_folds)
+            assert self._jackknife_weights is not None
+            _, w_A, w_B = self._jackknife_weights
             n_halves, norm_halves = self._compute_fold_yields_jax(
                 x, mt, halves=True, return_norm=True, norm_folds_override=F
             )
@@ -3176,14 +3263,14 @@ class JaxFitter(ObservableUncertaintyMixin):
             def x_transpose(F_, pv_):
                 return jax.grad(
                     lambda F__: jax.jvp(
-                        lambda z_: _half_loss(z_, F__, nobs, lognobs, varnobs, beta0, mt), (x,), (pv_,)
+                        lambda z_: _replica_loss(z_, F__, nobs, lognobs, varnobs, beta0, mt), (x,), (pv_,)
                     )[1]
                 )(F_)
 
             def x_times(F_, w_):
                 return jax.grad(
                     lambda z_: jax.jvp(
-                        lambda F__: _half_loss(z_, F__, nobs, lognobs, varnobs, beta0, mt), (F_,), (w_,)
+                        lambda F__: _replica_loss(z_, F__, nobs, lognobs, varnobs, beta0, mt), (F_,), (w_,)
                     )[1]
                 )(x)
 

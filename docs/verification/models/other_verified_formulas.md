@@ -2,7 +2,7 @@
 
 # Other Verified Formulas — `Rabbit (Profile Likelihood Fits)`
 
-> **92 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **101 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 
 **Symbols:** $\eta$: Rapidity evolution exponent · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
 
@@ -1028,3 +1028,100 @@ $$
 - **Edge-case / AD guards:** when $t_{1} \le 0$, returns $0$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; mat2d array output; 1 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_cov_to_corr_matrix`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `mcstat_loo_combine`
+*163: Combine the full term and the sum of the delete-one terms.*
+
+$$
+f(\mathrm{full}, \mathrm{replica}_{\mathrm{sum}}, k_{\mathrm{val}}) = k_{\mathrm{val}} \cdot \mathrm{full} - \frac{k_{\mathrm{val}} - 1}{\begin{cases} k_{\mathrm{val}}, & k_{\mathrm{val}} > 1 \\ 1, & \text{otherwise} \end{cases}} \cdot \mathrm{replica}_{\mathrm{sum}}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_combine`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `mcstat_loo_rescale`
+*164: Normalize the retained fraction of the events back to the full sample.*
+
+$$
+f(\mathrm{exclusive}_{\mathrm{sum}}, k_{\mathrm{val}}) = \mathrm{exclusive}_{\mathrm{sum}} \cdot \frac{k_{\mathrm{val}}}{\begin{cases} k_{\mathrm{val}} - 1, & k_{\mathrm{val}} > 1 \\ 1, & \text{otherwise} \end{cases}}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_rescale`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `mcstat_loo_radius_squared`
+*165: Joint squared displacement for the replicas, in units of the bound.*
+
+$$
+f(\mathrm{sum}_{\mathrm{sq}}, k_{\mathrm{val}}) = \frac{k_{\mathrm{val}} - 1}{\begin{cases} k_{\mathrm{val}}, & k_{\mathrm{val}} > 1 \\ 1, & \text{otherwise} \end{cases}} \cdot \mathrm{sum}_{\mathrm{sq}}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_radius_squared`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `mcstat_loo_taper`
+*166: Apply a common rational taper to all leave-one-out responses.*
+
+$$
+f(x_{\mathrm{dev}}, \mathrm{radius}_{\mathrm{sq}}) = \frac{x_{\mathrm{dev}}}{1 + \mathrm{radius}_{\mathrm{sq}}}
+$$
+
+- **Edge-case / AD guards:** when $1 + \mathrm{radius}_{\mathrm{sq}} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_taper`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `mcstat_loo_tanh`
+*167: Analytically continue tanh(s)/s through zero including its derivatives.*
+
+$$
+\begin{aligned}
+t_{1} &= \sqrt{\begin{cases} 1, & \mathrm{radius}_{\mathrm{sq}} < 1e-06 \\ \mathrm{radius}_{\mathrm{sq}}, & \text{otherwise} \end{cases}} \\
+f(x_{\mathrm{dev}}, \mathrm{radius}_{\mathrm{sq}}) &= x_{\mathrm{dev}} \cdot \begin{cases} 1 - \frac{1}{3} \cdot \mathrm{radius}_{\mathrm{sq}} + \frac{2}{15} \cdot \mathrm{radius}_{\mathrm{sq}}^2, & \mathrm{radius}_{\mathrm{sq}} < 1e-06 \\ \frac{\tanh\!\left(t_{1}\right)}{t_{1}}, & \text{otherwise} \end{cases}
+\end{aligned}
+$$
+
+- **Edge-case / AD guards:** when $\begin{cases} 1, & \mathrm{radius}_{\mathrm{sq}} < 1e-06 \\ \mathrm{radius}_{\mathrm{sq}}, & \text{otherwise} \end{cases} \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_tanh`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `mcstat_loo_split_fraction`
+*168: Fraction of each reference variance from processes with split MC.*
+
+$$
+f(\mathrm{split}_{\mathrm{var}}, \mathrm{total}_{\mathrm{var}}) = \frac{\mathrm{split}_{\mathrm{var}}}{\mathrm{total}_{\mathrm{var}}}
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{total}_{\mathrm{var}} \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_split_fraction`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `mcstat_loo_profile_correction`
+*169: Per-bin profile correction for a mix of split and unsplit processes.*
+
+$$
+f(\mathrm{split}_{\mathrm{var}}, \mathrm{cur}_{\mathrm{var}}, \mathrm{split}_{\mathrm{ref}}, \mathrm{ref}_{\mathrm{var}}) = \frac{1}{2} \cdot \left(\frac{\mathrm{split}_{\mathrm{var}}}{\mathrm{cur}_{\mathrm{var}}} - \frac{\mathrm{split}_{\mathrm{ref}}}{\mathrm{ref}_{\mathrm{var}}}\right)
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{cur}_{\mathrm{var}} \le 0$, returns $1$ (AD-safe); when $\mathrm{ref}_{\mathrm{var}} \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_profile_correction`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `mcstat_loo_underpopulated`
+*Numeric 0/1 mask.*
+
+$$
+f(\mathrm{retained}, \mathrm{variance}, \mathrm{threshold}) = \begin{cases} 1, & \mathrm{retained}^2 < \mathrm{variance} \cdot \mathrm{threshold} \\ 0, & \text{otherwise} \end{cases}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_underpopulated`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `mcstat_loo_shared_additive`
+*Share an additive variation in proportion to the retained nominal where possible.*
+
+$$
+f(\mathrm{retained}, \mathrm{positive}_{\mathrm{full}}, k_{\mathrm{val}}, \mathrm{response}) = \begin{cases} \frac{\mathrm{retained}}{\mathrm{positive}_{\mathrm{full}}}, & \mathrm{positive}_{\mathrm{full}} > 0 \\ \frac{k_{\mathrm{val}} - 1}{\begin{cases} k_{\mathrm{val}}, & k_{\mathrm{val}} > 1 \\ 1, & \text{otherwise} \end{cases}}, & \text{otherwise} \end{cases} \cdot \mathrm{response}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_shared_additive`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`

@@ -808,6 +808,26 @@ pub proof fn lemma_fold_bound_taper_properties(x: int, k: int)
     assert((-x) * k * k == -num) by (nonlinear_arith) requires num == x * k * k;
 }
 
+/// Delete-one jackknife identities with denominators cleared. The weights
+/// sum to one and remove a term proportional to inverse sample size.
+/// For additive templates a diagonal fold pair occurs in k-1 replicas,
+/// an off-diagonal pair in k-2. Their final coefficients are 0 and k/(k-1).
+pub proof fn lemma_loo_weights(k: int)
+    requires
+        k >= 2,
+    ensures
+        k - 1 > 0,
+        k * k - k * (k - 1) == k,
+        k * (k - 1) - (k - 1) * k == 0,
+        k * k * (k - 1) * (k - 1) - (k - 1) * (k - 1) * k * k == 0,
+        k * (k - 1) - k * (k - 2) == k,
+{
+    assert(k * k * (k - 1) * (k - 1) == (k - 1) * (k - 1) * k * k) by (nonlinear_arith);
+    assert(k * k - k * (k - 1) == k) by (nonlinear_arith);
+    assert(k * (k - 1) - (k - 1) * k == 0) by (nonlinear_arith);
+    assert(k * (k - 1) - k * (k - 2) == k) by (nonlinear_arith);
+}
+
 /// Exact unbiasedness of the k-fold split-half jackknife weights:
 /// `w_full - w_A - w_B = k^2/(2ab) - a/(2b) - b/(2a) = 1` for every `k = a + b` (`a, b >= 1`).
 pub proof fn lemma_jackknife_weights_unbiased(a: int, b: int)

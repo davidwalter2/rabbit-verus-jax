@@ -766,6 +766,9 @@ class JaxBinByBinStat:
             )
             kstat = self.kstat[:nbins]
             betamask = self.betamask[:nbins]
+            if self.binByBinStatMode == "lite" and self.binByBinStatType != "normal-additive":
+                # A replica may have no active MC even at finite full-sample kstat.
+                betamask = betamask | (n_active == 0.0)
             if self.dynamic:
                 assert sbeta_dyn is not None
                 sbeta_profile = sbeta_dyn[:nbins]
