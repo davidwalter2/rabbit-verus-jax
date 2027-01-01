@@ -1179,6 +1179,7 @@ def _run_single_jax_dataset(
             "edmval": edm,
             "status": status,
             "covstatus": covstatus,
+            "postfit_profile": False,
         }
         if args.fullNll:
             out["nllvalfull"] = nll_red + fitter.full_nll_offset()
@@ -1388,6 +1389,17 @@ def _run_single_jax_dataset(
 
         if (not args.noChi2) and (not args.prefitOnly) and (not args.noFit) and (not fitter.constraints):
             out.update(fitter.saturated_test(nll_red, no_hessian=args.noHessian))
+            # The stock plotter selects the calibrated q and p-value only
+            # on a saturated path. Without q it doubles nllvalreduced,
+            # which would include the unbinned density in a joint fit.
+            out["postfit_profile"] = not args.noPostfitProfileBB and (
+                not fitter.unbinned_terms or "mcstat_gof_q" in out
+            )
+            if not out["postfit_profile"]:
+                out["chi2_saturated"] = out["chi2"]
+                out["ndf_saturated"] = out["ndfsat"]
+                if "mcstat_gof_pvalue" in out:
+                    out["mcstat_pvalue_saturated"] = out["mcstat_gof_pvalue"]
 
         if args.significance is not None:
             out["significance"] = {t: fitter.significance(t) for t in sig_targets}

@@ -73,6 +73,11 @@ def test_unbinned_cli(tmp_path):
     np.testing.assert_allclose(result["chi2"], ((values[0] - 1.03) / .1)**2, atol=1.e-10)
     np.testing.assert_allclose(result["nllvalreduced"], reference(values), atol=2.e-10)
     np.testing.assert_allclose(jax.grad(reference)(values), 0., atol=1.e-5)
+    # The stock plotter must receive the binned statistic even though
+    # nllvalreduced includes the unbinned density at the joint optimum.
+    assert not result["postfit_profile"]
+    assert result["chi2_saturated"] == result["chi2"]
+    assert result["ndf_saturated"] == result["ndfsat"]
 
 
 def test_blind_transitions(tmp_path):

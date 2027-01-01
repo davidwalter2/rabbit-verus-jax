@@ -63,6 +63,14 @@ that inverse curvature alone understates the conditional contribution to
 postfit covariance and affects histogram impacts. The parameter fit,
 its covariance and likelihood scans are separate.
 
+For the saturated test, use `mcstat_gof_pvalue` from a folded fit.
+The ordinary χ² survival function can give a different probability.
+The automatic mode of stock `rabbit_plot_hists.py` reads the saved
+calibration via `postfit_profile` or the explicit saturated statistic
+when the reduced likelihood includes unbinned terms or the output
+keeps bin-by-bin parameters fixed. For old JAX files without this flag,
+read the stored probability directly or regenerate the file.
+
 For postfit histogram χ² with MC-stat de-biasing, two matrices have
 different roles. The inverse of the chosen curvature (observed or Fisher)
 propagates fluctuations of the data and auxiliary measurements through the

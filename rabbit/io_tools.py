@@ -536,6 +536,13 @@ def _convert_tree_for_wums(obj: Any) -> Any:
     return obj
 
 
+_SATURATED_FIELDS = (
+    "postfit_profile", "ndfsat", "mcstat_gof_q", "mcstat_gof_pvalue",
+    "mcstat_gof_mean", "mcstat_gof_var", "chi2_saturated", "ndf_saturated",
+    "mcstat_pvalue_saturated",
+)
+
+
 def _scan_histograms(scans):
     """Rabbit's plotter reads a categorical scan axis and multiplies ΔNLL by two."""
     seen = set()
@@ -669,11 +676,7 @@ def write_fitresults_hdf5(
                 for extra in (
                     "chi2",
                     "ndf",
-                    "ndfsat",
-                    "mcstat_gof_q",
-                    "mcstat_gof_pvalue",
-                    "mcstat_gof_mean",
-                    "mcstat_gof_var",
+                    *_SATURATED_FIELDS,
                     "significance",
                     "scans",
                     "limits",
@@ -829,7 +832,7 @@ def write_fitresults_hdf5(
             if r.get("chi2") is not None:
                 g.attrs["chi2"] = float(r["chi2"])
                 g.attrs["ndf"] = int(r.get("ndf", 0))
-            for scalar in ("ndfsat", "mcstat_gof_q", "mcstat_gof_pvalue", "mcstat_gof_mean", "mcstat_gof_var"):
+            for scalar in _SATURATED_FIELDS:
                 if scalar in r:
                     g.attrs[scalar] = r[scalar]
             if r.get("significance"):

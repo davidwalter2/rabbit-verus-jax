@@ -207,3 +207,41 @@ def test_no_chi_square_reference_at_zero_effective_dof():
     result = mcstat_gof(1., np.ones(2), np.ones(2), (1, 1), trace_AinvH=4.)
     assert result["nu"] == 0.
     assert np.isnan(result["pvalue"]) and np.isnan(result["var"])
+
+
+@pytest.mark.parametrize("flags", [[], ["--noPostfitProfileBB"], ["--noChi2"], ["--prefitOnly"]])
+def test_saturated_plot_metadata(flags, tmp_path):
+    """The default histogram plot must retain the calibrated probability."""
+    import h5py
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    cli = _load_rabbit_fit_module()
+    fit = _model(4)
+    args = cli.make_parser().parse_args([
+        "input.hdf5", "--mcStatDebias", "kfold", "--mcStatDebiasCov", "sandwich",
+        "--covMode", "fisher", *flags,
+    ])
+    result = cli._run_single_jax_dataset(
+        fit, fit.indata, args, dataset_kind="data", nobs=fit.indata.data_obs,
+        varnobs=None, do_blinding=False,
+    )
+    path = tmp_path / "folded.h5"
+    io_tools.write_fitresults_hdf5(path, {"results": result}, {})
+    with h5py.File(path, "r") as saved:
+        r = io_tools.get_fitresult(saved)
+        if "--noChi2" in flags or "--prefitOnly" in flags:
+            assert not r["postfit_profile"]
+            assert "chi2_saturated" not in r and "ndfsat" not in r
+            return
+        assert r["mcstat_gof_q"] == r["chi2"]
+        assert r["ndfsat"] == r["ndf"]
+        p = r["mcstat_gof_pvalue"]
+        assert np.isfinite(p) and abs(p - chi2.sf(r["chi2"], r["ndf"])) > 1.e-5
+        if "--noPostfitProfileBB" in flags:
+            assert not r["postfit_profile"]
+            assert r["chi2_saturated"] == r["chi2"]
+            assert r["ndf_saturated"] == r["ndfsat"]
+            assert r["mcstat_pvalue_saturated"] == p
+        else:
+            assert r["postfit_profile"]
+            assert p == result["mcstat_gof_pvalue"]
