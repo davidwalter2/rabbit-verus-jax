@@ -126,3 +126,64 @@ def test_oom_reduces_window_and_preserves_fallback(monkeypatch):
     monkeypatch.setattr(direct_loo, "_evaluate", unexpected)
     with pytest.raises(RuntimeError, match="bad index"):
         direct_loo.assemble(fit, jnp.asarray(fit.x), "observed")
+
+
+def test_shared_optouts_full_gamma_and_ordinary(monkeypatch, caplog):
+    data = _card(4)
+    data.sumw2_folds[:, 0, 0] *= 80.
+    v = np.array(data.sumw2)
+    v[0, 0] *= 80.
+    data.sumw2 = jnp.asarray(v)
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), _default_options(
+        mcStatDebias="kfold", mcStatDebiasCov="sandwich",
+        mcStatFoldMinKstat=20., mcStatFoldMaxDeviation=1.e-4, mcStatFoldBound=.1,
+        binByBinStatMode="full", binByBinStatType="gamma",
+        allowNegativeParam=True, forceBinDgemm=True,
+    ))
+    fit.set_nobs(data.data_obs)
+    fit.x = np.array([1.03, -.2])
+    assert np.count_nonzero(fit.mcstat_fold_optout_templates) > 0
+    assert np.count_nonzero(fit.mcstat_fold_shared_templates) > 0
+
+    def matrices():
+        with fit._ordinary_likelihood():
+            warm = fit.loss_val_grad_hess()[2]
+        return [warm, fit.loss_hess(), fit.fisher_curvature(), fit.mcstat_split_meat()]
+
+    direct = matrices()
+    assert set(fit._direct_loo_builders) == {"ordinary", "observed", "fisher", "split"}
+    monkeypatch.setattr(direct_loo, "_MAX_LOCAL_BYTES", 0)
+    with caplog.at_level("INFO"):
+        for actual, expected in zip(direct, matrices()):
+            np.testing.assert_allclose(actual, expected, atol=1.e-9, rtol=1.e-10)
+    assert "local weights need" in caplog.text
+
+
+def test_build_oom_does_not_retry_projection(monkeypatch):
+    fit = make_fit(4)
+    builds = []
+    def build(*args):
+        builds.append(1)
+        raise RuntimeError("RESOURCE_EXHAUSTED: out of memory")
+    monkeypatch.setattr(direct_loo, "_local", lambda *args: build)
+    for i in range(2):
+        assert direct_loo.assemble(fit, jnp.asarray(fit.x), "observed") is None
+    assert builds == [1]
+    assert not fit._direct_loo_kernels
+    assert fit._direct_loo_windows == {"observed": 0}
+
+
+def test_remember_smaller_projection(monkeypatch):
+    fit = make_fit(4)
+    attempts = []
+    evaluate = direct_loo._evaluate
+    def shrink(*args):
+        attempts.append(args[-2])
+        if args[-2] > 2:
+            raise RuntimeError("RESOURCE_EXHAUSTED: out of memory")
+        return evaluate(*args)
+    monkeypatch.setattr(direct_loo, "_evaluate", shrink)
+    for i in range(2):
+        _assert_matrix(fit.loss_hess(), _REFERENCE[4]["observed"])
+    assert attempts == [4, 2, 2]
+    assert len(fit._direct_loo_builders) == 1

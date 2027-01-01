@@ -155,9 +155,7 @@ def _factory(fit, mode, split, table, cb):
     n, p = fit.nbins, fit.nproc
     k = fit._n_folds
     ns = fit.nsyst
-    pm_procs = None if table is None else table[3]
     nlin = 0 if table is None else len(table[1])
-    build = _local(fit, mode, split, pm_procs)
     obs, ip, spec = bd.make_bin_chunk_materializer(fit, is_folds=False, cb=cb)
     ptr = _pointers(ip, spec, cb, n, p, 1)
     ptr_f = None
@@ -205,27 +203,30 @@ def _factory(fit, mode, split, table, cb):
         return h
 
     wrap = jax.jit if getattr(fit.options, "jitCompile", True) else (lambda fn: fn)
-    return wrap(build), wrap(project), ptr, ptr_f
+    return wrap(project), ptr, ptr_f
 
 
-def _evaluate(fit, x, mode, split, table, cb, return_jax):
+def _evaluate(fit, mode, split, table, factors, cb, mt):
     key = (mode, cb)
     if key not in fit._direct_loo_kernels:
         fit._direct_loo_kernels[key] = _factory(fit, mode, split, table, cb)
-    build, project, ptr, ptr_f = fit._direct_loo_kernels[key]
-    args = fit._current_args()
-    mt = args[-1]
-    w, d1, corr = build(x, *args)
-    covered = indices = pidx = coeff = None
+    project, ptr, ptr_f = fit._direct_loo_kernels[key]
+    pidx = coeff = None
     prior = fit.cw[fit.nparams:]
+    if table is not None:
+        _, _, lin, _, pidx, coeff = table
+        prior = jnp.concatenate([fit.cw[lin], prior])
+    h = project(*factors, mt[1], mt[3] if split else None, pidx, coeff, ptr, ptr_f, prior)
+    return h.block_until_ready()
+
+
+def _finish(fit, x, mode, table, args, h, return_jax):
+    mt = args[-1]
+    covered = indices = None
     nlin = 0
     if table is not None:
-        covered, indices, lin, _, pidx, coeff = table
+        covered, indices = table[:2]
         nlin = len(indices)
-        prior = jnp.concatenate([fit.cw[lin], prior])
-    h = project(w, d1, corr, mt[1], mt[3] if split else None, pidx, coeff, ptr, ptr_f, prior)
-    h.block_until_ready()
-    del w
     chunk = {
         "ordinary": fit._jit_hessp_ordinary_chunk,
         "observed": fit._jit_hessp_chunk,
@@ -263,13 +264,40 @@ def assemble(fit, x, mode, *, return_jax=False):
     if table is not None:
         dim += int(table[3].size)
         columns += len(table[1])
-    if fit.nbins * dim * dim * 8 > _MAX_LOCAL_BYTES:
+    memory = fit.nbins * dim * dim * 8
+    if memory > _MAX_LOCAL_BYTES:
+        if mode not in fit._direct_loo_over_budget:
+            logger.info("Delete-one %s local weights need %d bytes (budget %d), using chunked HVP",
+                        mode, memory, _MAX_LOCAL_BYTES)
+            fit._direct_loo_over_budget.add(mode)
         return None
     cb = vd.choose_fold_chunk_size_safe(fit.nbins, max(8, dim * columns * 8 * 4),
                                         _CHUNK_BYTES, 2048)
+    cb = min(cb, fit._direct_loo_windows.get(mode, cb))
+    if not cb:
+        return None
+
+    # Build the local curvature once per point. A smaller projection window
+    # cannot shrink this allocation. Synchronize to identify its failures.
+    args = fit._current_args()
+    try:
+        if mode not in fit._direct_loo_builders:
+            build = _local(fit, mode, split, None if table is None else table[3])
+            if getattr(fit.options, "jitCompile", True):
+                build = jax.jit(build)
+            fit._direct_loo_builders[mode] = build
+        factors = jax.block_until_ready(fit._direct_loo_builders[mode](x, *args))
+    except Exception as exc:
+        if not bd._is_oom_error(exc):
+            raise
+        fit._direct_loo_windows[mode] = 0
+        logger.warning("Delete-one %s weight construction ran out of memory, using chunked HVP", mode)
+        return None
+
     while True:
         try:
-            return _evaluate(fit, x, mode, split, table, cb, return_jax)
+            h = _evaluate(fit, mode, split, table, factors, cb, args[-1])
+            break
         except Exception as exc:
             if not bd._is_oom_error(exc):
                 raise
@@ -277,4 +305,13 @@ def assemble(fit, x, mode, *, return_jax=False):
                 logger.warning("Delete-one %s exceeded available memory, using chunked HVP", mode)
                 return None
             cb = max(1, cb // 2)
+            fit._direct_loo_windows[mode] = cb
             logger.info("Retrying delete-one %s with %d bins per chunk", mode, cb)
+    del factors
+    try:
+        return _finish(fit, x, mode, table, args, h, return_jax)
+    except Exception as exc:
+        if not bd._is_oom_error(exc):
+            raise
+        logger.warning("Delete-one %s model rows exhausted memory, using chunked HVP", mode)
+        return None

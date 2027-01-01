@@ -1896,6 +1896,9 @@ class JaxFitter(ObservableUncertaintyMixin):
             jax.vmap(_hessp_only, in_axes=(None, 0, None, None, None, None, None, None))
         )
         self._direct_loo_kernels = {}
+        self._direct_loo_builders = {}
+        self._direct_loo_windows = {}
+        self._direct_loo_over_budget = set()
         self._jit_hessp_ordinary_chunk = wrap(
             jax.vmap(_hessp_only_ordinary, in_axes=(None, 0, None, None, None, None, None, None))
         )
