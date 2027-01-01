@@ -1126,11 +1126,12 @@ class JaxFitInputData:
         filename: Optional[Union[str, Path]] = None,
         pseudodata: Optional[Sequence[str]] = None,
         host_memory: bool = False,
-        *, fold_read_mode: str = "dense",
+        *, fold_read_mode: str = "dense", cache_fold_norms: bool = False,
     ):
         if fold_read_mode not in ("auto", "compact", "dense"):
             raise ValueError("Invalid fold_read_mode")
         self._fold_read_mode = fold_read_mode
+        self._cache_fold_norms = cache_fold_norms
         del host_memory  # JAX handles device placement transparently
         self.filename = str(filename) if filename is not None else None
         if filename is not None:
@@ -1440,7 +1441,9 @@ class JaxFitInputData:
         if delta:
             from . import fold_input
             ds = f["hlogk_folds_delta"]
-            self.logk_folds_delta = fold_input.read(ds, shape("hlogk_folds_delta"), self._fold_read_mode)
+            self.logk_folds_delta = fold_input.read(
+                ds, shape("hlogk_folds_delta"), self._fold_read_mode, cache_norms=self._cache_fold_norms,
+            )
             if self.logk_folds_delta is None:
                 self.logk_folds_delta = read_h5_array(ds)
 

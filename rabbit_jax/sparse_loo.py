@@ -8,6 +8,7 @@ import jax.numpy as jnp
 
 from . import _verified_kernels as vk
 from . import loo
+from .fold_input import FoldBlocks
 from .loo_protection import _replica_nominals, protection_masks
 
 
@@ -49,7 +50,6 @@ def validate_response(fit, response):
 
 def _prepare_delta(fit, delta, shared):
     """Upload only the deltas that can change an observed prediction."""
-    from .fold_input import FoldBlocks
     from .hybrid_logk import build_hybrid_logk_from_host
 
     obs = fit._obs_support
@@ -58,7 +58,8 @@ def _prepare_delta(fit, delta, shared):
         fit._logk_folds_j = fit._logk_folds_obs_2d_j
         return
     if fit._disable_hybrid_logk:
-        raise ValueError("Compact sparse folds require hybrid packing")
+        raise ValueError("Compact sparse folds require hybrid packing. With disableHybridLogk=True "
+                         "load FitInputData with fold_read_mode='dense'.")
     selected = delta.select(obs)
     if shared.any():
         # The bound couples folds of the same cell only. A shared cell
@@ -109,7 +110,10 @@ def prepare(fit, data, nf, vf, min_ks, max_dev, chunk, diagnostics):
             step = min(chunk, max(1, (128 << 20) // (k * max(1, len(syst)) * 8)))
             for start in range(0, norm.nnz, step):
                 part = slice(start, start + step)
-                d = np.linalg.norm(delta[:, part], axis=-1)
+                if isinstance(delta, FoldBlocks):
+                    d = delta.delta_norms(part)
+                else:
+                    d = np.linalg.norm(np.asarray(delta[:, part], dtype=np.float64, order="C"), axis=-1)
                 if fit.systematic_type == "normal":
                     n = np.abs(nom[part])
                     d = np.divide(d, n, out=np.zeros_like(d), where=n > 0)

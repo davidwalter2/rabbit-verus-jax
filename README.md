@@ -62,7 +62,11 @@ Use `--foldReadMode dense` for the original array layout or
 get NumPy arrays by default and can opt in via
 `FitInputData(path, fold_read_mode="auto")`. For sparse cards the packer
 keeps only observed cells with separate fold responses. Their support is
-unchanged on disk. Legacy multi-group cards keep their existing layout.
+unchanged on disk. With a positive `--mcStatFoldMaxDeviation` the CLI caches
+FP64 lengths of wide sparse response rows during compression, up to 64 MiB.
+Python callers can request the same optimization with `cache_fold_norms=True`.
+Both read modes use FP64 for the decision, including on float32 input.
+Legacy multi-group cards keep their existing layout.
 
 Run your existing `rabbit` commands or Python imports unchanged:
 

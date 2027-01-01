@@ -1341,6 +1341,7 @@ def _run(args, parser, argv):
     read_mode = args.foldReadMode if args.mcStatDebias == "kfold" else "dense"
     indata = rinputdata.FitInputData(
         args.filename, pseudodata=args.pseudoData, fold_read_mode=read_mode,
+        cache_fold_norms=args.mcStatFoldMaxDeviation > 0.,
     )
 
     if args.expectSignal and not args.allowNegativeParam:

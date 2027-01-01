@@ -95,7 +95,7 @@ def test_no_or_all_shared(share_all, monkeypatch, tmp_path):
 
     ref = init()
     obj.logk_folds_delta = blocks(tmp_path, monkeypatch, obj.logk_folds_delta)
-    with pytest.raises(ValueError, match="hybrid"):
+    with pytest.raises(ValueError, match="hybrid.*fold_read_mode='dense'"):
         init(disableHybridLogk=True)
     got = init()
     assert bool(got._loo_shared.all()) == share_all
@@ -104,3 +104,57 @@ def test_no_or_all_shared(share_all, monkeypatch, tmp_path):
     x = np.array([1.01, -.09, .23])
     for a, b in zip(got.loss_val_grad(x), ref.loss_val_grad(x), strict=True):
         np.testing.assert_allclose(a, b, rtol=2.e-12, atol=2.e-12)
+
+
+def test_close_cut_float32(tmp_path, monkeypatch):
+    """The threshold lies strictly between the FP32 and FP64 lengths."""
+    from rabbit_jax.fitter import JaxFitter, _default_options
+    from rabbit_jax.param_models import Mu
+
+    data = card(tmp_path, True, "log_normal", 2)
+    values = np.ones((*data.logk_folds_delta.shape[:2], 2), dtype=np.float32)
+    values[1] *= -1
+    data.mcstat_folded_syst_idx = np.arange(2)
+    threshold = .5 * (float(np.sqrt(np.float32(2.))) + np.sqrt(2.))
+    assert np.linalg.norm(values[0, 0]).item() < threshold < np.sqrt(2.)
+    compact = blocks(tmp_path, monkeypatch, values)
+    for limit, shared in [(threshold, True), (np.sqrt(2.), False)]:
+        opts = _default_options(mcStatDebias="kfold", allowNegativeParam=True,
+                                mcStatFoldMinKstat=0., mcStatFoldMaxDeviation=limit)
+        for delta in (values, compact):
+            data.logk_folds_delta = delta
+            fit_obj = JaxFitter(data, Mu(data, allowNegativeParam=True), opts)
+            assert bool(np.any(fit_obj._loo_shared)) == shared
+
+
+@pytest.mark.parametrize("cap, width, cached", [(96, 33, True), (95, 33, False), (96, 31, False)])
+def test_protection_lengths(tmp_path, monkeypatch, cap, width, cached):
+    import h5py
+
+    # Force a partial final tile and multiple workers.
+    rng = np.random.default_rng(490)
+    values = rng.normal(size=(2, 6, width)).astype(np.float32)
+    expected = np.linalg.norm(values.astype(np.float64), axis=-1)
+    monkeypatch.setattr(fold_input, "_TILE_BYTES", 8 * width * 4)
+    monkeypatch.setattr(fold_input, "_READ_BYTES", 8 * width * 8)
+    monkeypatch.setattr(fold_input, "_NORM_BYTES", cap)
+    monkeypatch.setattr(native, "preprocessing_workers", lambda: 2)
+    with h5py.File(tmp_path / "lengths.h5", "w") as root:
+        ds = root.create_dataset("delta", data=values.ravel())
+        plain = fold_input.read(ds, values.shape, "compact")
+        assert plain._norms is None
+        store = fold_input.read(ds, values.shape, "compact", cache_norms=True)
+    assert (store._norms is not None) == cached
+    np.testing.assert_array_equal(store[:, :], values)
+    if cached:
+        assert not store._norms.flags.writeable
+        def unexpected(*args):
+            pytest.fail("Protection decoded an already summarized tile")
+        monkeypatch.setattr(fold_input.FoldBlocks, "_copy", unexpected)
+    for rows in (slice(None), slice(1, None, 2), np.array([0, 2, 3, 5])):
+        selected = store.select(rows)
+        for part in (slice(0, 2), slice(2, 12), slice(0, 0)):
+            result = selected.delta_norms(part)
+            np.testing.assert_array_equal(result, expected[:, rows][:, part])
+            result[...] = 0.
+    np.testing.assert_array_equal(store.delta_norms(slice(None)), expected)
