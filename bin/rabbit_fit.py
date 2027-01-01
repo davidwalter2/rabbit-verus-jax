@@ -894,6 +894,56 @@ def _saturated_projection_result(args, mapping, fitter, indices):
     return bucket
 
 
+def _observation_columns(args, indata):
+    """Select named columns without falling back to the real observations."""
+    if args.pseudoData is None:
+        yield None, np.asarray(indata.data_obs, dtype=np.float64), (
+            None if indata.data_var is None else np.asarray(indata.data_var, dtype=np.float64)
+        )
+        return
+
+    names = list(indata.pseudodatanames)
+    if not names or len(set(names)) != len(names) or not all(names):
+        raise ValueError("--pseudoData requires nonempty, distinct dataset names")
+    shape = (np.size(indata.data_obs), len(names))
+    obs = np.asarray(indata.pseudodata_obs, dtype=np.float64)
+    if obs.ndim == 1:
+        obs = obs[:, None]
+    if obs.shape != shape:
+        raise ValueError(f"Expected pseudodata shape {shape}, got {obs.shape}")
+    var = indata.pseudodata_var
+    if var is not None:
+        var = np.asarray(var, dtype=np.float64)
+        if var.shape == shape[:1]:
+            var = np.broadcast_to(var[:, None], shape)
+        if var.shape != shape:
+            raise ValueError(f"Expected pseudodata variance shape {shape}, got {var.shape}")
+    for i, name in enumerate(names):
+        yield name, obs[:, i], None if var is None else var[:, i]
+
+
+def _fit_datasets(args, indata):
+    """Apply the same requested fit sequence to every selected column."""
+    columns = list(_observation_columns(args, indata))
+    rng = np.random.default_rng(int(args.seed)) if any(t > 0 for t in args.toys) else None
+    for request in args.toys:
+        if request < -1:
+            raise ValueError("Use -t -1 for Asimov, 0 for observations or a positive toy count")
+        for t in (range(1, request + 1) if request > 0 else (request,)):
+            for name, obs, var in columns:
+                suffix = "" if name is None else f"_{name}"
+                if t == -1:
+                    # Named Asimov data and their statistical variances come
+                    # from the model, independent of the selected observation.
+                    yield "results_asimov" + suffix, "asimov", obs, var if name is None else None, None
+                elif t == 0:
+                    yield "results" + suffix, "data", obs, var, None
+                else:
+                    # Preserve the existing zero-based JAX keys for unnamed toys.
+                    key = f"results_toy_{t - 1}" if name is None else f"results_toy{t}{suffix}"
+                    yield key, "toy", obs, var, rng
+
+
 def _run_single_jax_dataset(
     fitter: Any,
     indata: Any,
@@ -1578,67 +1628,14 @@ def _run(args, parser, argv):
     fitter.tau = float(args.regularizationStrength)
 
     results_by_key: dict[str, dict[str, Any]] = {}
-    data_obs = np.asarray(indata.data_obs, dtype=np.float64)
-    data_var = None if indata.data_var is None else np.asarray(indata.data_var, dtype=np.float64)
-
-    if args.pseudoData is not None and indata.pseudodata_obs is not None:
-        pd_obs_all = np.asarray(indata.pseudodata_obs, dtype=np.float64)
-        pd_var_all = None if indata.pseudodata_var is None else np.asarray(indata.pseudodata_var, dtype=np.float64)
-        for idx, pd_name in enumerate(indata.pseudodatanames):
-            obs_i = pd_obs_all[:, idx] if pd_obs_all.ndim >= 2 else pd_obs_all
-            var_i = (
-                (pd_var_all[:, idx] if pd_var_all.ndim >= 2 else pd_var_all)
-                if pd_var_all is not None
-                else None
-            )
-            results_by_key[f"results_{pd_name}"] = _run_single_jax_dataset(
-                fitter,
-                indata,
-                args,
-                dataset_kind="pseudodata",
-                nobs=obs_i,
-                varnobs=var_i,
-                do_blinding=False,
-                mappings=mappings,
-            )
-    else:
-        for tval in args.toys:
-            if tval == 0:
-                results_by_key["results"] = _run_single_jax_dataset(
-                    fitter,
-                    indata,
-                    args,
-                    dataset_kind="data",
-                    nobs=data_obs,
-                    varnobs=data_var,
-                    do_blinding=do_blinding,
-                    mappings=mappings,
-                )
-            elif tval == -1:
-                results_by_key["results_asimov"] = _run_single_jax_dataset(
-                    fitter,
-                    indata,
-                    args,
-                    dataset_kind="asimov",
-                    nobs=data_obs,
-                    varnobs=data_var,
-                    do_blinding=do_blinding,
-                    mappings=mappings,
-                )
-            elif tval > 0:
-                rng = np.random.default_rng(int(args.seed))
-                for ti in range(tval):
-                    results_by_key[f"results_toy_{ti}"] = _run_single_jax_dataset(
-                        fitter,
-                        indata,
-                        args,
-                        dataset_kind="toy",
-                        nobs=data_obs,
-                        varnobs=data_var,
-                        toy_rng=rng,
-                        do_blinding=False,
-                        mappings=mappings,
-                    )
+    for key, kind, obs, var, rng in _fit_datasets(args, indata):
+        if key in results_by_key:
+            raise ValueError(f"Duplicate fit result {key!r} requested")
+        results_by_key[key] = _run_single_jax_dataset(
+            fitter, indata, args,
+            dataset_kind=kind, nobs=obs, varnobs=var, toy_rng=rng,
+            do_blinding=do_blinding and kind == "data", mappings=mappings,
+        )
 
     all_names = [p.decode("utf-8") if isinstance(p, bytes) else str(p) for p in fitter.parms]
     poi_names = all_names[: fitter.npoi]

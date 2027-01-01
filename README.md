@@ -44,6 +44,13 @@ To keep the CUDA driver from initializing other GPUs on shared nodes, set
 `with rabbit_jax.response_shards.placement(options):` around input and model
 construction, fitting, and diagnostics when selecting a device subset.
 
+The fit selection in `-t` also applies to named `--pseudoData` columns.
+For a column `uncorr`, the default `-t -1` uses the Asimov prediction and
+writes `results_asimov_uncorr`. Use `-t 0` to fit that column's observations
+and write `results_uncorr`. As in stock Rabbit, the observed fit uses the
+normal blinding settings. Positive counts write `results_toy1_uncorr`,
+`results_toy2_uncorr` and so on. Unnamed toys keep their zero-based JAX keys.
+
 For Poisson fits with full gamma bin-by-bin statistics, every observed bin
 needs a nonnegative total rate, even when its count is zero. For example,
 if only negative yields contribute and their gamma centres require positive

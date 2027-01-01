@@ -69,3 +69,92 @@ def test_explicit_prior_mean_survives_expect_signal():
         fit, data, args, dataset_kind="data", nobs=data.data_obs, varnobs=None, do_blinding=False,
     )
     assert result["prefit_params"][0] == fit.x0[0] == 1.6
+
+
+def _pseudo_card(tmp_path):
+    import hist
+    from rabbit.tensorwriter import TensorWriter
+
+    w = TensorWriter()
+    w.add_channel([hist.axis.Integer(0, 2, name="bin", flow=False)], "ch0")
+    w.add_process(np.array([100., 150.]), "testPseudoRate", signal=True)
+    w.add_data(np.array([90., 135.]), "ch0")
+    w.add_pseudodata(np.array([110., 165.]), "up", "ch0")
+    w.add_pseudodata(np.array([90., 135.]), "down", "ch0")
+    return w.write(tmp_path)
+
+
+def test_named_datasets_follow_toys(tmp_path):
+    import h5py
+    from rabbit import io_tools
+
+    cli = _load_rabbit_fit_module()
+    card = _pseudo_card(tmp_path)
+
+    def run(label, *opts):
+        dest = tmp_path / label
+        assert cli.main([str(card), "-o", str(dest), "--noBinByBinStat",
+                         "--allowNegativeParam", "--saveHists", "--noChi2",
+                         "--unblind", ".*", "--seed", "4242", *opts]) == 0
+        return dest / "fitresults.hdf5"
+
+    def observed(path, result):
+        with h5py.File(path) as f:
+            r = io_tools.get_fitresult(f, result)
+            return r["mappings"]["BaseMapping"]["channels"]["ch0"]["hist_nobs"].get().values()
+
+    default = run("default", "--pseudoData", "up")
+    with h5py.File(default) as f:
+        assert {k for k in f if k.startswith("results")} == {"results_asimov_up"}
+    np.testing.assert_array_equal(observed(default, "asimov_up"), [100., 150.])
+
+    mixed = run("mixed", "-t", "0", "-1", "2", "--pseudoData")
+    repeat = run("repeat", "-t", "2", "--pseudoData")
+    with h5py.File(mixed) as f:
+        assert {k for k in f if k.startswith("results")} == {
+            f"results{suffix}_{label}" for suffix in ("", "_asimov", "_toy1", "_toy2")
+            for label in ("up", "down")
+        }
+    for label, data in [("up", [110., 165.]), ("down", [90., 135.])]:
+        np.testing.assert_array_equal(observed(mixed, label), data)
+        np.testing.assert_array_equal(observed(mixed, f"asimov_{label}"), [100., 150.])
+        for t in (1, 2):
+            key = f"toy{t}_{label}"
+            np.testing.assert_array_equal(observed(mixed, key), observed(repeat, key))
+    assert not np.array_equal(observed(mixed, "toy1_up"), observed(mixed, "toy1_down"))
+
+
+def test_named_data_blinding_isolated(tmp_path):
+    from tests.test_blind_lifecycle import run, values
+
+    card = _pseudo_card(tmp_path)
+    mixed = run(card, tmp_path / "mixed", "-t", "0", "-1", "--pseudoData", "down")
+    data = run(card, tmp_path / "data", "-t", "0")
+    # The selected column has the same contents as this artificial card's
+    # observations. Never include offsets in assertion diagnostics.
+    if not np.allclose(values(mixed, "down"), values(data), atol=1.e-7, rtol=0.):
+        pytest.fail("The named data column used a different blinding policy")
+    if not np.allclose(values(mixed, "asimov_down"), 1., atol=1.e-7, rtol=0.):
+        pytest.fail("A data offset leaked into a named Asimov fit")
+
+
+def test_named_data_columns_and_labels():
+    from types import SimpleNamespace
+
+    cli = _load_rabbit_fit_module()
+    args = SimpleNamespace(pseudoData=[], toys=[-1, 0])
+    data = SimpleNamespace(
+        pseudodatanames=["a", "b"], data_obs=np.zeros(2),
+        pseudodata_obs=np.array([[1., 2.], [3., 4.]]),
+        pseudodata_var=np.array([[11., 12.], [13., 14.]]),
+    )
+    a, b, c, d = list(cli._fit_datasets(args, data))
+    assert a[3] is None and b[3] is None
+    np.testing.assert_array_equal(c[3], [11., 13.])
+    np.testing.assert_array_equal(d[3], [12., 14.])
+    data.pseudodata_var = np.ones(3)
+    with pytest.raises(ValueError, match="variance shape"):
+        list(cli._fit_datasets(args, data))
+    data.pseudodatanames = ["a", "a"]
+    with pytest.raises(ValueError, match="distinct"):
+        list(cli._fit_datasets(args, data))
