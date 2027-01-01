@@ -1193,34 +1193,34 @@ def held_directions_in_group(
     if A.shape[0] == 0 or len(group_arr) == 0:
         return np.zeros((len(group_arr), 0), dtype=np.float64)
     others = np.setdiff1d(np.asarray(floating, dtype=int), group_arr)
-    Nw = (
-        scipy.linalg.null_space(A[:, others].T)
-        if len(others)
-        else np.eye(A.shape[0], dtype=np.float64)
-    )
+    # The row span is unchanged by choice of units. Equilibrate for
+    # both projections, even when raw units would give the same rank.
+    rows = A[:, np.union1d(others, group_arr)]
+    units = _constraint_units(rows)
+    if len(others):
+        # Only the right singular vectors are needed. A full SVD of a
+        # tall complement would allocate a square matrix of parameters.
+        block = (A[:, others] / units[:, None]).T
+        _, sv, vh = scipy.linalg.svd(block, full_matrices=len(others) < len(A))
+        cutoff = np.finfo(float).eps * max(block.shape) * sv[0]
+        Nw = vh[np.count_nonzero(sv > cutoff):].T
+    else:
+        Nw = np.eye(len(A), dtype=np.float64)
     if Nw.shape[1] == 0:
         return np.zeros((len(group_arr), 0), dtype=np.float64)
-    # A direction confined to this group can also be hidden by the
-    # row units. Check only if the complement has a null space.
-    units = _face_units(A[:, np.union1d(others, group_arr)])
-    block = A[:, group_arr]
-    if units is not None:
-        block = np.ldexp(block, -units[:, None])
-        if len(others):
-            Nw = scipy.linalg.null_space(np.ldexp(A[:, others], -units[:, None]).T)
-    U = block.T @ Nw
-    if units is not None:
-        # A coefficient vector annihilating every column belongs to the
-        # complement null space but contributes no held direction. Use
-        # the rank difference so cancellation noise cannot count as one.
-        scaled = np.ldexp(A[:, np.union1d(others, group_arr)], -units[:, None])
-        dimension = np.linalg.matrix_rank(scaled) - (len(A) - Nw.shape[1])
-        if dimension <= 0:
-            return np.zeros((len(group_arr), 0), dtype=np.float64)
-        return scipy.linalg.svd(U, full_matrices=False)[0][:, :dimension]
+    U = (A[:, group_arr] / units[:, None]).T @ Nw
     if not np.any(U):
         return np.zeros((len(group_arr), 0), dtype=np.float64)
-    return scipy.linalg.orth(U)
+    if len(A) == 1:
+        return scipy.linalg.orth(U)
+    # A combination annihilating all columns belongs to the complement
+    # null space but contributes no held direction. Use the rank difference
+    # so roundoff in U cannot promote a duplicate to an independent bound.
+    rank = np.linalg.matrix_rank(rows / units[:, None])
+    dimension = rank - (len(A) - Nw.shape[1])
+    if dimension <= 0:
+        return np.zeros((len(group_arr), 0), dtype=np.float64)
+    return scipy.linalg.svd(U, full_matrices=False)[0][:, :dimension]
 
 
 def face_held_group_impact(

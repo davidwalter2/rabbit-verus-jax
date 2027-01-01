@@ -420,7 +420,10 @@ a power of two. It uses the new basis if the rank increases, including
 when some of the equations repeat. For dependent bounds it minimizes
 the norm of the multipliers in the original units. It also uses the
 recovered rank for parameter groups and for releasing one bound at
-a time. If nearly dependent equalities gain rank after scaling, the
+a time. Repeating a constraint leaves the number of fixed directions
+within a parameter group unchanged. For example, two copies of
+`x + y = 0` still allow `x` to vary when `y` can compensate.
+If nearly dependent equalities gain rank after scaling, the
 fitter warns about input precision. Check whether each equality is
 intentional. Remove redundant equations at the source, since rounded
 copies can describe a different feasible set. Each `release_dnll`

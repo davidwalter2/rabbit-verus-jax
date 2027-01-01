@@ -870,3 +870,59 @@ def test_tangent_projection_between_refinement_thresholds(monkeypatch, precision
         rows = np.stack([a, a + 2.**-power * b])
         z = face_tangent_basis(rows)
         np.testing.assert_allclose(z @ z.T, expected, rtol=0., atol=1.e-12)
+
+
+@pytest.mark.parametrize("scale", [1., 2., -3.])
+def test_redundant_constraint_does_not_remove_group_impact(scale):
+    from rabbit_jax.constraints import face_held_group_impact, held_directions_in_group
+
+    # Repeating x + y = 0 leaves x free to move when y can compensate.
+    # The only direction that is fixed within (x, z) alone is z.
+    a = np.array([[1., 1., 0.], [scale, scale, 0.], [0., 0., 1.]])
+    cov = .5 * np.outer([1., -1., 0.], [1., -1., 0.])
+    idx = np.arange(3)
+    for group in ([0], [0, 2]):
+        delta = face_held_group_impact(cov, cov[1], group, a, idx)
+        np.testing.assert_allclose(delta, [np.sqrt(.5)], atol=1.e-14)
+        held = held_directions_in_group(a, idx, group)
+        assert held.shape == (len(group), len(group) - 1)
+        np.testing.assert_allclose(held @ held.T, np.diag([0., 1.][:len(group)]),
+                                   atol=1.e-14)
+    # The same relation without the independent bound must give the
+    # same impact, including when both duplicate rows have equal units.
+    delta = face_held_group_impact(cov[:2, :2], cov[1, :2], [0], a[:2, :2], idx[:2])
+    np.testing.assert_allclose(delta, [np.sqrt(.5)], atol=1.e-14)
+
+
+def test_group_projection_with_different_units_and_many_parameters(monkeypatch):
+    import scipy.linalg
+    from rabbit_jax.constraints import held_directions_in_group
+
+    # The rows agree beyond the group. Only their difference is fixed
+    # within it. The full matrix already has rank two in the input units.
+    original = scipy.linalg.svd
+    null_space = scipy.linalg.null_space
+
+    def checked_null_space(block, *args, **kwargs):
+        # scipy.linalg.null_space forms a full left singular basis.
+        assert block.shape[0] <= 1024
+        return null_space(block, *args, **kwargs)
+
+    def checked(block, *args, **kwargs):
+        if block.shape[0] > 1024:
+            assert not kwargs.get("full_matrices", True)
+        return original(block, *args, **kwargs)
+
+    monkeypatch.setattr(scipy.linalg, "svd", checked)
+    monkeypatch.setattr(scipy.linalg, "null_space", checked_null_space)
+    expected = .5 * np.outer([0., 1., -1.], [0., 1., -1.])
+    for count in (4, 4096):
+        rows = np.ones((2, count))
+        rows[0, 1] = rows[1, 2] = -1.
+        idx = np.arange(count)
+        for power in (12, -12):
+            a = np.ldexp(rows, np.array([power, -power])[:, None])
+            assert np.linalg.matrix_rank(a) == 2
+            held = held_directions_in_group(a, idx, [0, 1, 2])
+            assert held.shape == (3, 1)
+            np.testing.assert_allclose(held @ held.T, expected, atol=1.e-12, rtol=0.)
