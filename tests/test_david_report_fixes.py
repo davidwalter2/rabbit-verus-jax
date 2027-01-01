@@ -355,7 +355,7 @@ def test_priority1_all_unimplemented_options_fail_closed(capsys: pytest.CaptureF
     assert not any(name.startswith("precondition") for name in rf.UNIMPLEMENTED_OPTIONS)
     assert {
         "asymImpacts", "asymImpactsExclude", "asymImpactsHess", "asymImpactsInclude",
-        "asymImpactsTol", "computeSaturatedProjectionTests", "contourLevels",
+        "asymImpactsTol", "contourLevels",
         "contourScan", "contourScan2D", "devices", "diagnostics",
         "globalImpactsDisableJVP", "globalImpactsEager", "hvpMethod", "minimizerFtol",
         "minimizerInitialBarrier", "minimizerInitialBarrierTol",

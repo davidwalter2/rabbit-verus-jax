@@ -1637,6 +1637,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         model_tensors: tuple[Any, ...],
         *,
         debiased: bool = True,
+        projection: bool = False,
         local_norms: Optional[tuple] = None,
     ) -> jax.Array:
         """Scalar whose Hessian is exact Gauss-Newton Fisher curvature (1:1 upstream `_fisher_core`)."""
@@ -1705,7 +1706,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             s_gn = 0.5 * _quad(r_sum)
 
         # Marginal variance term for moving BB-stat variance (meat or continuous-M)
-        if self._mcstat_bb_comp_active and not (debiased and fold_active):
+        if not projection and self._mcstat_bb_comp_active and not (debiased and fold_active):
             u = self._mcstat_bb_u(norm_full)
             if u is not None:
                 W = 0.5 * jnp.sum(jnp.square(u), axis=-1)
@@ -1725,7 +1726,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 s_gn = s_gn - s_marg
 
         lc = _vk.gaussian_constraint_nll(x_phys, x0, self.cw)
-        ext_terms = self.external_terms if debiased else self.external_terms_non_mcstat
+        ext_terms = () if projection else (
+            self.external_terms if debiased else self.external_terms_non_mcstat)
         ext = compute_external_nll(ext_terms, x, dtype=self.dtype, full_nll=False)
         total = s_gn + lc + (ext if ext is not None else 0.0)
         if self.regularizer is not None:
@@ -4340,51 +4342,18 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
     def run_projected_saturated_fit(
         self,
         output_indices: Sequence[int] | dict[str, Sequence[int]],
-        n_groups: int,
+        n_groups: Optional[int] = None,
         *,
         mapping_tag: str = "projected",
         parent_snapshot_path: Optional[str] = None,
+        channel_info: Optional[dict[str, Any]] = None,
+        no_hessian: bool = False,
     ) -> dict[str, Any]:
-        """Run blinded projected saturated composite fit warm-started at the main fit's physical minimum."""
-        del n_groups
-        if isinstance(output_indices, dict):
-            idx_map = output_indices
-        else:
-            first_ch = next(iter(self.indata.channel_info.keys()), "ch0")
-            idx_map = {first_ch: np.asarray(output_indices, dtype=np.int64)}
-        sat_model = SaturatedProjectModel(self.indata, self.indata.channel_info, idx_map)
-        comp_model = CompositeParamModel([self.param_model, sat_model])
-        sat_fitter = JaxFitter(
-            self.indata,
-            comp_model,
-            self.options,
-            do_blinding=self.blinding.enabled,
-            constraints=self.constraints,
-            regularizer=self.regularizer,
-        )
-        sat_fitter.set_nobs(self.nobs_np, self.varnobs_np)
-        n_orig = self.nparams
-        n_sat = sat_model.nparams
-        sat_fitter.x[:n_orig] = self.x[:n_orig]
-        sat_fitter.x[n_orig : n_orig + n_sat] = 1.0
-        sat_fitter.x[n_orig + n_sat :] = self.x[n_orig:]
-        sat_fitter.x0[:n_orig] = self.x0[:n_orig]
-        sat_fitter.x0[n_orig + n_sat :] = self.x0[n_orig:]
-
-        nll_main = self.reduced_nll()
-        nll_warm = sat_fitter.reduced_nll()
-        sat_fitter.minimize(mcstat_warm_start=False, compute_postfit=False)
-        nll_sat = sat_fitter.reduced_nll()
-        deviance = float(_vk.profile_q_stat(nll_main, nll_sat, 1.0))
-        return {
-            "fitter": sat_fitter,
-            "nll_main": nll_main,
-            "nll_warm": nll_warm,
-            "nll_sat": nll_sat,
-            "deviance": deviance,
-            "snapshot_path": saturated_snapshot_path(parent_snapshot_path, mapping_tag),
-            "ran_blinded": bool(sat_fitter.blinding.enabled),
-        }
+        """Fit projected bin scales in an independent copy of the likelihood."""
+        from .saturated_projection import run
+        return run(self, output_indices, n_groups, mapping_tag=mapping_tag,
+                   parent_snapshot_path=parent_snapshot_path, channel_info=channel_info,
+                   no_hessian=no_hessian)
 
     def toyassign(
         self,

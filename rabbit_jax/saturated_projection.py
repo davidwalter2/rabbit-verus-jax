@@ -1,0 +1,205 @@
+"""Likelihood ratio tests for projected, independently scaled yields.
+
+The parent model remains at its fitted point. The child inserts unit bin
+scales between the parent's model parameters and the systematic parameters.
+"""
+from copy import deepcopy
+import logging
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from . import _verified_kernels as vk
+from .diagnostics import saturated_snapshot_path
+from .mcstat import mcstat_projection_test
+from .param_models import CompositeParamModel, SaturatedProjectModel
+
+logger = logging.getLogger(__name__)
+
+
+def _indices(fit, output_indices):
+    observed = {key: ch for key, ch in fit.indata.channel_info.items()
+                if not ch.get("masked", False)}
+    if not isinstance(output_indices, dict):
+        if len(observed) != 1:
+            raise ValueError("Supply a channel-index dictionary for a multi-channel projection")
+        output_indices = {next(iter(observed)): output_indices}
+    if not output_indices or set(output_indices).difference(observed):
+        raise ValueError("Saturated projections need known, observed channels")
+    ordered = {}
+    for key, channel in observed.items():
+        if key not in output_indices:
+            continue
+        ids = np.asarray(output_indices[key])
+        count = channel["stop"] - channel["start"]
+        if (ids.shape != (count,) or ids.dtype.kind not in "iu" or not ids.size
+                or ids.min() < -1 or ids.max() >= count or ids.max() < 0):
+            raise ValueError(f"Invalid projected bin indices in channel {key!r}")
+        if np.unique(ids[ids >= 0]).size != int(ids.max()) + 1:
+            raise ValueError(f"Empty projected bins in channel {key!r}")
+        ordered[key] = ids
+    return ordered
+
+
+def _augment(parent, ids, mapping_tag, path, info):
+    from .fitter import JaxFitter
+
+    if parent.constraints:
+        raise ValueError("Saturated projection tests do not support hard constraints")
+    if getattr(parent, "unbinned_terms", None):
+        raise ValueError("Saturated projection tests require binned data")
+    model = SaturatedProjectModel(parent.indata, info, ids)
+    composite = CompositeParamModel([parent.param_model, model])
+    start, stop = parent.nparams, composite.nparams
+    psi = np.arange(start, stop)
+    keep = np.r_[0:start, stop:stop + parent.nsyst]
+    if set(parent.parms.astype(str)) & set(model.params.astype(str)):
+        raise ValueError("Duplicate parameter names after adding saturated scales")
+    # A legacy callable expects precisely the parent's layout.
+    reg = parent.regularizer
+    fit = JaxFitter(
+        parent.indata, composite, parent.options, do_blinding=parent.blinding.enabled,
+        regularizer=(None if reg is None else lambda x: reg(x[keep])),
+        regularizers=deepcopy(parent.regularizers),
+    )
+    fit.snapshot_file = saturated_snapshot_path(path, mapping_tag)
+    fit.set_nobs(parent.nobs_np.copy(), None if parent.varnobs_np is None
+                 else parent.varnobs_np.copy())
+    fit.tau = parent.tau
+    if fit.bbstat.enabled:
+        fit.bbstat.beta0 = jnp.array(parent.bbstat.beta0)
+        fit.bbstat.beta = jnp.array(parent.bbstat.beta)
+    if parent.blinding.enabled:
+        # Do not draw a different offset when composing a blinded model.
+        fit.blinding.values_poi_add = parent.blinding.values_poi_add.copy()
+        fit.blinding.values_theta = parent.blinding.values_theta.copy()
+        fit.blinding.arm(parent.blinding.armed)
+    fit.x[keep] = parent.x
+    fit.x[psi] = 1.
+    fit.x0[keep] = parent.x0
+    fit.frozen_mask[keep] = parent.frozen_mask
+    fit.frozen_mask[psi] = False
+    fit._has_frozen = bool(fit.frozen_mask.any())
+    fit.frozen_params = list(parent.frozen_params)
+    fit.arm_regularizers()
+    if parent._mcstat_asimov_on:
+        # Evaluate the new scales' centering terms at the actual generator,
+        # even if a subsequent fit changed the nuisance coordinates.
+        current = fit.x.copy()
+        fit.x[keep] = np.asarray(parent._mcstat_asimov_x0_j)
+        fit.set_mcstat_asimov(True)
+        fit.x[:] = current
+    fit._invalidate_lin_cache()
+    return fit, psi
+
+
+def _hessian(fit, scalar, *args):
+    @jax.jit
+    def block(x, directions, *a):
+        _, hvp = jax.linearize(lambda y: jax.grad(scalar)(y, *a), x)
+        return jax.vmap(hvp)(directions)
+    return fit._assemble_hessian_chunked(block, jnp.asarray(fit.x, dtype=fit.dtype), args)
+
+
+def _extra_variance(fit):
+    """Score variance of the MC templates when BB is off."""
+    _, rho = fit._mcstat_gof_bin_inputs()
+    if fit.chisqFit:
+        precision = 1. / fit._varnobs_j
+    elif fit.covarianceFit:
+        precision = jnp.diag(fit.data_cov_inv_j)
+    else:
+        yields = fit._expected_norm_jax(jnp.asarray(fit.x, dtype=fit.dtype)).sum(-1)
+        precision = jnp.where(yields > 0., 1. / jnp.where(yields > 0., yields, 1.), 0.)
+
+    def objective(x, mt, weights):
+        n = fit._expected_norm_jax(x, mt).sum(-1)
+        r = n - jax.lax.stop_gradient(n)
+        return jnp.sum(vk.direct_gn_quadratic(r, 0., weights, 0., 0.))
+    return _hessian(fit, objective, fit._model_tensors(), rho * precision)
+
+
+def _null_curvature(fit):
+    bread = fit.fisher_curvature() if fit.covMode == "fisher" else fit.loss_hess()
+    if fit.mcStatDebias == "continuousM":
+        meat = bread + fit.mcstat_M
+    else:
+        meat = fit.mcstat_meat()
+    if not fit.bbstat.enabled:
+        meat = meat + _extra_variance(fit)
+    return bread, meat
+
+
+def _projection_check(fit, psi):
+    """Require ordinary Fisher null directions to remain flat after debiasing."""
+    lam = np.setdiff1d(np.flatnonzero(~fit.frozen_mask), psi)
+    def schur(debiased):
+        def data(x, *args):
+            return fit._fisher_surrogate_jax(x, *args, debiased=debiased, projection=True)
+        matrix = _hessian(fit, data, *fit._current_args())
+        cross = matrix[np.ix_(psi, lam)]
+        profile = matrix[np.ix_(psi, psi)] - cross @ np.linalg.solve(
+            matrix[np.ix_(lam, lam)], cross.T)
+        return .5 * (profile + profile.T)
+    h, v = np.linalg.eigh(schur(False))
+    null = v[:, np.abs(h) <= 1.e-8 * np.max(np.abs(h))]
+    if not null.shape[1]:
+        return True
+    a = schur(True)
+    worst = np.max(np.abs(np.linalg.eigvalsh(null.T @ a @ null)))
+    return bool(worst <= 1.e-6 * np.max(np.abs(np.linalg.eigvalsh(a))))
+
+
+def run(parent, output_indices, n_groups=None, *, mapping_tag="projected",
+        parent_snapshot_path=None, channel_info=None, no_hessian=False):
+    """Fit a nested alternative and return the likelihood ratio and diagnostics."""
+    ids = _indices(parent, output_indices)
+    if n_groups is not None and n_groups != sum(int(a.max()) + 1 for a in ids.values()):
+        raise ValueError("n_groups does not match the projected channels")
+    if parent.mcstat_debias_active and no_hessian:
+        raise ValueError("MC-stat saturated tests require a Hessian")
+    fit, psi = _augment(parent, ids, mapping_tag, parent_snapshot_path,
+                        channel_info if channel_info is not None else parent.indata.channel_info)
+    main, warm = parent.reduced_nll(), fit.reduced_nll()
+    if not np.isfinite(warm) or not np.isclose(warm, main, rtol=1.e-10, atol=1.e-8):
+        raise ValueError("Saturated fit at unit bin scales does not reproduce the parent likelihood")
+    result = dict(fitter=fit, nll_main=main, nll_warm=warm, nll_sat=np.nan,
+                  deviance=np.nan, ndf=len(psi), snapshot_path=fit.snapshot_file,
+                  ran_blinded=fit.blinding.armed, covariance=None, edm=None)
+    if fit.mcstat_debias_active:
+        result["mcstat_pvalue"] = np.nan
+        try:
+            if not _projection_check(fit, psi):
+                logger.warning("Skipping %s, debiasing lifts an unidentifiable scale", mapping_tag)
+                return result
+            bread, meat = _null_curvature(fit)
+        except np.linalg.LinAlgError as exc:
+            logger.warning("Skipping singular projected null for %s (%s)", mapping_tag, exc)
+            return result
+    fit.minimize(mcstat_warm_start=False, compute_postfit=False)
+    minimum = fit.reduced_nll()
+    if not np.isfinite(minimum) or minimum > main + 1.e-8:
+        logger.warning("Skipping %s, saturated minimization failed to improve the parent", mapping_tag)
+        return result
+    if not no_hessian:
+        try:
+            result["edm"], result["covariance"] = fit._compute_cov_and_edm()
+        except (ValueError, np.linalg.LinAlgError) as exc:
+            # Exact degeneracies with the original analysis parameters are
+            # allowed. The ratio only needs the two minimized objective values.
+            logger.warning("Covariance unavailable for %s (%s)", mapping_tag, exc)
+    converged = fit.status == 0 if result["edm"] is None else 0. <= result["edm"] < 1.e-5
+    if not converged:
+        logger.warning("Skipping %s, saturated optimizer has not converged", mapping_tag)
+        return result
+    dq = float(vk.profile_q_stat(main, minimum, 1.))
+    result.update(deviance=dq, nll_sat=minimum)
+    if fit.mcstat_debias_active:
+        try:
+            p, _ = mcstat_projection_test(
+                dq, psi, bread, meat, floating_indices=np.flatnonzero(~fit.frozen_mask))
+            result["mcstat_pvalue"] = float(p)
+        except np.linalg.LinAlgError as exc:
+            logger.warning("MC-stat reference unavailable for %s (%s)", mapping_tag, exc)
+    return result
