@@ -362,3 +362,55 @@ assert len(refs) == 1 and refs[0]() is None
     assert np.isfinite(result["nllvalreduced"])
     assert np.isnan(result["mappings"]["Project ch0 a"]["chi2_saturated"])
     assert np.isfinite(result["mappings"]["Project ch0 b"]["chi2_saturated"])
+
+
+@pytest.mark.parametrize("rate,seed,debiased,no_hessian", [
+    (1.e2, 0, False, False), (1.e4, 0, False, False),
+    (1.e6, 1, False, False), (1.e6, 3, True, False),
+    (1.e4, 3, False, True),
+])
+def test_fluctuated_flat_scale(rate, seed, debiased, no_hessian):
+    norm = rate * np.array([1., 1.35, .91, 1.14])[:, None]
+    data = np.random.default_rng(seed).poisson(norm[:, 0]).astype(float)
+    card = FitInputData.from_arrays(
+        procs=["sig"], signals=["sig"], data_obs=data, norm=norm,
+        sumw2=norm, logk=np.zeros((4, 1, 0)))
+    if debiased:
+        card.norm_folds = np.repeat(norm[None] / 4, 4, axis=0)
+        card.sumw2_folds = card.norm_folds.copy()
+        card.mcstat_fold_k = 4
+        card.mcstat_fold_logk = "leave_one_out"
+        card.mcstat_fold_variation_policy = "shared_per_bin"
+    opts = _default_options(noBinByBinStat=True, noHessian=no_hessian,
+                            mcStatDebias="kfold" if debiased else "none")
+    fit = JaxFitter(card, Mu(card), opts)
+    fit.minimize()
+    r = fit.run_projected_saturated_fit(GROUPS, no_hessian=no_hessian)
+    assert r["covariance"] is None and r["edm"] is None
+    # Closed-form likelihood ratio for a profiled normalization and two free rates.
+    obs = np.bincount(GROUPS, weights=data)
+    y = np.bincount(GROUPS, weights=norm[:, 0]) * (data.sum()/norm.sum())
+    q = 2. * np.sum(xlogy(obs, obs / y) - obs + y)
+    assert r["deviance"] == pytest.approx(q, abs=1.e-7)
+    if debiased:
+        assert np.isfinite(r["mcstat_pvalue"])
+
+
+def test_projected_rank_is_independent_of_units():
+    block = np.diag([1.e10, 1.e-10, 0.])
+    eig, _, cutoff, _ = sat._spectral_block(block)
+    np.testing.assert_array_equal(eig > cutoff, [False, True, True])
+    eig, _, cutoff, _ = sat._spectral_block(np.diag([1.e10, -1.e-10]))
+    assert eig[0] < -cutoff
+
+
+def test_stationarity_requires_a_vanishing_null_score():
+    from types import SimpleNamespace
+    fit = SimpleNamespace(minimizer_result=SimpleNamespace(fun=1.),
+                          frozen_mask=np.zeros(2, bool))
+    block = np.array([[1., 1.], [1., 1.]])
+    fit.loss_val_grad = lambda: (1., np.array([.001, -.001]))
+    assert not sat._stationary(fit, block)
+    fit.loss_val_grad = lambda: (1., np.array([.001, .001]))
+    assert sat._stationary(fit, block)
+    assert not sat._stationary(fit, np.diag([-1.e-11, 1.e11]))

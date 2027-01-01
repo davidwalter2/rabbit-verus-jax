@@ -139,6 +139,9 @@ def _null_curvature(fit):
     return bread, meat
 
 
+_FLAT_RTOL = 1.e-8
+
+
 def _projection_check(fit, psi):
     """Require ordinary Fisher null directions to remain flat after debiasing."""
     lam = np.setdiff1d(np.flatnonzero(~fit.frozen_mask), psi)
@@ -151,7 +154,7 @@ def _projection_check(fit, psi):
             matrix[np.ix_(lam, lam)], cross.T)
         return .5 * (profile + profile.T)
     h, v = np.linalg.eigh(schur(False))
-    null = v[:, np.abs(h) <= 1.e-8 * np.max(np.abs(h))]
+    null = v[:, np.abs(h) <= _FLAT_RTOL * np.max(np.abs(h))]
     if not null.shape[1]:
         return True
     a = schur(True)
@@ -159,7 +162,23 @@ def _projection_check(fit, psi):
     return bool(worst <= 1.e-6 * np.max(np.abs(np.linalg.eigvalsh(a))))
 
 
-def _stationary(fit, block):
+def _spectral_block(block):
+    """Measure rank in comparable parameter units, including empty bins.
+
+    A common normalization and free scales have a flat direction. A small
+    residual score at the minimum can shift its eigenvalue to either side
+    of zero by much more than floating-point roundoff. Scale out distinct
+    parameter units so that a weak independent constraint is not discarded.
+    """
+    diagonal = np.abs(np.diag(block))
+    units = np.sqrt(np.where(diagonal > 0., diagonal, 1.))
+    matrix = .5 * (block + block.T) / units[:, None] / units[None, :]
+    eig, vectors = np.linalg.eigh(matrix)
+    cutoff = _FLAT_RTOL * np.max(np.abs(eig))
+    return eig, vectors, cutoff, units
+
+
+def _stationary(fit, block, spectral=None):
     """Check a precision-limited optimizer stop without publishing a covariance.
 
     Use the final trust-region curvature if available. For a matrix-free
@@ -191,14 +210,13 @@ def _stationary(fit, block):
         block = np.asarray(block)
         if block.shape != (len(active), len(active)) or not np.isfinite(block).all():
             return False
-        eig, vectors = np.linalg.eigh(.5 * (block + block.T))
-        eps = len(eig) * np.finfo(float).eps
-        scale = np.max(np.abs(eig))
-        if eig[0] < -eps * scale:
+        eig, vectors, cutoff, units = _spectral_block(block) if spectral is None else spectral
+        if eig[0] < -cutoff:
             return False
-        pos = eig > eps * scale
-        score = vectors.T @ gradient
-        if np.linalg.norm(score[~pos]) > np.sqrt(eps * max(1., scale)):
+        pos = eig > cutoff
+        score = vectors.T @ (gradient / units)
+        eps = len(eig) * np.finfo(float).eps
+        if np.linalg.norm(score[~pos]) > np.sqrt(eps * max(1., np.max(np.abs(eig)))):
             return False
         gradient = score[pos]
         step = gradient / eig[pos]
@@ -242,40 +260,42 @@ def run(parent, output_indices, n_groups=None, *, mapping_tag="projected",
         logger.warning("Skipping %s, saturated minimization failed to improve the parent", mapping_tag)
         return result
     optimizer_status = fit.status
-    block = None
+    block = spectral = None
     if not no_hessian:
         try:
             edm, cov = fit._compute_cov_and_edm()
-            # An exactly degenerate scale can produce a tiny positive pivot
-            # from rounding. Do not export the resulting spurious covariance.
             block = fit.bread
             if fit._has_frozen:
                 active = np.flatnonzero(~fit.frozen_mask)
                 block = block[np.ix_(active, active)]
+            # Avoid a second decomposition on well-conditioned fits.
             cond = np.linalg.norm(block, 1) * np.linalg.norm(fit.cov_curv, 1)
-            if np.isfinite(cond) and cond * np.finfo(float).eps * len(block) < 1.:
+            if np.isfinite(cond) and cond * _FLAT_RTOL < 1.:
                 result["edm"], result["covariance"] = edm, cov
             else:
-                fit.cov = fit.cov_curv = None
-                fit.edmval = np.nan
-                logger.warning("Covariance numerically singular for %s", mapping_tag)
+                spectral = _spectral_block(block)
+                eig, _, cutoff, _ = spectral
+                if eig[0] > cutoff and np.isfinite(cond):
+                    result["edm"], result["covariance"] = edm, cov
         except CurvatureError as exc:
-            # Only a flat direction can be harmless. Reject negative
-            # curvature, non-finite derivatives and invalid EDM as before.
-            if exc.failed_block is None:
+            block = exc.failed_block
+            if block is None or not np.isfinite(block).all():
                 logger.warning("Invalid projected curvature for %s (%s)", mapping_tag, exc)
                 return result
-            block = exc.failed_block
-            eig = np.linalg.eigvalsh(block)
-            if abs(eig[0]) > len(eig) * np.finfo(float).eps * np.max(np.abs(eig)):
+            spectral = _spectral_block(block)
+            eig, _, cutoff, _ = spectral
+            if abs(eig[0]) > cutoff:
                 logger.warning("Indefinite projected curvature for %s", mapping_tag)
                 return result
+        if result["edm"] is None:
             fit.status = optimizer_status
             fit.cov = fit.cov_curv = None
             fit.edmval = np.nan
-            logger.warning("Covariance unavailable for %s (%s)", mapping_tag, exc)
-    if result["edm"] is None:
-        converged = optimizer_status == 0 or _stationary(fit, block)
+            logger.warning("Covariance numerically singular for %s", mapping_tag)
+    if no_hessian:
+        converged = optimizer_status == 0 or _stationary(fit, None)
+    elif result["edm"] is None:
+        converged = _stationary(fit, block, spectral)
     else:
         converged = 0. <= result["edm"] < 1.e-5
     if not converged:
