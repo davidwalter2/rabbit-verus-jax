@@ -1911,7 +1911,6 @@ class SimpleTensorWriter:
             raise ValueError("mcstat_fold_min_kstat must be finite and nonnegative")
         self._folded: dict[tuple[str, str], _folds.FoldedProcess] = {}
         self._fold_count: Optional[int] = None
-        self._implicit_groups: set[str] = set()
 
         self.channels: dict[str, dict[str, Any]] = {}
         self.nbinschan: dict[str, int] = {}
@@ -1939,11 +1938,16 @@ class SimpleTensorWriter:
     def add_channel(
         self,
         axes: Sequence[SimpleAxis],
-        name: str,
-        *,
+        name: Optional[str] = None,
         masked: bool = False,
         flow: bool = False,
     ) -> None:
+        if flow and not masked:
+            raise NotImplementedError("Keeping flow bins is only supported for masked channels")
+        if name is None:
+            name = f"ch{len(self.channels)}"
+        if name in self.channels:
+            raise ValueError(f"Duplicate channel {name!r}")
         axes_list = list(axes)
         nbins = int(np.prod([a.extent if flow else a.size for a in axes_list]))
         self.channels[name] = {"axes": axes_list, "masked": bool(masked), "flow": bool(flow)}
@@ -1954,19 +1958,48 @@ class SimpleTensorWriter:
         self.dict_logkavg[name] = {}
         self.dict_logkhalfdiff[name] = {}
 
+    @staticmethod
+    def _categories(axis):
+        # Categorical axes can have identical numerical edges despite different labels.
+        labels = getattr(axis, "categories", None)
+        if labels is not None:
+            return tuple(labels)
+        if getattr(getattr(axis, "traits", None), "ordered", True) is False:
+            return tuple(axis)
+        return None
+
+    def _check_hist_axes(self, h: Any, channel: str) -> None:
+        info = self.channels[channel]
+        if not hasattr(h, "axes"):
+            return
+        if len(h.axes) != len(info["axes"]):
+            raise ValueError(f"Wrong number of histogram axes for channel {channel!r}")
+        for i, (axis, ref) in enumerate(zip(h.axes, info["axes"])):
+            if (getattr(axis, "name", "") != getattr(ref, "name", "")
+                    or axis.size != ref.size
+                    or not np.array_equal(axis.edges, ref.edges)
+                    or self._categories(axis) != self._categories(ref)
+                    or (info["flow"] and (
+                        axis.traits.underflow != ref.traits.underflow
+                        or axis.traits.overflow != ref.traits.overflow))):
+                raise ValueError(f"Histogram axis {i} differs from channel {channel!r}")
+
     def _flat_vals_vars(self, h: Any, channel: str) -> tuple[np.ndarray, np.ndarray]:
-        if hasattr(h, "values"):
-            kwargs = {"flow": True} if self.channels[channel]["flow"] else {}
-            vals = np.asarray(h.values(**kwargs), dtype=self.dtype).reshape(-1)
-            raw_var = h.variances(**kwargs) if hasattr(h, "variances") else None
-            variances = (
-                np.asarray(raw_var, dtype=self.dtype).reshape(-1)
-                if raw_var is not None
-                else np.zeros_like(vals)
-            )
-        else:
-            vals = np.asarray(h, dtype=self.dtype).reshape(-1)
-            variances = np.zeros_like(vals)
+        info = self.channels[channel]
+        self._check_hist_axes(h, channel)
+        kwargs = {"flow": True} if info["flow"] else {}
+        values = h.values(**kwargs) if hasattr(h, "values") else h
+        raw_var = h.variances(**kwargs) if hasattr(h, "variances") else None
+        vals = np.asarray(values, dtype=self.dtype)
+        shape = tuple(a.extent if info["flow"] else a.size for a in info["axes"])
+        # Flat buffers intentionally carry no axis information.
+        if (hasattr(h, "axes") or vals.ndim > 1) and vals.shape != shape:
+            raise ValueError(f"Histogram shape {vals.shape} differs from channel {channel!r}: {shape}")
+        if raw_var is not None and np.shape(raw_var) != vals.shape:
+            raise ValueError(f"Histogram variance shape differs from values for channel {channel!r}")
+        vals = vals.reshape(-1)
+        variances = (np.zeros_like(vals) if raw_var is None else
+                     np.asarray(raw_var, dtype=self.dtype).reshape(-1))
         if vals.size != self.nbinschan[channel]:
             raise ValueError(
                 f"Histogram size {vals.size} does not match channel '{channel}' "
@@ -2147,11 +2180,8 @@ class SimpleTensorWriter:
             self.systsnoconstraint.add(name)
         if noi:
             self.systsnoi.add(name)
-        if groups is None:
-            self._implicit_groups.add(name)
-        else:
-            for g in groups:
-                self.dict_systgroups.setdefault(g, set()).add(name)
+        for g in ([name] if groups is None else groups):
+            self.dict_systgroups.setdefault(g, set()).add(name)
 
     def get_logk(
         self,
@@ -2318,6 +2348,11 @@ class SimpleTensorWriter:
                 symmetrize=symmetrize, as_difference=as_difference, constrained=constrained,
                 noi=noi, groups=groups,
             )
+        if isinstance(h, (list, tuple)):
+            if len(h) != 2:
+                raise ValueError("Expected exactly one up/down pair")
+        elif not mirror:
+            raise RuntimeError("Only one histogram given but mirror=False")
         norm = self.dict_norm[channel][process]
         if as_difference:
             def absolute(item):
@@ -2342,22 +2377,8 @@ class SimpleTensorWriter:
         else:
             syst_up, _ = self._flat_vals_vars(h, channel)
             logkup = self.get_logk(syst_up, norm, kfac=kfactor)
-            if mirror:
-                logkavg = logkup
-                var_name_out = name
-            else:
-                logkdn = np.zeros_like(logkup)
-                logkavg, var_name_out = self._compute_asym_syst(
-                    logkup,
-                    logkdn,
-                    name,
-                    process,
-                    channel,
-                    symmetrize=symmetrize,
-                    constrained=constrained,
-                    noi=noi,
-                    groups=groups,
-                )
+            logkavg = logkup
+            var_name_out = name
         self.dict_logkavg[channel][process][var_name_out] = logkavg
         self.book_systematic(
             var_name_out, constrained=constrained, noi=noi, groups=groups
@@ -2476,13 +2497,7 @@ class SimpleTensorWriter:
         syst_to_idx = {s: i for i, s in enumerate(systs)}
         systsnoconstraint = list(natural_sort(self.systsnoconstraint))
         noiidxs = [syst_to_idx[n] for n in natural_sort(self.systsnoi)]
-        # Resolve implicit groups only after every channel has been booked.
-        # Fold cards follow the TensorWriter convention of one default group
-        # per nuisance. Ordinary cards retain their explicit impact labels.
-        groups = {g: members.copy() for g, members in self.dict_systgroups.items()}
-        if self._fold_count is not None:
-            for name in self._implicit_groups:
-                groups.setdefault(name, set()).add(name)
+        groups = self.dict_systgroups
         systgroups = list(natural_sort(groups))
         systgroupidxs = [
             np.array(sorted(syst_to_idx[s] for s in groups[g]), dtype=np.int32)

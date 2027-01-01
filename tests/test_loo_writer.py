@@ -157,7 +157,8 @@ def test_ordinary_zero_nominal_and_variation_cutoff(tmp_path):
     w.add_systematic(np.array([1., 0.]), "shape", "s", "ch0")
     w.add_data([0., 6.], "ch0")
     card = FitInputData(w.write(tmp_path))
-    assert len(card.systgroups) == 0
+    np.testing.assert_array_equal(card.systgroups, [b"shape"])
+    np.testing.assert_array_equal(card.systgroupidxs[0], [0])
     np.testing.assert_allclose(card.logk[:,0,0], [0., np.log(1e-3)])
 
 

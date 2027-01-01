@@ -69,6 +69,7 @@ def _retained(folds):
 
 
 def _variance_override(writer, values, channel):
+    writer._check_hist_axes(values, channel)
     if hasattr(values, "variances"):
         values = values.variances(flow=writer.channels[channel]["flow"])
     result = np.asarray(values, dtype=writer.dtype).reshape(-1)
