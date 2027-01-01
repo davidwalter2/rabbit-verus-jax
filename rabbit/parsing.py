@@ -148,6 +148,7 @@ def common_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--preconditionBlocks",
         nargs="?",
+        const="auto",
         default="auto",
         type=str,
         choices=["auto", "expressions", "none"],

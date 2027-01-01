@@ -351,6 +351,7 @@ def test_priority1_all_unimplemented_options_fail_closed(capsys: pytest.CaptureF
     # Pin every unsupported flag by name. --fullNll now has an end-to-end
     # acceptance test in test_absolute_nll.py.
     assert "fullNll" not in rf.UNIMPLEMENTED_OPTIONS
+    assert not any(name.startswith("precondition") for name in rf.UNIMPLEMENTED_OPTIONS)
     assert {
         "asymImpacts", "asymImpactsExclude", "asymImpactsHess", "asymImpactsInclude",
         "asymImpactsTol", "computeSaturatedProjectionTests", "contourLevels",
@@ -360,9 +361,7 @@ def test_priority1_all_unimplemented_options_fail_closed(capsys: pytest.CaptureF
         "globalImpactsDisableJVP", "globalImpactsEager", "hvpMethod", "minimizerFtol",
         "minimizerInitialBarrier", "minimizerInitialBarrierTol",
         "minimizerInitialTrRadius", "minimizerWarmStart", "nDevices",
-        "nonProfiledImpacts", "precondition", "preconditionBlockThreshold",
-        "preconditionBlocks", "preconditionFrom", "preconditionParams",
-        "preconditionRidge", "preconditionTransform", "scan2D", "scanRangeUsePrefit",
+        "nonProfiledImpacts", "scan2D", "scanRangeUsePrefit",
         "scanSaveDetail", "toysDataMode", "toysDataRandomize",
     } <= set(rf.UNIMPLEMENTED_OPTIONS)
     for dest in sorted(rf.UNIMPLEMENTED_OPTIONS):
@@ -380,7 +379,6 @@ def test_priority1_all_unimplemented_options_fail_closed(capsys: pytest.CaptureF
     [
         ["--asymImpacts"],
         ["--contourScan", "sig"],
-        ["--precondition"],
         ["--nDevices", "2"],
     ],
 )

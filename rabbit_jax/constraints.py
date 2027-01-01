@@ -1562,6 +1562,7 @@ def solve_trust_constr(
     initial_barrier_parameter: float | None = None,
     initial_barrier_tolerance: float | None = None,
     initial_tr_radius: float | None = None,
+    preconditioner: Any = None,
     max_release_rounds: int = WARM_RELEASE_ROUNDS,
     active_tol: float = 1e-5,
     compute_postfit: bool = True,
@@ -1731,12 +1732,45 @@ def solve_trust_constr(
 
     def _run_leg(tc_start: str, warm_barrier: float | None = None) -> Any:
         nonlocal x_curr, total_nit, total_nfev, total_njev, total_nhev, last_res, last_live
+        # Only SciPy uses transformed coordinates. Active-face detection,
+        # release steps, KKT analysis and the returned covariance remain in x.
+        pc = preconditioner
+        if pc is None:
+            start = x_curr
+            objective, product = eval_loss_grad, eval_hessp
+            values_jac, weighted_hvp = eval_c_val_jac, eval_c_hvp
+        else:
+            if pc.n != n or any(not np.all(fmask[b.idx]) for b in pc.blocks):
+                raise ValueError("Preconditioner must act only on floating parameters")
+            start = pc.from_physical(x_curr)
+
+            def objective(y):
+                val, grad = eval_loss_grad(pc.to_physical(y))
+                return val, pc.grad_to_internal(grad)
+
+            def product(y, p):
+                return pc.hessp_to_internal(p, lambda q: eval_hessp(pc.to_physical(y), q))
+
+            def values_jac(y):
+                vals, jac = eval_c_val_jac(pc.to_physical(y))
+                return vals, pc.jac_to_internal(jac)
+
+            def weighted_hvp(y, v):
+                op = eval_c_hvp(pc.to_physical(y), v)
+
+                def matvec(p):
+                    return pc.hessp_to_internal(p.reshape(n), op.matvec)
+
+                return scipy.sparse.linalg.LinearOperator(
+                    (n, n), matvec=matvec, rmatvec=matvec, dtype=np.float64
+                )
+
         scipy_cons = []
         if has_constraints and comp is not None:
             scipy_cons, c_info = build_nonlinear_constraints(
-                eval_c_val_jac,
-                eval_c_hvp,
-                x_curr,
+                values_jac,
+                weighted_hvp,
+                start,
                 comp.lower,
                 comp.upper,
                 comp.labels,
@@ -1764,7 +1798,7 @@ def solve_trust_constr(
             if state is not None and hasattr(state, "fun"):
                 loss_history.append(float(state.fun))
             else:
-                v, _ = eval_loss_grad(xk)
+                v, _ = objective(xk)
                 loss_history.append(v)
 
         ctx = (
@@ -1774,16 +1808,18 @@ def solve_trust_constr(
         )
         with ctx:
             res = scipy.optimize.minimize(
-                eval_loss_grad,
-                x_curr,
+                objective,
+                start,
                 method=method,
                 jac=True,
-                hessp=eval_hessp,
+                hessp=product,
                 constraints=scipy_cons,
                 options=opts,
                 callback=cb,
             )
         x_curr = np.asarray(res.x, dtype=np.float64).copy()
+        if pc is not None:
+            x_curr = pc.to_physical(x_curr)
         x_curr[~fmask] = x_init[~fmask]
         total_nit += int(getattr(res, "nit", 0) or 0)
         total_nfev += int(getattr(res, "nfev", 0) or 0)

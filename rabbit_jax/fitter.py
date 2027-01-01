@@ -91,6 +91,7 @@ from .mcstat import (
     share_noisy_fold_templates,
     split_halves,
 )
+from . import preconditioning
 from .param_models import (
     CompositeParamModel,
     JaxParamModel,
@@ -140,7 +141,7 @@ def _default_options(**overrides: Any) -> SimpleNamespace:
         blindingGroup=[],
         allowNegativeParam=True,
         precondition=False,
-        preconditionBlocks="none",
+        preconditionBlocks="auto",
         jitCompile=True,
         nDevices=1,
         hvpBatch=None,
@@ -3742,6 +3743,11 @@ class JaxFitter(ObservableUncertaintyMixin):
         finally:
             self._mcstat_debias_suspended = prev
 
+    def _build_preconditioner(self, point=None):
+        if not self.precondition:
+            return None
+        return preconditioning.build(self, self.x if point is None else point)
+
     def _minimize_unconstrained_leg(
         self,
         scipy_method: str,
@@ -3752,14 +3758,27 @@ class JaxFitter(ObservableUncertaintyMixin):
     ) -> Any:
         x_base = self.x.copy()
 
+        pc = self._build_preconditioner(x_base)
+        groups = None
+
         def _expand(z: np.ndarray) -> np.ndarray:
-            full = x_base.copy()
+            full = x_base.copy() if pc is None else np.zeros_like(x_base)
             full[active] = z
-            return full
+            return full if pc is None else pc.to_physical(full)
+
+        def _reduce(point):
+            return (point if pc is None else pc.from_physical(point))[active].copy()
+
+        def _restart(point):
+            nonlocal pc, groups
+            if self.precondition:
+                pc = self._build_preconditioner(point)
+                groups = None
+            return _reduce(point)
 
         def _fun_and_grad(z: np.ndarray) -> tuple[float, np.ndarray]:
             val, g = self.loss_val_grad(_expand(z))
-            g_act = g[active]
+            g_act = (g if pc is None else pc.grad_to_internal(g))[active]
             if (not np.isfinite(val)) or (not np.all(np.isfinite(g_act))):
                 # Guard non-finite trial steps so SciPy's trust-region sees rho=-inf
                 # and cleanly shrinks the trust radius instead of stalling on NaN rho.
@@ -3768,6 +3787,8 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         def _hess(z: np.ndarray) -> np.ndarray:
             h = np.asarray(self.loss_hess(_expand(z), return_jax=False), dtype=np.float64)
+            if pc is not None and np.all(np.isfinite(h)):
+                h = pc.hess_to_internal(h)
             ha = h[np.ix_(active, active)]
             if not np.all(np.isfinite(ha)):
                 # Trial step landed outside the domain (where _fun_and_grad returned inf);
@@ -3792,6 +3813,11 @@ class JaxFitter(ObservableUncertaintyMixin):
             h_j = self.loss_hess(_expand(z), return_jax=True)
             if not isinstance(h_j, jax.Array):
                 h_j = jnp.asarray(h_j, dtype=self.dtype)
+            nonlocal groups
+            if pc is not None:
+                if groups is None:
+                    groups = preconditioning.device_groups(pc)
+                h_j = preconditioning.transform_hessian(h_j, groups)
             if not all_active:
                 assert active_j is not None
                 h_j = h_j[active_j[:, None], active_j[None, :]]
@@ -3800,13 +3826,15 @@ class JaxFitter(ObservableUncertaintyMixin):
         def _hessp(z: np.ndarray, p: np.ndarray) -> np.ndarray:
             p_full = np.zeros(self.npar, dtype=np.float64)
             p_full[active] = p
+            if pc is not None:
+                p_full = pc._apply_T(p_full)
             hv = self.loss_hessp(p_full, _expand(z))
-            hv_act = hv[active]
+            hv_act = (hv if pc is None else pc.grad_to_internal(hv))[active]
             if not np.all(np.isfinite(hv_act)):
                 return np.zeros_like(p)
             return hv_act
 
-        z_cur = x_base[active].copy()
+        z_cur = _reduce(x_base)
         prev_loss: Optional[float] = None
         attempt = 0
         status2_retries = 0
@@ -3883,7 +3911,7 @@ class JaxFitter(ObservableUncertaintyMixin):
                         options=sci_opts,
                     )
             except Exception as exc:
-                z_cur = cb.xval[active].copy()
+                z_cur = _reduce(cb.xval)
                 last_loss = cb.loss_history[-1] if cb.loss_history else None
                 if cb.stopped_early:
                     if (
@@ -3922,6 +3950,7 @@ class JaxFitter(ObservableUncertaintyMixin):
                         )
                         break
                     attempt += 1
+                    z_cur = _restart(cb.xval)
                     prev_loss = last_loss
                     logger.info(
                         f"Minimizer stalled at loss {last_loss}; restarting (#{attempt}) to reset trust radius."
@@ -3953,7 +3982,7 @@ class JaxFitter(ObservableUncertaintyMixin):
                 if improved or not use_exact_krylov:
                     status2_retries += 1
                     prev_loss = f_next
-                    z_cur = z_next
+                    z_cur = _restart(_expand(z_next))
                     use_exact_krylov = True
                     logger.info(
                         f"trust-krylov exited with status=2 at ||g||={g_norm:.3e}, loss={f_next:.6f}; "
@@ -3995,6 +4024,14 @@ class JaxFitter(ObservableUncertaintyMixin):
                 res = res_ncg
 
         self.x = _expand(z_cur)
+        if pc is not None:
+            # Keep public results and snapshots in the original coordinates.
+            res.x = self.x[active].copy()
+            res.jac = self.loss_val_grad(self.x)[1][active]
+            if hasattr(res, "hess"):
+                del res.hess
+            if hasattr(res, "hess_inv"):
+                del res.hess_inv
         if self.snapshot_file:
             try:
                 _write_snapshot_h5(self.snapshot_file, self.x, self.parms, reason="converged")
@@ -4121,6 +4158,7 @@ class JaxFitter(ObservableUncertaintyMixin):
                 loss_fn=lambda xv: self._compute_nll_jax(xv, *cur_args),
                 x0=self.x.copy(),
                 constraints=self.constraints,
+                preconditioner=self._build_preconditioner(),
                 method=m,
                 floating_mask=~self.frozen_mask,
                 to_physical=self._to_physical_x,
