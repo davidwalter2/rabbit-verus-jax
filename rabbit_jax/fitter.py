@@ -1231,6 +1231,15 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 estimator = f"two_group/{self._n_folds}"
             self._external_fold_estimator = estimator
 
+        if (self._external_fold_estimator is None and self._n_folds is not None
+                and self._n_folds > 2 and getattr(self.indata, "mcstat_fold_logk", None) is None):
+            logger.warning(
+                "The saved point records no fold estimator. This untagged card has %d folds "
+                "and uses %s. Older fits may have pooled two groups. Check the original "
+                "estimator or refit before using postfit statistics.",
+                self._n_folds, "delete-one" if self._use_loo else "two groups",
+            )
+
         if profile and self.bbstat.enabled:
             self._profile_beta()
 

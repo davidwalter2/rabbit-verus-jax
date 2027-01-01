@@ -248,7 +248,7 @@ def test_saturated_plot_metadata(flags, tmp_path):
 
 
 @pytest.mark.parametrize("folded", [False, True])
-def test_saved_saturated_plot_replay(tmp_path, folded):
+def test_saved_saturated_plot_replay(tmp_path, folded, monkeypatch):
     """Only a replay of the same fitted sample may reuse its plot statistic."""
     import h5py
     from rabbit import io_tools
@@ -304,6 +304,17 @@ def test_saved_saturated_plot_replay(tmp_path, folded):
         assert np.isfinite(p) and replay["mcstat_gof_pvalue"] == p
         assert replay["mcstat_gof_q"] == reference["mcstat_gof_q"]
         assert fixed["mcstat_pvalue_saturated"] == p
+        # Keep sample, likelihood and NLL fixed and change only the saved estimator.
+        from rabbit_jax.fitter import JaxFitter
+        load_result = JaxFitter.load_fitresult
+
+        def different_estimator(self, *args, **kwargs):
+            load_result(self, *args, **kwargs)
+            self._external_fold_estimator = "two_group/2"
+
+        with monkeypatch.context() as patch:
+            patch.setattr(JaxFitter, "load_fitresult", different_estimator)
+            assert run("old_estimator", path, *load) == {"postfit_profile": False}
     for omitted in (
         run("off", path, *load, "--noChi2"),
         run("different_input", write("copy"), *load),

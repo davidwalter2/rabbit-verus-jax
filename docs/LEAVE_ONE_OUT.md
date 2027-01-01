@@ -17,6 +17,7 @@ The Verus source defines the arithmetic kernels and proves structural properties
 ## Compatibility and limitations
 
 * Untagged cards with two folds use delete-one. With more folds, dense and sparse cards also use delete-one when all systematic responses are shared (neither `hlogk_folds` nor `hlogk_folds_delta` is present). Refit these cards if an earlier version pooled the folds into two groups.
+* For untagged cards with more than two folds, the reader warns if it cannot identify the estimator of a saved fit. This includes older files without an input stamp. A copy may have come from a different card. Use the saved point as a starting value for a new fit if the original settings are unknown.
 * With more than two folds, untagged split responses describe the individual folds. Dense cards in this format retain the legacy two-group estimator. Sparse cards with these responses are rejected. Regenerate the card with the current writer to use delete-one.
 * The fitter uses automatic differentiation for delete-one curvature and for additive variations. The existing optimized two-group Hessian path cannot describe these models. Check memory before running a large fit. Sparse nominal and variance folds expand to bin-by-process arrays, while the split systematic response stays compact.
 * Sparse split variations must be symmetric. Absorbing nuisance or MC variance into the data covariance is unsupported by this writer.

@@ -272,3 +272,42 @@ def test_shared_fold_estimator_roundtrip(tmp_path):
         assert result["covstatus"] == 3 and meta["mcstat_fold_estimator"] == "leave_one_out/4"
     assert cli.main([*args, "-o", str(tmp_path / "restored"), "--externalPostfit", str(saved),
                      "--noFit", "--scan", "sig", "--scanPoints", "1"]) == 0
+
+
+@pytest.mark.parametrize("kind", ["old_jax", "stock", "copy", "tagged", "two", "known"])
+def test_warn_on_unknown_saved_estimator(tmp_path, kind):
+    from rabbit import io_tools
+    import logging
+    from unittest.mock import patch
+
+    k = 2 if kind == "two" else 4
+    path = make_card(tmp_path / "input.h5", k)
+    with h5py.File(path, "a") as f:
+        del f["hlogk_folds"]
+        if kind != "tagged":
+            del f.attrs["mcstat_fold_logk"]
+    card = FitInputData(path)
+    fit = JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
+    n = fit.npar
+    result = dict(param_names=list(fit.parms), params=fit.x, variances=np.ones(n),
+                  prefit_params=fit.x, prefit_variances=np.ones(n), nllvalreduced=0.,
+                  edmval=0., status=0, covstatus=3, cov=np.eye(n))
+    opts = {"mcStatDebias": "kfold", "noFit": str(kind == "copy")}
+    meta = {"engine": "rabbit_verus_jax", "args": opts}
+    if kind == "stock":
+        meta = {"meta_info": {"args": opts}}
+    if kind in ("copy", "tagged", "two"):
+        meta["input_stamp"] = io_tools.input_stamp(path)
+    if kind == "known":
+        meta["mcstat_fold_estimator"] = "leave_one_out/4"
+    source = tmp_path / "results.hdf5"
+    io_tools.write_fitresults_hdf5(source, {"results": result}, meta)
+    log = logging.getLogger("rabbit_jax.fitter")
+    with patch.object(log, "warning", wraps=log.warning) as warning:
+        fit.load_fitresult(source)
+    messages = [args[0] % args[1:] for args, _ in warning.call_args_list]
+    wanted = kind in ("old_jax", "stock", "copy")
+    assert any("no fold estimator" in msg and "refit" in msg.lower()
+               and "4 folds" in msg for msg in messages) == wanted
+    assert fit._external_fold_estimator == meta.get("mcstat_fold_estimator")
+    fit._check_external_response()
