@@ -1143,6 +1143,8 @@ def _run_single_jax_dataset(
         if missing:
             raise ValueError(f"External covariance missing for scan parameters {missing}")
     sig_targets = profile_targets(args.significance)
+    if args.noFit and (scan_targets or sig_targets or args.computeSaturatedProjectionTests):
+        fitter._check_external_response()
     if (args.noFit and (scan_targets or sig_targets) and fitter.external_cov_loaded
             and np.any(fitter.external_cov_mask & fitter._external_covariance_conflicts())):
         raise ValueError("A saved profile requires compatible variances and the same frozen parameters. "
@@ -1280,6 +1282,10 @@ def _run_single_jax_dataset(
                         logger.warning("%d missing floating parameters have zero prefit variance "
                                        "and contribute no uncertainty (%s%s). Check their priors.",
                                        zero.size, names, ", ..." if zero.size > 8 else "")
+            profile_chi2 = (histograms and not args.noChi2 and not args.noPostfitProfileBB
+                            and not fitter._uses_score_chi2())
+            if write_cov and (need_complete or profile_chi2):
+                fitter._check_external_response()
             if split_impacts:
                 _prepare_external_impacts(fitter, args, plan)
         out: dict[str, Any] = {
@@ -1745,6 +1751,10 @@ def _run(args, parser, argv):
         "input_stamp": riotools.input_stamp(args.filename),
         "args": {k: str(v) for k, v in vars(args).items()},
     }
+
+    if args.noFit and fitter.external_cov_loaded:
+        # A pure transfer can keep the spread without using it for a response.
+        meta["covariance_options"] = fitter._external_cov_options
 
     if args.nDevices > 1 or args.devices is not None:
         meta["response_devices"] = fitter.execution_config["response_devices"]

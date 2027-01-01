@@ -224,6 +224,7 @@ class ObservableUncertaintyMixin:
         # An explicit matrix in the impact API overrides the response.
         if cov is not None:
             return np.asarray(cov, dtype=np.float64)
+        self._check_external_response()
         # Ordinary sandwich fits also report a spread distinct from
         # the derivative of the fitted point. A constrained fit instead
         # supplies its held covariance as the response.
@@ -1133,6 +1134,8 @@ class ObservableUncertaintyMixin:
             )
             return float(c_res["chi2"]), int(c_res["ndf"])
 
+        if cov is None:
+            self._check_external_response()
         # Fallback for regularized/constrained postfit: propagate residuals via `_dndvars`
         need_procs = bool(getattr(mapping, "need_processes", False))
         x_j = jnp.asarray(self.x, dtype=self.dtype)

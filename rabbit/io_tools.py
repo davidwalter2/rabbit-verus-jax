@@ -543,6 +543,23 @@ _SATURATED_FIELDS = (
 )
 
 
+def saved_covariance_options(meta):
+    """Keep the declared estimator with a saved matrix across CLI copies."""
+    if not isinstance(meta, dict):
+        return {}
+    if "covariance_options" in meta:
+        params = meta["covariance_options"]
+    elif meta.get("engine") == "rabbit_verus_jax":
+        params = meta.get("args")
+    else:
+        info = meta.get("meta_info")
+        params = info.get("args") if isinstance(info, dict) else None
+    if not isinstance(params, dict):
+        return {}
+    return {name: params[name] for name in ("covMode", "mcStatDebias", "mcStatDebiasCov")
+            if isinstance(params.get(name), str)}
+
+
 def input_stamp(filename):
     """Identify a local input without a second read of the card."""
     try:

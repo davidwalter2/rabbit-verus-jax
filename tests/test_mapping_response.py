@@ -1285,3 +1285,95 @@ def test_invalid_snapshot_layout(fault, tmp_path):
     with pytest.raises(ValueError, match="distinct parameter name|covariance shape"):
         fit.load_fitresult(path)
     np.testing.assert_array_equal(fit.x, initial)
+
+
+def test_saved_sandwich_requires_matching_response_mode(tmp_path):
+    """A saved spread cannot stand in for the response to data or a prior."""
+    import h5py
+    from rabbit import io_tools
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_writer_external import histogram
+
+    cli = _load_rabbit_fit_module()
+    w = TensorWriter()
+    w.add_channel([SimpleAxis(name="a", size=2), SimpleAxis(name="b", size=2)])
+    w.add_data(np.array([144., 92., 160., 124.]), "ch0")
+    w.add_process(np.array([78., 84., 105., 97.]), "signal", signal=True)
+    w.add_process(np.array([52., 18., 40., 27.]), "background")
+    w.add_norm_systematic("tilt", "background", "ch0", 1.26)
+    w.add_external_likelihood_term(hess=histogram(np.array([[.25]]), ("tilt",)), lognorm=0.)
+    card = str(w.write(tmp_path))
+
+    def run(label, *opts):
+        dest = tmp_path / label
+        assert cli.main([card, "-t", "0", "-o", str(dest), "--unblind", ".*",
+                         "--saveHists", "-m", "Project", "ch0", "a", "--noBinByBinStat", "--allowNegativeParam", *opts]) == 0
+        with h5py.File(dest / "fitresults.hdf5") as h:
+            result = io_tools.get_fitresult(h)
+            assert result["status"] == 0
+            return result["mappings"]["Project ch0 a"].get("chi2")
+
+    sandwich = ["--covMode", "sandwich"]
+    fresh = run("fresh", *sandwich)
+    external = ["--externalPostfit", str(tmp_path / "fresh" / "fitresults.hdf5")]
+    replay = ["--noFit", *external]
+    assert fresh > 0.
+    assert run("restored", *replay, *sandwich) == pytest.approx(fresh, rel=1.e-10)
+    with pytest.raises(ValueError, match="--covMode sandwich"):
+        run("wrong", *replay)
+    assert run("refitted", *external) == pytest.approx(fresh, rel=1.e-6)
+    # Plain predictions do not need an inverse curvature. The saved spread
+    # retains its original interpretation if it is exported a second time.
+    assert run("copy", *replay, "--noChi2") is None
+    copy = ["--noFit", "--externalPostfit", str(tmp_path / "copy" / "fitresults.hdf5")]
+    with pytest.raises(ValueError, match="--covMode sandwich"):
+        run("wrong_again", *copy)
+    assert run("copy_matching", *copy, *sandwich) == pytest.approx(fresh, rel=1.e-10)
+
+
+@pytest.mark.parametrize("source", ["stock", "jax"])
+def test_declared_external_covariance_settings(tmp_path, source):
+    from rabbit import io_tools
+    from tests.test_loo_parity import _card
+
+    card = _card(4)
+    opts = _default_options(allowNegativeParam=True, noBinByBinStat=True)
+    fit = JaxFitter(card, Mu(card, allowNegativeParam=True), opts)
+    result = dict(param_names=list(fit.parms), params=fit.x, variances=np.ones(fit.npar),
+                  prefit_params=fit.x, prefit_variances=np.ones(fit.npar),
+                  nllvalreduced=0., edmval=0., status=0, covstatus=3, cov=np.eye(fit.npar))
+    path = tmp_path / "saved.h5"
+
+    def load(options):
+        meta = ({"meta_info": {"args": options}} if source == "stock" else
+                {"engine": "rabbit_verus_jax", "args": options})
+        io_tools.write_fitresults_hdf5(path, {"results": result}, meta)
+        fit.load_fitresult(path)
+
+    load({"covMode": "sandwich"})
+    with pytest.raises(ValueError, match="--covMode sandwich"):
+        fit._global_impact_response()
+    with fit._profile_state():
+        fit.defaultassign()
+        fit._check_external_response()
+    with pytest.raises(ValueError, match="--covMode sandwich"):
+        fit._check_external_response()
+    np.testing.assert_array_equal(fit._global_impact_response(cov=np.eye(2)), np.eye(2))
+    load({"mcStatDebias": "kfold"})
+    with pytest.raises(ValueError, match="--mcStatDebias kfold"):
+        fit._check_external_response()
+    # A dormant debias covariance option has no effect on ordinary fits.
+    load({"mcStatDebias": "none", "mcStatDebiasCov": "curvature"})
+    fit._check_external_response()
+    fit.defaultassign()
+    assert not fit.external_cov_loaded
+
+    opts = _default_options(mcStatDebias="kfold", mcStatDebiasCov="sandwich")
+    fit = JaxFitter(card, Mu(card), opts)
+    load({"mcStatDebias": "kfold", "mcStatDebiasCov": "curvature"})
+    with pytest.raises(ValueError, match="--mcStatDebiasCov curvature"):
+        fit.mapping_chi2(_Identity())
+    load({"mcStatDebias": "kfold", "mcStatDebiasCov": "sandwich"})
+    fit._check_external_response()

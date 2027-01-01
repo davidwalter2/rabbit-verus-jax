@@ -385,6 +385,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self._external_frozen_mask: Optional[np.ndarray] = None
         self._external_point_complete = False
         self._external_test = None
+        self._external_cov_options = {}
         self.minimizer_result: Any = None
         self._last_minimizer_method: str = ""
         self.status: int = 0
@@ -954,6 +955,19 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Diagonal prefit covariance matrix."""
         return np.diag(self.prefit_variance(unconstrained_err=unconstrained_err))
 
+    def _check_external_response(self) -> None:
+        """Never use a saved spread as the response to a data or prior shift."""
+        if not self.external_cov_loaded:
+            return
+        requested = {"covMode": self._covMode_requested, "mcStatDebias": self.mcStatDebias}
+        if self.mcstat_debias_active:
+            requested["mcStatDebiasCov"] = self.mcStatDebiasCov
+        for flag, setting in requested.items():
+            saved = self._external_cov_options.get(flag)
+            if saved is not None and saved != setting:
+                raise ValueError(f"Saved covariance requires --{flag} {saved} for the fit response. "
+                                 "Use the original options or refit.")
+
     def _external_covariance_conflicts(self) -> np.ndarray:
         """Flag saved variances inconsistent with the current free parameters."""
         variance = np.diag(self.cov)
@@ -972,6 +986,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self._external_frozen_mask = None
         self._external_point_complete = False
         self._external_test = None
+        self._external_cov_options = {}
 
     def defaultassign(self) -> None:
         self.xdefaultassign()
@@ -1154,6 +1169,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             cov_new[np.ix_(idxs, idxs)] = cov_ext[np.ix_(idxs_ext, idxs_ext)]
             self.cov = cov_new
             self.external_cov_loaded = True
+            if metadata is not None:
+                self._external_cov_options = io_tools.saved_covariance_options(metadata)
             mask = np.zeros(parms_cur.size, dtype=bool)
             mask[idxs] = True
             self.external_cov_mask = mask
@@ -4124,7 +4141,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         keys = ("x", "x0", "frozen_mask", "frozen_params", "_has_frozen", "cov", "cov_curv",
                 "bread", "mcstat_extra_var", "minimizer_result", "status", "edmval",
                 "_last_minimizer_method", "snapshot_file", "external_cov_loaded", "external_cov_mask",
-                "_external_frozen_mask", "_external_point_complete", "_external_test")
+                "_external_frozen_mask", "_external_point_complete", "_external_test",
+                "_external_cov_options")
         saved = {k: getattr(self, k) for k in keys}
         beta = self.bbstat.beta if self.bbstat.enabled else None
         try:
