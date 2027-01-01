@@ -158,3 +158,35 @@ def test_protection_lengths(tmp_path, monkeypatch, cap, width, cached):
             np.testing.assert_array_equal(result, expected[:, rows][:, part])
             result[...] = 0.
     np.testing.assert_array_equal(store.delta_norms(slice(None)), expected)
+
+
+def test_cli_caches_lengths_for_protected_sparse_folds(tmp_path, monkeypatch):
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_loo_writer import Sample
+
+    cli = _load_rabbit_fit_module()
+    writer = TensorWriter(sparse=True)
+    x, fold = SimpleAxis(name="x", size=3), SimpleAxis(name="fold", size=2)
+    writer.add_channel([x], "obs")
+    nominal = np.array([[39., 43.], [36., 41.], [33., 32.]])
+    writer.add_data(nominal.sum(axis=1), "obs")
+    writer.add_process(Sample([x, fold], nominal), "sig", "obs", signal=True, fold_axis=-1)
+    for i in range(32):
+        shifted = nominal * (1. + np.array([-.001, .001]) * (1 + i))
+        writer.add_systematic(Sample([x, fold], shifted), f"s{i}", "sig", "obs", fold_axis=-1)
+    path = writer.write(tmp_path, "foldcard")
+    seen = []
+    original = fold_input.FoldBlocks.delta_norms
+
+    def observe(self, part):
+        seen.append(self._norms is not None)
+        return original(self, part)
+
+    monkeypatch.setattr(fold_input.FoldBlocks, "delta_norms", observe)
+    assert cli.main([str(path), "-o", str(tmp_path), "-t", "0", "--unblind", ".*",
+                     "--mcStatDebias", "kfold", "--foldReadMode", "compact",
+                     "--mcStatFoldMaxDeviation", ".03", "--prefitOnly"]) == 0
+    assert seen and all(seen)
+    assert (tmp_path / "fitresults.hdf5").is_file()

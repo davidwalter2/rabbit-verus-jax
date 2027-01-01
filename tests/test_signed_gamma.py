@@ -168,3 +168,23 @@ def test_zero_centre_allows_empty_negative_process():
     beta = signed_gamma.profile(jnp.ones_like(norm), jnp.zeros_like(norm), norm,
                                 jnp.array([0.]), jnp.zeros_like(norm, dtype=bool))
     np.testing.assert_array_equal(beta, [[0.]])
+
+
+def test_poisson_failure_report_limits_indices_and_keeps_original_error(monkeypatch):
+    fit = model([[1.], [2.]], [[1.], [2.]])
+    prefix = "Non-finite postfit gradient or curvature on floating parameters"
+
+    def prediction(*, profile):
+        assert profile
+        return np.array([4., np.inf, -np.inf] + [np.nan] * 7)
+
+    monkeypatch.setattr(fit, "expected_yield", prediction)
+    msg = fit._nonfinite_postfit_message()
+    assert msg.startswith(prefix)
+    assert "bin(s) 1, 2, 3, 4, 5, 6, 7, 8, ... (zero-based)" in msg
+
+    def unavailable(*, profile):
+        raise RuntimeError("secondary failure")
+
+    monkeypatch.setattr(fit, "expected_yield", unavailable)
+    assert fit._nonfinite_postfit_message() == prefix
