@@ -601,3 +601,87 @@ def test_weak_coordinate_retry_checks_scaled_residual(monkeypatch):
     monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
     assert not _stationary(fit, None)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("n", [1025, 6920])
+@pytest.mark.parametrize("curvature", [-1., 0., 1., np.nan])
+@pytest.mark.parametrize("zero_score", [False, True])
+def test_matrix_free_orthogonal_mode(n, curvature, zero_score, caplog):
+    """The CG subspace alone sees only the positive diagonal block."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    # A zero or negative eigenvalue along (1, -1) in the first two
+    # coordinates is invisible to a score in the last coordinate.
+    weights = np.geomspace(1., 1.e6, n)
+    weights[:2] = 1.
+    gradient = np.zeros(n)
+    if not zero_score:
+        gradient[-1] = 1.
+    calls = 0
+    policy = np.geterr()
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        assert np.geterr() == policy and v[0] == 0.
+        p = weights * v[1:]
+        if v[1] != v[2]:
+            p[:2] += .5 * (curvature - 1.) * (v[1] - v[2]) * np.array([1., -1.])
+        return np.r_[np.nan, p]
+
+    fit = SimpleNamespace(npar=n + 1, frozen_mask=np.arange(n + 1) == 0,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., np.r_[np.nan, gradient]), loss_hessp=product)
+    assert _stationary(fit, None) == (curvature >= 0.)
+    assert calls <= 13
+    if curvature < 0.:
+        assert "negative curvature" in caplog.text
+
+
+def test_matrix_free_zero_hessian():
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., np.zeros(n)), loss_hessp=np.zeros_like)
+    assert _stationary(fit, None)
+
+
+def test_matrix_free_screen_respects_product_limit(monkeypatch, caplog):
+    """Even an accurate last-iteration correction needs a curvature check."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    score = np.zeros(n)
+    score[-1] = 1.e-4
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        # Coupling keeps the scaled operator from reducing to an identity.
+        result = v.copy()
+        result[:2] += .25 * v[1::-1]
+        return result
+
+    def solve(op, rhs, **kwargs):
+        if "M" not in kwargs:
+            for _ in range(kwargs["maxiter"]):
+                _ = op @ rhs
+            return np.zeros(n), kwargs["maxiter"]
+        # Reserve just one product after the explicit residual check.
+        for _ in range(kwargs["maxiter"] - 1):
+            _ = op @ rhs
+        return rhs.copy(), 0
+
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool), loss_hessp=product,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score))
+    assert not _stationary(fit, None)
+    assert calls == 1586
+    assert "product limit" in caplog.text

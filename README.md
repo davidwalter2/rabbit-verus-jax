@@ -253,8 +253,14 @@ The retry uses 48 products to estimate row scales and up to 1,024
 preconditioned iterations to correct the last step. The probes use a
 fixed sequence independent of toy generation. After a retry the relative
 residual must be at most 0.000001 in both original and scaled coordinates.
-The distance always uses the original coordinates. If the iterative
-solve is inconclusive and a dense Hessian fits
+The distance always uses the original coordinates. Before accepting a
+small distance, the matrix-free check searches for negative curvature in
+up to eight additional directions independent of the score. It verifies
+any negative direction in the original coordinates. The search uses up
+to 11 additional products within the overall limit of 1,586. Exhausting
+that budget rejects the point. The search can still miss a saddle outside
+the sampled subspace. If the iterative solve is inconclusive and a dense
+Hessian fits
 in memory, retry with `--minimizerMethod trust-exact` and omit
 `--precondition`. On a GPU, also set `RABBIT_SCIPY_TRUST_EXACT=1` in the
 environment. This selects the SciPy optimizer that returns its final

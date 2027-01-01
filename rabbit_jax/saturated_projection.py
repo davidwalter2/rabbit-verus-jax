@@ -218,6 +218,54 @@ def _retry_scaled_cg(operator, residual, tolerance):
     return delta, failed, scale
 
 
+def _negative_curvature(product, n, scale):
+    """Look outside the score Krylov space for a direction of descent.
+
+    A small EDM can hide a saddle if CG never sees the unstable mode.
+    Search in a second, fixed Krylov space of S H S, and confirm a
+    negative Ritz value by evaluating the direction in fit coordinates.
+    This bounded test cannot certify positive semidefiniteness.
+    """
+    rng = np.random.default_rng(1)
+    if scale is None:
+        # Two sign products give the exact relative scales on a diagonal
+        # problem and a cheap estimate for coupled rows.
+        a, b = (product(rng.choice((-1., 1.), size=n)) for _ in range(2))
+        norms = np.maximum(np.abs(a), np.abs(b))
+        scale = 1. / np.sqrt(np.where(norms > 0., norms, 1.))
+    q = rng.normal(size=n)
+    q /= np.linalg.norm(q)
+    basis = np.empty((8, n))
+    images = np.empty_like(basis)
+    for i in range(len(basis)):
+        basis[i] = q
+        images[i] = scale * product(scale * q)
+        # Reorthogonalize twice to retain a weak direction when strong
+        # directions have widely different curvature.
+        rows = basis[:i+1]
+        q = images[i].copy()
+        for _ in range(2):
+            q -= (rows @ q) @ rows
+        length = np.linalg.norm(q)
+        if not np.isfinite(length):
+            raise np.linalg.LinAlgError("Non-finite Krylov vector")
+        if length <= 1.e-12 * np.linalg.norm(images[i]):
+            break
+        q /= length
+    small = rows @ images[:i+1].T
+    eig, vectors = np.linalg.eigh(.5 * small + .5 * small.T)
+    if not np.isfinite(eig).all():
+        raise np.linalg.LinAlgError("Non-finite projected spectrum")
+    cutoff = _FLAT_RTOL * np.max(np.abs(eig))
+    if eig[0] >= -cutoff:
+        return False
+    direction = scale * (vectors[:, 0] @ rows)
+    curvature = direction @ product(direction)
+    if not np.isfinite(curvature):
+        raise np.linalg.LinAlgError("Non-finite curvature")
+    return curvature < -cutoff
+
+
 def _stationary(fit, block, spectral=None):
     """Check a precision-limited optimizer stop without publishing a covariance.
 
@@ -256,10 +304,25 @@ def _stationary(fit, block, spectral=None):
     if block is None:
         from scipy.sparse.linalg import LinearOperator, cg
 
-        def apply(v):
+        # Keep the total work bound including the independent check.
+        remaining_products = budget + 1 + 48 + 1024 + 1
+
+        def multiply(v):
+            nonlocal remaining_products
+            if not remaining_products:
+                raise np.linalg.LinAlgError("Stationarity product limit reached")
+            remaining_products -= 1
+            if not np.isfinite(v).all():
+                raise np.linalg.LinAlgError("Non-finite Hessian direction")
             direction = np.zeros(fit.npar)
             direction[active] = v
             product = fit.loss_hessp(direction)[active]
+            if not np.isfinite(product).all():
+                raise np.linalg.LinAlgError("Non-finite Hessian product")
+            return product
+
+        def apply(v):
+            product = multiply(v)
             curvature = v @ product
             if not np.isfinite(curvature) or (v.any() and curvature <= 0.):
                 raise np.linalg.LinAlgError("Invalid curvature along a CG direction")
@@ -328,7 +391,17 @@ def _stationary(fit, block, spectral=None):
         gradient = score[pos]
         step = gradient / eig[pos]
     edm = float(vk.edm_dot_half(jnp.asarray(gradient), jnp.asarray(step)))
-    return 0. <= edm < 1.e-5
+    if not 0. <= edm < 1.e-5:
+        return False
+    if block is None:
+        try:
+            if _negative_curvature(multiply, len(active), scale):
+                logger.warning("Matrix-free stationarity check found negative curvature.")
+                return False
+        except (np.linalg.LinAlgError, FloatingPointError) as exc:
+            logger.warning("Matrix-free curvature check failed (%s).", exc)
+            return False
+    return True
 
 
 def run(parent, output_indices, n_groups=None, *, mapping_tag="projected",
