@@ -134,17 +134,23 @@ def _entries(column):
     return bins, column[bins]
 
 
-def take(column, bins):
-    """Read only bins on the nominal support, preserving implicit zeros."""
-    if not sparse.issparse(column):
-        return column[bins]
+def _intersection(column, bins):
+    """Positions and values of sparse nonzeros on increasing nominal bins."""
     rows, values = _entries(column)
     pos = np.searchsorted(bins, rows)
     valid = pos < len(bins)
     pos, rows, values = pos[valid], rows[valid], values[valid]
     valid = bins[pos] == rows
+    return pos[valid], values[valid]
+
+
+def take(column, bins):
+    """Read only bins on the nominal support, preserving implicit zeros."""
+    if not sparse.issparse(column):
+        return column[bins]
+    pos, values = _intersection(column, bins)
     result = np.zeros(len(bins), dtype=column.dtype)
-    result[pos[valid]] = values[valid]
+    result[pos] = values
     return result
 
 
@@ -229,13 +235,42 @@ def _responses(writer, blocks, indices):
         for component, responses in enumerate((writer.dict_logkavg, writer.dict_logkhalfdiff)):
             if component and writer.symmetric_tensor:
                 break
-            for name, column in responses[block.channel][block.process].items():
-                if name not in indices:  # absorbed into the data covariance
-                    continue
-                values = take(column, block.bins)
-                nz = np.flatnonzero(values)
+            # Blocks own disjoint rows. Visit data columns in final order
+            # inside each block, skipping shifts absorbed by the covariance.
+            shifts = responses[block.channel][block.process]
+            for name in sorted(shifts.keys() & indices.keys(), key=indices.__getitem__):
+                column = shifts[name]
+                if sparse.issparse(column):
+                    nz, values = _intersection(column, block.bins)
+                else:
+                    values = column[block.bins]
+                    nz = np.flatnonzero(values)
+                    values = values[nz]
                 if len(nz):
-                    yield block.entries[nz], indices[name] + component * len(indices), values[nz]
+                    yield block.entries[nz], indices[name] + component * len(indices), values
+
+
+def _ordered_responses(writer, blocks, columns, nrows):
+    """Place COO entries directly in row order with one cursor per nominal entry."""
+    cursor = np.zeros(nrows + 1, dtype=np.intp)
+    count = 0
+    max_entries = np.iinfo(np.intp).max // 2
+    for rows, _, _ in _responses(writer, blocks, columns):
+        count += len(rows)
+        if count > max_entries:
+            raise OverflowError("Sparse response coordinates exceed the array index limit")
+        # Nominal bins and canonicalized column entries are both unique.
+        cursor[rows + 1] += 1
+    np.cumsum(cursor, out=cursor)
+    idx = np.empty((count, 2), dtype=writer.idxdtype)
+    values = np.empty(count, dtype=writer.dtype)
+    for rows, col, data in _responses(writer, blocks, columns):
+        pos = cursor[rows]
+        idx[pos, 0] = rows
+        idx[pos, 1] = col
+        values[pos] = data
+        cursor[rows] = pos + 1
+    return idx, values
 
 
 def write(writer, f, channels, procs, systs):
@@ -256,22 +291,9 @@ def write(writer, f, channels, procs, systs):
 
     columns = {s: i for i, s in enumerate(systs)}
     width = len(columns) * (1 if writer.symmetric_tensor else 2)
-    # The two passes trade a second traversal for exact allocation, even for
-    # partially empty columns and asymmetric nuisance pairs.
-    count = sum(len(row) for row, _, _ in _responses(writer, blocks, columns))
-    idx = np.empty((count, 2), dtype=writer.idxdtype)
-    values = np.empty(count, dtype=writer.dtype)
-    start = 0
-    for rows, col, data in _responses(writer, blocks, columns):
-        stop = start + len(rows)
-        idx[start:stop, 0] = rows
-        idx[start:stop, 1] = col
-        values[start:stop] = data
-        start = stop
-    order = np.lexsort((idx[:, 1], idx[:, 0]))
-    write_sparse(idx[order], values[order], (len(norm), width), f,
-                 "hlogk_sparse", maxChunkBytes=writer.chunkSize)
-    del order, idx, values
+    idx, values = _ordered_responses(writer, blocks, columns, len(norm))
+    write_sparse(idx, values, (len(norm), width), f, "hlogk_sparse", maxChunkBytes=writer.chunkSize)
+    del idx, values
     if writer._fold_count is not None:
         _write_folds(writer, f, blocks, norm, systs)
 

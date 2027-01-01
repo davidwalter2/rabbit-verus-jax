@@ -142,3 +142,49 @@ def test_wide_folds(tmp_path, kind, dtype, monkeypatch):
         np.testing.assert_array_equal(values, expected)
     assert scale_calls == ([()] if kind == "normal" else [])
     assert len(visits) == k * 2
+
+
+def test_response_order_and_support_without_global_sort(tmp_path, monkeypatch):
+    from scipy import sparse
+    from rabbit_jax import writer_sparse
+
+    writer = TensorWriter(sparse=True, chunkSize=17)
+    x = SimpleAxis(name="x", size=6)
+    writer.add_channel([x], "obs")
+    writer.add_data(np.ones(6), "obs")
+    nominal = np.array([1., 0., 2., 0., 4., 0.])
+    for label in ("a", "b"):
+        writer.add_process(nominal, label, "obs")
+        for name in ("zz", "aa"):
+            writer.add_systematic([nominal * 1.1, nominal * .95], name, label, "obs",
+                                  symmetrize=None)
+
+    # Deliberately noncanonical CSR with a duplicate, off-support entries
+    # above and below the last active bin, and a zero after coalescing.
+    data = np.array([5., 3., 7., 1., -3., 6., 2.])
+    col = sparse.csr_array((data, [4, 0, 1, 2, 0, 5, 2], [0, 7]), shape=(1, 6))
+    writer.dict_logkavg["obs"]["a"]["aa"] = col
+    # An absorbed column must never get a storage position.
+    writer.dict_logkavg["obs"]["a"]["absorbed"] = col
+    writer.dict_logkhalfdiff["obs"]["b"]["zz"] = np.arange(6, dtype=float)
+    expected = np.zeros((6, 4))
+    for i, component in enumerate((writer.dict_logkavg, writer.dict_logkhalfdiff)):
+        for j, proc in enumerate(("a", "b")):
+            for k, name in enumerate(("aa", "zz")):
+                c = component["obs"][proc][name]
+                raw = c.toarray().ravel() if sparse.issparse(c) else c
+                expected[j::2, i * 2 + k] = raw[nominal != 0.]
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Full COO sort or sparse response expansion")
+
+    with monkeypatch.context() as m:
+        m.setattr(np, "lexsort", unexpected)
+        m.setattr(writer_sparse, "take", unexpected)
+        output = writer.write(tmp_path, "ordered")
+    assert not col.has_canonical_format
+    with h5py.File(output) as f:
+        idx = f["hlogk_sparse/indices"][:].reshape(-1, 2)
+        values = f["hlogk_sparse/values"][:]
+        np.testing.assert_array_equal(idx, np.argwhere(expected))
+        np.testing.assert_array_equal(values, expected[expected != 0.])
