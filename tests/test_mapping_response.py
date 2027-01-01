@@ -188,33 +188,33 @@ class _Identity:
         return y
 
 
-def _debiased(k, bb):
+def _debiased(k, bb, batch=1):
     from tests.test_loo_parity import _card
 
     card = _card(k)
     fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
         mcStatDebias="kfold", mcStatDebiasCov="sandwich", allowNegativeParam=True,
         binByBinStatMode="lite" if bb == "none" else bb, binByBinStatType="gamma",
-        noBinByBinStat=bb == "none", hvpBatch=1,
+        noBinByBinStat=bb == "none", hvpBatch=batch,
     ))
     fit.set_nobs(card.data_obs)
     return fit
 
 
-@pytest.mark.parametrize("k,bb,state,expected", [
-    (2, "none", "shift", 176.87703486184154),
-    (2, "full", "shift", 150.94536239389274),
-    (4, "lite", "shift", 410.83101626352004),
-    (4, "lite", "fit", .3710851138415703),
-    (4, "lite", "scaled", 3.785145724937366),
-    (4, "lite", "aux", 60.99721844146883),
+@pytest.mark.parametrize("k,bb,state,stock,expected", [
+    (2, "none", "shift", 176.87703486184154, 167.24267665232935),
+    (2, "full", "shift", 150.94536239389274, 153.41964909865385),
+    (4, "lite", "shift", 410.83101626352004, 392.0837655732777),
+    (4, "lite", "fit", .3710851138415703, .4553579243945278),
+    (4, "lite", "scaled", 3.785145724937366, 565.3067095743212),
+    (4, "lite", "aux", 60.99721844146883, 91.02169631575973),
 ])
-def test_debiased_mapping_covariance(k, bb, state, expected):
-    """TF Rabbit 180879f1 _residuals_profiled on the partial-split card.
+def test_debiased_mapping_covariance(k, bb, state, stock, expected):
+    """Four-bin partial split. First reference is TensorFlow Rabbit 180879f1.
 
-    The displaced points have both positive and negative eigenvalues in
-    C - Sigma_prop. The fit has none positive and the halved covariance
-    has two, testing the projection independently of the active rank.
+    For the second, evaluate TF _dxdvars at the inverse Fisher bread
+    and restore the reported covariance before evaluating the remainder.
+    The scaled case changes only the reported covariance.
     """
     fit = _debiased(k, bb)
     if state == "shift":
@@ -230,6 +230,12 @@ def test_debiased_mapping_covariance(k, bb, state, expected):
     chi2, ndf = fit.mapping_chi2(_Identity(), cov=cov)
     assert ndf == 4
     np.testing.assert_allclose(chi2, expected, rtol=1.e-10, atol=1.e-12)
+    # Negative control. Substituting the sandwich for the fit response
+    # must reproduce the unmodified TF calculation, including the PSD cut.
+    fit.cov_curv = cov
+    wrong, ndf = fit.mapping_chi2(_Identity(), cov=cov)
+    assert ndf == 4
+    np.testing.assert_allclose(wrong, stock, rtol=1.e-10, atol=1.e-12)
 
 
 def test_mapping_noise_is_shared_only_within_one_output(monkeypatch):
@@ -245,14 +251,14 @@ def test_mapping_noise_is_shared_only_within_one_output(monkeypatch):
     fit = _debiased(4, "lite")
     fit.x = np.array([1.25, .45])
     fit.cov = fit.compute_postfit_covariances("fisher")[-1]
-    modes = fit._residual_template_modes
+    modes = fit._residual_response_modes
     calls = []
 
     def record(cov):
         calls.append(cov)
         return modes(cov)
 
-    monkeypatch.setattr(fit, "_residual_template_modes", record)
+    monkeypatch.setattr(fit, "_residual_response_modes", record)
     monkeypatch.setattr(cli, "_add_expected_hists_to_bucket", lambda *a, **kw: None)
     total = Sum()
     total.key = "sum"
@@ -264,11 +270,11 @@ def test_mapping_noise_is_shared_only_within_one_output(monkeypatch):
 
     output = run()
     assert len(calls) == 1
-    np.testing.assert_allclose(output["bins"]["chi2"], 410.83101626352004, rtol=1.e-10)
-    np.testing.assert_allclose(output["sum"]["chi2"], 386.3115229990398, rtol=1.e-10)
+    np.testing.assert_allclose(output["bins"]["chi2"], 392.0837655732777, rtol=1.e-10)
+    np.testing.assert_allclose(output["sum"]["chi2"], 383.6425276741691, rtol=1.e-10)
     fit.x = np.array([1., 0.])
     fit.cov = .5 * fit.compute_postfit_covariances("fisher")[-1]
-    np.testing.assert_allclose(run()["sum"]["chi2"], 1.085844059108624, rtol=1.e-10)
+    np.testing.assert_allclose(run()["sum"]["chi2"], 258.90733144924144, rtol=1.e-10)
     assert len(calls) == 2
     args.noChi2 = True
     run()
@@ -302,4 +308,87 @@ def test_residual_modes_correlated_gaussian():
     chi2, ndf = fit.mapping_chi2(_Identity(), cov=np.array([[c]]))
     assert ndf == 2
     np.testing.assert_allclose(chi2, expected, rtol=1.e-11)
-    assert fit._residual_template_modes(np.zeros((1, 1))).shape == (1, 0)
+    assert fit._residual_response_modes(np.zeros((1, 1)))[1].shape == (1, 0)
+
+
+@pytest.mark.parametrize("k", [2, 4, 8])
+def test_quadratic_response_from_refits(k):
+    """One strength, Gaussian data, fixed background and no BB parameters."""
+    t = np.array([100., 80., 60.])
+    background = np.array([150., 130., 155.])
+    d = np.full_like(t, 100.)
+    gap = .45 * t / k
+    folds = t / k + (-1.) ** np.arange(k)[:, None] * gap
+    # The observed sum of squared contrasts equals (k-1) v in each bin.
+    v = k / (k - 1) * gap**2
+    a = t @ (t / d)
+    weight = k / (k - 1)
+    h = a - weight * np.sum((folds - t / k)**2 / d)
+    data = background + (h / a) * t + np.array([-4., 5., 0.])
+    card = FitInputData.from_arrays(
+        procs=["sig", "bkg"], signals=["sig"], data_obs=data,
+        norm=np.stack([t, background], axis=-1), sumw2=np.stack([k * v, 0. * v], axis=-1),
+    )
+    card.norm_folds = np.stack([folds, np.broadcast_to(background / k, folds.shape)], axis=-1)
+    card.sumw2_folds = np.stack([np.broadcast_to(v, folds.shape), np.zeros_like(folds)], axis=-1)
+    card.mcstat_fold_k = k
+    card.mcstat_fold_logk = "leave_one_out"
+    fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
+        chisqFit=True, noBinByBinStat=True, allowNegativeParam=True,
+        mcStatDebias="kfold", mcStatDebiasCov="sandwich", covMode="fisher",
+    ))
+    fit.set_nobs(data, d)
+    fit.minimize(mcstat_warm_start=False)
+    chi2, ndf = fit.mapping_chi2(_Identity())
+    assert ndf == 3
+    np.testing.assert_allclose(fit.x, [1.], rtol=1.e-10)
+    # The six data fluctuations have exactly the input covariance. The
+    # minimizing strength is linear in the data, so refitting is exact.
+    shifts = np.vstack([np.eye(3), -np.eye(3)]) * np.sqrt(3 * d)
+    residuals = []
+    for delta in shifts:
+        fit.set_nobs(data + delta, d)
+        fit.minimize(mcstat_warm_start=False, compute_postfit=False)
+        np.testing.assert_allclose(fit.x, [(data + delta - background) @ (t / d) / h], atol=1.e-11, rtol=1.e-10)
+        residuals.append(t * (fit.x[0] - 1.) - delta)
+    # In addition the score contains -weight times the sum of the
+    # squared MC contrasts divided by d. Each square has variance 2 v^2.
+    split = 2 * weight**2 * (k - 1) * np.sum((v / d)**2)
+    covariance = np.asarray(residuals).T @ residuals / len(shifts) + np.outer(t, t) * split / h**2
+    r = t + background - data
+    np.testing.assert_allclose(chi2, r @ np.linalg.solve(covariance, r), rtol=1.e-10)
+
+
+def test_external_residual_response_and_batching(tmp_path):
+    import h5py
+
+    fit = _debiased(4, "lite", batch=None)
+    fit.covMode = "fisher"
+    fit.x = np.array([1.25, .45])
+    fit.compute_postfit_covariances()
+    path = tmp_path / "saved.h5"
+    with h5py.File(path, "w") as saved:
+        saved["x"] = fit.x
+        saved["parms"] = np.asarray(fit.parms, dtype="S")
+        saved["cov"] = fit.cov
+    fit.x = np.array([1., 0.])
+    fit.compute_postfit_covariances()
+    fit.load_fitresult(path)
+    assert fit.cov_curv is None and fit.bread is None
+    fit.edmval, fit.status = 7., 1
+    original = fit.cov
+    chi2, ndf = fit.mapping_chi2(_Identity())
+    assert ndf == 4
+    np.testing.assert_allclose(chi2, 392.0837655732777, rtol=1.e-10)
+    assert fit.cov is original and fit.cov_curv is None and fit.bread is None
+    assert fit.edmval == 7. and fit.status == 1
+    fit.options.noHessian = True
+    with pytest.raises(ValueError, match="needs curvature"):
+        fit.mapping_chi2(_Identity())
+    fit.external_cov_mask[0] = False
+    with pytest.raises(ValueError, match="Incomplete external"):
+        fit.mapping_chi2(_Identity())
+    fit.external_cov_loaded = False
+    fit.cov = np.zeros_like(original)
+    with pytest.raises(ValueError, match="floating parameters"):
+        fit.mapping_chi2(_Identity())

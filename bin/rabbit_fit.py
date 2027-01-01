@@ -680,7 +680,7 @@ def _save_hists(
     # All mappings here refer to this one fit. Never cache across fits or toys.
     @functools.cache
     def residual_modes():
-        return fitter._residual_template_modes(fitter.cov)
+        return fitter._residual_response_modes(fitter.cov)
 
     has_mcstat_extra = bool(
         (not prefit)

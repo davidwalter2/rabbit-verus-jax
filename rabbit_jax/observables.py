@@ -823,7 +823,7 @@ class ObservableUncertaintyMixin:
         profile: bool = True,
         compute_chi2: bool = False,
         cov: Optional[np.ndarray] = None,
-        _residual_modes: Optional[Callable[[], np.ndarray]] = None,
+        _residual_modes: Optional[Callable[[], tuple[np.ndarray, np.ndarray]]] = None,
     ) -> tuple[np.ndarray, list[Any]]:
         """High-level mapping evaluation matching upstream `Fitter.expected_events` 1:1."""
         if compute_variations and (
@@ -905,20 +905,35 @@ class ObservableUncertaintyMixin:
 
         return exp, aux
 
-    def _residual_template_modes(self, cov: np.ndarray) -> np.ndarray:
-        """Factor the part of the de-biased covariance missing from the input response.
+    def _residual_response_modes(self, cov: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the inverse bread A and a factor for unpropagated covariance.
 
-        Let D be the mixed derivative of the score w.r.t. (x0, data, beta0)
-        and V their independent covariance blocks. The response to these
-        sources already accounts for C D V D^T C^T, with C the reported
-        parameter covariance. Stock Rabbit retains the positive eigenspace
-        of the difference in parameter space, before mapping to observables.
+        A shift of input s moves the minimum by -A D_s, where D_s is
+        the mixed derivative of the score. For a sandwich fit the reported
+        covariance C describes the spread of that minimum. It enters the
+        PSD remainder C - A D V D^T A^T, separately from the response.
         """
         from scipy.linalg import eigh
 
         cov = np.asarray(cov, dtype=np.float64)
+        response = self.cov_curv
+        if response is None and self.external_cov_loaded:
+            if not np.all(self.external_cov_mask[~self.frozen_mask]):
+                raise ValueError("Incomplete external covariance for postfit histogram chi2")
+            if self._postfit_plan().use_sandwich_cov:
+                if getattr(self.options, "noHessian", False):
+                    raise ValueError("Postfit histogram chi2 needs curvature for a saved sandwich covariance")
+                # A result file contains C only. Recover A at this point once
+                # per output and leave the saved fit, status and EDM untouched.
+                with self._profile_state():
+                    response = self.compute_postfit_covariances(keep_external_cov=True)[2]
+        elif response is None and getattr(self.options, "noHessian", False) and not np.any(cov):
+            if not np.all(self.frozen_mask):
+                raise ValueError("Postfit histogram chi2 needs curvature for floating parameters")
+        # Outside a fit a caller can supply a standalone inverse curvature.
+        response = cov if response is None else np.asarray(response, dtype=np.float64)
         if not np.any(cov):
-            return np.empty((self.npar, 0), dtype=np.float64)
+            return response, np.empty((self.npar, 0), dtype=np.float64)
 
         @jax.jit
         def score_rows(x, rows, nobs, lognobs, varnobs, x0, beta0, mt):
@@ -928,7 +943,7 @@ class ObservableUncertaintyMixin:
             pull = self._build_grad_vars_vjp(x, nobs, varnobs, x0, beta0, mt)
             _, push = jax.vjp(pull, jnp.zeros_like(x))
             vx = vk.inv_precision_to_var(self.cw)
-            vn = nobs if varnobs is None else varnobs
+            vn = jnp.maximum(nobs, 0.) if varnobs is None else varnobs
             vb = self.bbstat.residuals_beta0_variance(beta0) if beta0 is not None else None
 
             def apply(row):
@@ -943,11 +958,11 @@ class ObservableUncertaintyMixin:
         middle = self._assemble_hessian_chunked(
             score_rows, x, self._current_args(), block=np.arange(self.npar), extra_factor=2.,
         )
-        missing = cov - (cov @ middle) @ cov.T
+        missing = cov - (response @ middle) @ response.T
         del middle
         values, vectors = eigh(0.5 * (missing + missing.T), overwrite_a=True, driver="evd")
         keep = values > 0.
-        return vectors[:, keep] * np.sqrt(values[keep])
+        return response, vectors[:, keep] * np.sqrt(values[keep])
 
     def mapping_chi2(
         self,
@@ -955,9 +970,9 @@ class ObservableUncertaintyMixin:
         *,
         profile: bool = True,
         cov: Optional[np.ndarray] = None,
-        _residual_modes: Optional[Callable[[], np.ndarray]] = None,
+        _residual_modes: Optional[Callable[[], tuple[np.ndarray, np.ndarray]]] = None,
     ) -> tuple[float, int]:
-        """Compute prefit or postfit linear chi2/ndf for a mapping (1:1 with upstream `Fitter.chi2`)."""
+        """Compute a mapping chi2 using the fit response and the reported covariance."""
         ndf_red = int(getattr(mapping, "ndf_reduction", 0))
         if not profile:
             exp_m, _, cov_exp, *_ = self.expected_with_variance(
@@ -1025,9 +1040,11 @@ class ObservableUncertaintyMixin:
         nobs_j, _, varnobs_j, x0_j, beta0_j, mt = self._current_args()
         cov_use = np.asarray(self.cov if cov is None else cov, dtype=np.float64)
         # Build the shared factor before recording any mapping-specific AD tape.
-        modes = None
+        response, modes = cov_use, None
         if self.mcstat_debias_active and not self._mcstat_debias_suspended:
-            modes = self._residual_template_modes(cov_use) if _residual_modes is None else _residual_modes()
+            response, modes = (
+                self._residual_response_modes(cov_use) if _residual_modes is None else _residual_modes()
+            )
         vjp_grad = self._build_grad_vars_vjp(x_j, nobs_j, varnobs_j, x0_j, beta0_j, mt)
         vmap_vjp_grad = jax.vmap(vjp_grad)
         has_bb = bool(self.bbstat.enabled and beta0_j is not None)
@@ -1065,7 +1082,7 @@ class ObservableUncertaintyMixin:
         pdndnobs = np.asarray(r_vjp[2], dtype=np.float64)
         pdndb0 = np.asarray(r_vjp[3], dtype=np.float64) if has_bb else None
 
-        u_mat = jnp.asarray(-(pdndx @ cov_use), dtype=self.dtype)
+        u_mat = jnp.asarray(-(pdndx @ response), dtype=self.dtype)
         ch_x0, ch_nobs, ch_b0 = vmap_vjp_grad(u_mat)
         drdx0 = pdndx0 + np.asarray(ch_x0, dtype=np.float64)
         drdnobs = pdndnobs + np.asarray(ch_nobs, dtype=np.float64)

@@ -209,3 +209,17 @@ def test_scan_point_curvature_and_device_fallback(monkeypatch):
     monkeypatch.setattr(mod, "_scan_cholesky", failed("unrelated"))
     with pytest.raises(RuntimeError, match="unrelated"):
         fit._scan_point_edm(active)
+
+
+@pytest.mark.parametrize("mode", ["observed", "fisher"])
+def test_scan_edm_at_displaced_point(mode):
+    """Check both formulas on exactly the same non-stationary point."""
+    fit = _model(covMode=mode)
+    fit.x = np.array([1.12, .35])
+    with fit._profile_state("sig"):
+        active = np.flatnonzero(~fit.frozen_mask)
+        assert active.tolist() == [1]
+        expected = fit.compute_postfit_covariances()[0]
+        assert np.isfinite(expected) and expected > 1.e-3
+        actual = fit._scan_point_edm(active)
+        np.testing.assert_allclose(actual, expected, rtol=1.e-12, atol=0.)

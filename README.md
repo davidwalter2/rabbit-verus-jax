@@ -63,14 +63,23 @@ that inverse curvature alone understates the conditional contribution to
 postfit covariance and affects histogram impacts. The parameter fit,
 its covariance and likelihood scans are separate.
 
-For a postfit histogram χ² with MC-stat de-biasing, the residual covariance
-includes simulation noise beyond the response to the data, priors and
-bin-by-bin statistical constraint centres. As in Rabbit, the fitter takes
-the positive part of the difference between the reported parameter
-covariance and the propagated covariance in parameter space, then maps it
-to each histogram. The mixed derivatives are evaluated in batches.
-This extra calculation runs once per output dataset with eligible mappings.
-Use `--noChi2` to omit these tests. The nominal fit is unchanged.
+For postfit histogram χ² with MC-stat de-biasing, two matrices have
+different roles. The inverse of the chosen curvature (observed or Fisher)
+propagates fluctuations of the data and auxiliary measurements through the
+fit. The reported sandwich covariance describes the parameter spread.
+The fitter takes the positive part of the reported covariance minus the
+propagated covariance in parameter space and maps this estimate of extra
+simulation noise to each histogram. TensorFlow Rabbit at `180879f1`
+also uses the sandwich matrix for the response. This can raise or lower
+the histogram χ² even in a linear Gaussian fit. This difference leaves
+the minimum, reported parameter covariance and saturated test unchanged.
+
+The mixed derivatives are evaluated in batches once per output dataset
+with eligible mappings. For a saved sandwich covariance, use the same
+curvature mode as in the fit. The fitter recovers the inverse curvature
+at the saved point. Missing covariance rows or disabled Hessians prevent
+that calculation and the affected histogram test is omitted with a warning.
+Use `--noChi2` to omit these tests.
 
 The one-dimensional `--scan` output includes `nll_scan_<parameter>` for
 `rabbit_plot_likelihood_scan.py`. Its `scan` axis stores the grid coordinates

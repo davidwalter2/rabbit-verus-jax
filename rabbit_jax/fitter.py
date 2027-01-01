@@ -1064,6 +1064,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 f"Loaded {int(idxs.size)}/{int(parms_cur.size)} parameter values from {fitresult_file}"
             )
 
+        # A saved fit only provides the reported covariance. Never reuse
+        # curvature from a previous minimum after restoring parameters.
+        self.cov_curv = self.bread = self.mcstat_extra_var = None
         if cov_ext is not None:
             cov_new = self.cov.copy()
             cov_new[np.ix_(idxs, idxs)] = cov_ext[np.ix_(idxs_ext, idxs_ext)]
