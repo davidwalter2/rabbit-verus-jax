@@ -124,6 +124,11 @@ def test_oom_reduces_window_and_preserves_fallback(monkeypatch):
     def unexpected(*args):
         raise RuntimeError("bad index")
     monkeypatch.setattr(direct_loo, "_evaluate", unexpected)
+    # Only the exhausted mode is skipped until a new JIT configuration.
+    assert direct_loo.assemble(fit, jnp.asarray(fit.x), "observed") is None
+    with pytest.raises(RuntimeError, match="bad index"):
+        direct_loo.assemble(fit, jnp.asarray(fit.x), "fisher")
+    fit._build_jit_kernels()
     with pytest.raises(RuntimeError, match="bad index"):
         direct_loo.assemble(fit, jnp.asarray(fit.x), "observed")
 
@@ -187,3 +192,39 @@ def test_remember_smaller_projection(monkeypatch):
         _assert_matrix(fit.loss_hess(), _REFERENCE[4]["observed"])
     assert attempts == [4, 2, 2]
     assert len(fit._direct_loo_builders) == 1
+
+
+@pytest.mark.parametrize("stage", ["projection", "model"])
+def test_terminal_oom_is_remembered(monkeypatch, stage):
+    fit = make_fit(4)
+    attempts = []
+    def project(*args):
+        attempts.append(args[-2])
+        if stage == "projection":
+            raise RuntimeError("RESOURCE_EXHAUSTED: out of memory")
+        return jnp.eye(2)
+
+    def finish(*args):
+        attempts.append("model")
+        raise RuntimeError("RESOURCE_EXHAUSTED: out of memory")
+
+    monkeypatch.setattr(direct_loo, "_evaluate", project)
+    monkeypatch.setattr(direct_loo, "_finish", finish)
+    for _ in range(2):
+        _assert_matrix(fit.loss_hess(), _REFERENCE[4]["observed"])
+        assert fit._direct_loo_windows == {"observed": 0}
+    assert attempts == ([4, 2, 1] if stage == "projection" else [4, "model"])
+    # A new JIT configuration can use its own memory budget.
+    fit._build_jit_kernels()
+    assert fit._direct_loo_windows == {}
+
+
+@pytest.mark.parametrize("func", ["_evaluate", "_finish"])
+def test_non_memory_failures_propagate(monkeypatch, func):
+    fit = make_fit(4)
+    def fail(*args):
+        raise RuntimeError("incorrect model rows")
+    monkeypatch.setattr(direct_loo, func, fail)
+    with pytest.raises(RuntimeError, match="incorrect model rows"):
+        direct_loo.assemble(fit, jnp.asarray(fit.x), "observed")
+    assert fit._direct_loo_windows == {}

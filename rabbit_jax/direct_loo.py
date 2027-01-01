@@ -302,6 +302,7 @@ def assemble(fit, x, mode, *, return_jax=False):
             if not bd._is_oom_error(exc):
                 raise
             if cb <= 1:
+                fit._direct_loo_windows[mode] = 0
                 logger.warning("Delete-one %s exceeded available memory, using chunked HVP", mode)
                 return None
             cb = max(1, cb // 2)
@@ -313,5 +314,6 @@ def assemble(fit, x, mode, *, return_jax=False):
     except Exception as exc:
         if not bd._is_oom_error(exc):
             raise
+        fit._direct_loo_windows[mode] = 0
         logger.warning("Delete-one %s model rows exhausted memory, using chunked HVP", mode)
         return None
