@@ -1440,7 +1440,12 @@ def test_freeze_layout_survives_parameter_snapshots(tmp_path):
             assert f.attrs["reason"] == reason
             np.testing.assert_array_equal(f["frozen_mask"][...], [False, True])
         fit.load_fitresult(path)
-        assert fit._external_point_complete
+        assert fit._external_point_complete == (reason == "converged")
+        assert fit._external_point_failed == (reason != "converged")
+        with fit._profile_state():
+            fit._clear_external_covariance()
+            assert not fit._external_point_failed
+        assert fit._external_point_failed == (reason != "converged")
         released.load_fitresult(path)
         assert not released._external_point_complete
         np.testing.assert_array_equal(released._external_frozen_mask, [False, True])
@@ -1741,3 +1746,34 @@ def test_interrupted_checkpoint_is_not_a_minimum(tmp_path, monkeypatch):
         assert f.attrs["reason"] == "converged"
     restored.load_fitresult(path)
     assert restored._external_point_complete
+
+
+@pytest.mark.parametrize("reason", ["periodic", b"periodic", b"warm_start", "warm_start", b"unchecked",
+                                   b"stopped", "minimizer-failed", b"signal-SIGTERM",
+                                   "unknown", b"converged", None])
+def test_snapshot_reason_survives_central_copies(tmp_path, reason):
+    """A copy without a distance check cannot certify an intermediate iterate."""
+    import h5py
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    card = _external_term_card(tmp_path)
+    src = tmp_path / "restart.h5"
+    with h5py.File(src, "w") as f:
+        f["parms"] = np.asarray(["signal", "tilt"], dtype="S")
+        f["x"] = [1., 0.]
+        if reason is not None:
+            f.attrs["reason"] = np.bytes_(reason) if isinstance(reason, bytes) else reason
+
+    expected = 0 if reason in (None, b"converged") else 1
+    for step, flag in (("first", "--noHessian"), ("second", "--noEDM")):
+        dest = tmp_path / step
+        assert cli.main([card, "-t", "0", "-o", str(dest), "--unblind", ".*",
+                         "--noBinByBinStat", "--allowNegativeParam", "--noFit",
+                         "--externalPostfit", str(src), flag, "--noChi2"]) == 0
+        src = dest / "fitresults.hdf5"
+        with h5py.File(src) as f:
+            result = io_tools.get_fitresult(f)
+            assert (result["status"], result["covstatus"]) == (expected, 0)
+            assert np.isnan(result["edmval"])

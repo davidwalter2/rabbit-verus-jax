@@ -1102,7 +1102,10 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         with h5py.File(str(fitresult_file), "r") as fext:
             if "x" in fext.keys() and "parms" in fext.keys():
-                point_ok = fext.attrs.get("reason") not in ("warm_start", "unchecked", "stopped")
+                reason = fext.attrs.get("reason")
+                if isinstance(reason, bytes):
+                    reason = reason.decode("utf-8", errors="replace")
+                point_ok = reason is None or reason == "converged"
                 if "mcStatDebias" in fext.attrs:
                     self._external_cov_options["mcStatDebias"] = fext.attrs["mcStatDebias"]
                 self._external_fold_estimator = fext.attrs.get("mcstat_fold_estimator")

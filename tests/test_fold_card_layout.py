@@ -313,8 +313,10 @@ def test_warn_on_unknown_saved_estimator(tmp_path, kind):
         fit.load_fitresult(source)
     messages = [args[0] % args[1:] for args, _ in warning.call_args_list]
     wanted = kind in ("old_jax", "stock", "copy")
-    assert any("no fold estimator" in msg and "refit" in msg.lower()
-               and "4 folds" in msg for msg in messages) == wanted
+    notices = [msg for msg in messages if "no fold estimator" in msg]
+    assert len(notices) == int(wanted)
+    if wanted:
+        assert "refit" in notices[0].lower() and f"{k} folds" in notices[0]
     assert fit._external_fold_estimator == meta.get("mcstat_fold_estimator")
     fit._check_external_response()
 
