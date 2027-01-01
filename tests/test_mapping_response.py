@@ -342,6 +342,9 @@ def test_quadratic_response_from_refits(k):
     chi2, ndf = fit.mapping_chi2(_Identity())
     assert ndf == 3
     np.testing.assert_allclose(fit.x, [1.], rtol=1.e-10)
+    stat = fit.gaussian_global_impact_group_labels().index("stat")
+    impact = fit.gaussian_global_impacts_parms()[1][0, stat]
+    _, hist = fit.expected_events(_Identity(), compute_gaussian_global_impacts=True)
     # The six data fluctuations have exactly the input covariance. The
     # minimizing strength is linear in the data, so refitting is exact.
     shifts = np.vstack([np.eye(3), -np.eye(3)]) * np.sqrt(3 * d)
@@ -351,6 +354,10 @@ def test_quadratic_response_from_refits(k):
         fit.minimize(mcstat_warm_start=False, compute_postfit=False)
         np.testing.assert_allclose(fit.x, [(data + delta - background) @ (t / d) / h], atol=1.e-11, rtol=1.e-10)
         residuals.append(t * (fit.x[0] - 1.) - delta)
+    shifted = np.asarray(residuals) + shifts
+    width = np.std(shifted, axis=0)
+    np.testing.assert_allclose(impact, width[0] / t[0], rtol=1.e-9)
+    np.testing.assert_allclose(hist[5][:, stat], width, rtol=1.e-9)
     # In addition the score contains -weight times the sum of the
     # squared MC contrasts divided by d. Each square has variance 2 v^2.
     split = 2 * weight**2 * (k - 1) * np.sum((v / d)**2)
@@ -366,6 +373,7 @@ def test_external_residual_response_and_batching(tmp_path):
     fit.covMode = "fisher"
     fit.x = np.array([1.25, .45])
     fit.compute_postfit_covariances()
+    param = fit.gaussian_global_impacts_parms()[0]
     path = tmp_path / "saved.h5"
     with h5py.File(path, "w") as saved:
         saved["x"] = fit.x
@@ -380,12 +388,17 @@ def test_external_residual_response_and_batching(tmp_path):
     chi2, ndf = fit.mapping_chi2(_Identity())
     assert ndf == 4
     np.testing.assert_allclose(chi2, 392.0837655732777, rtol=1.e-10)
+    np.testing.assert_allclose(fit.gaussian_global_impacts_parms()[0], param, rtol=1.e-11)
     assert fit.cov is original and fit.cov_curv is None and fit.bread is None
     assert fit.edmval == 7. and fit.status == 1
     fit.options.noHessian = True
     with pytest.raises(ValueError, match="needs curvature"):
         fit.mapping_chi2(_Identity())
+    with pytest.raises(ValueError, match="Gaussian impact calculation needs curvature"):
+        fit.gaussian_global_impacts_parms()
     fit.external_cov_mask[0] = False
+    with pytest.raises(ValueError, match="Incomplete external"):
+        fit.gaussian_global_impacts_parms()
     with pytest.raises(ValueError, match="Incomplete external"):
         fit.mapping_chi2(_Identity())
     fit.external_cov_loaded = False
@@ -473,3 +486,90 @@ def test_residual_score_reuse_and_invalidation():
     assert fit._jit_residual_scores is not scorer
     _, rebuilt = fit._residual_response_modes(fit.cov)
     np.testing.assert_allclose(modes1 @ modes1.T, rebuilt @ rebuilt.T, rtol=1.e-12, atol=1.e-15)
+
+
+@pytest.mark.parametrize("mode", ["observed", "fisher"])
+@pytest.mark.parametrize("bb", ["full", "lite"])
+def test_gaussian_impact_parameter_and_yield_response(mode, bb):
+    fit = _debiased(4, bb)
+    fit.x = np.array([1.25, .45])
+    _, _, a, c = fit.compute_postfit_covariances(mode)
+    assert not np.allclose(a[:, 1], c[:, 1])
+    # The gradient w.r.t. the centre of a unit Gaussian prior is -e_1.
+    np.testing.assert_array_equal(fit.cw_np, [0., 1.])
+    param = fit.gaussian_global_impacts_parms()[0]
+    np.testing.assert_allclose(param[:, 1], a[:1, 1], rtol=1.e-11)
+    # Test the implicit shift of the fitted prediction, including the
+    # BB response, by differentiating along the inverse-curvature column.
+    step = 1.e-5
+    dy = (fit.expected_yield(fit.x + step * a[:, 1], profile=True)
+          - fit.expected_yield(fit.x - step * a[:, 1], profile=True)) / (2 * step)
+    fun = _Identity().compute_flat
+    out = fit.expected_with_variance(fun, profile=True, compute_cov=True,
+                                     compute_gaussian_global_impacts=True)
+    np.testing.assert_allclose(out[-2][:, 1], dy, rtol=1.e-7, atol=1.e-8)
+    usual = fit.expected_with_variance(fun, profile=True, compute_cov=True)
+    np.testing.assert_array_equal(out[2], usual[2])
+    # A caller can provide an explicit response independently of fit state.
+    custom = fit.expected_with_variance(fun, profile=True, cov=a * .5,
+                                        compute_gaussian_global_impacts=True)
+    np.testing.assert_allclose(custom[-2][:, 1], .5 * dy, rtol=1.e-7, atol=1.e-8)
+    np.testing.assert_allclose(fit.gaussian_global_impacts_parms(cov=a * .5)[0], .5 * param)
+    np.testing.assert_array_equal(fit.cov, c)
+
+
+def test_saved_gaussian_impact_cli_reuses_response(tmp_path, monkeypatch):
+    import h5py
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    fit = _debiased(4, "lite", batch=None)
+    fit.covMode = "fisher"
+    fit.x = np.array([1.25, .45])
+    fit.compute_postfit_covariances()
+    expected = fit.gaussian_global_impacts_parms()
+    ref = fit.expected_with_variance(_Identity().compute_flat, profile=True,
+                                     compute_gaussian_global_impacts=True)
+    saved_cov = fit.cov.copy()
+    path = tmp_path / "external.h5"
+    with h5py.File(path, "w") as saved:
+        saved["x"] = fit.x
+        saved["parms"] = np.asarray(fit.parms, dtype="S")
+        saved["cov"] = saved_cov
+
+    args = cli.make_parser().parse_args([
+        "input.hdf5", "--externalPostfit", str(path), "--noFit", "--saveHists",
+        "--mcStatDebias", "kfold", "--mcStatDebiasCov", "sandwich", "--covMode", "fisher",
+        "--gaussianGlobalImpacts", "--computeHistGaussianImpacts",
+    ])
+
+    calls, hists = [], {}
+    recover = fit.compute_postfit_covariances
+
+    def count(*a, **kw):
+        calls.append(kw.get("keep_external_cov"))
+        return recover(*a, **kw)
+
+    class Bins(_Identity):
+        def get_data(self, counts, **kwargs):
+            return counts, counts, np.diag(counts)
+
+    def capture(*a, **kw):
+        hists[kw["prefit"]] = kw
+
+    monkeypatch.setattr(fit, "compute_postfit_covariances", count)
+    monkeypatch.setattr(cli, "_save_observed_hists", lambda *a: None)
+    monkeypatch.setattr(cli, "_add_expected_hists_to_bucket", capture)
+    result = cli._run_single_jax_dataset(
+        fit, fit.indata, args, dataset_kind="data", nobs=fit.indata.data_obs,
+        varnobs=None, do_blinding=False, mappings=[Bins()],
+    )
+    assert calls == [True]
+    assert fit.cov_curv is None and fit.bread is None
+    np.testing.assert_array_equal(fit.cov, saved_cov)
+    np.testing.assert_allclose(result["gaussian_global_impacts"], expected[0], rtol=1.e-11)
+    np.testing.assert_allclose(result["gaussian_global_impacts_grouped"], expected[1], rtol=1.e-11)
+    np.testing.assert_allclose(hists[False]["gaussian_impacts"], ref[-2], rtol=1.e-11)
+    np.testing.assert_allclose(hists[False]["gaussian_impacts_grouped"], ref[-1], rtol=1.e-11)
+    assert np.all(np.isfinite(hists[True]["gaussian_impacts"]))
+    np.testing.assert_allclose(result["mappings"]["bins"]["chi2"], 392.0837655732777, rtol=1.e-10)

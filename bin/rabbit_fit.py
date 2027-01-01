@@ -676,10 +676,13 @@ def _save_hists(
     *,
     prefit: bool,
     profile: bool,
+    gaussian_response: Optional[np.ndarray] = None,
 ) -> None:
     # All mappings here refer to this one fit. Never cache across fits or toys.
     @functools.cache
     def residual_modes():
+        if gaussian_response is not None:
+            return fitter._residual_response_modes(fitter.cov, response=gaussian_response)
         return fitter._residual_response_modes(fitter.cov)
 
     has_mcstat_extra = bool(
@@ -701,6 +704,7 @@ def _save_hists(
                 _residual_modes=residual_modes,
                 compute_global_impacts=bool(args.computeHistImpacts),
                 compute_gaussian_global_impacts=bool(args.computeHistGaussianImpacts),
+                _gaussian_response=fitter.cov if prefit else gaussian_response,
                 profile=profile,
             )
             _add_expected_hists_to_bucket(
@@ -1090,6 +1094,14 @@ def _run_single_jax_dataset(
                 if k in min_rec
             }
 
+        # A saved sandwich covariance contains no inverse curvature. If
+        # needed, recover it once for the parameter and histogram outputs.
+        gaussian_response = None
+        if (plan.debias_active and not args.prefitOnly and fitter.external_cov_loaded
+                and fitter.cov_curv is None and (args.gaussianGlobalImpacts or
+                (args.saveHists and mappings and args.computeHistGaussianImpacts))):
+            gaussian_response = fitter._gaussian_impact_response()
+
         if args.doImpacts or args.globalImpacts or args.gaussianGlobalImpacts:
             noi_indices = [npoi + npou + int(i) for i in indata.noiidxs if 0 <= int(i) < nsyst]
             target_indices = list(range(npoi)) + noi_indices
@@ -1219,7 +1231,7 @@ def _run_single_jax_dataset(
                     out["global_impacts_grouped"] = ggrp
                     out["global_impact_group_labels"] = g_labels
             if args.gaussianGlobalImpacts:
-                gg_mat, gg_grp = fitter.gaussian_global_impacts_parms()
+                gg_mat, gg_grp = fitter.gaussian_global_impacts_parms(cov=gaussian_response)
                 out["gaussian_global_impacts"] = np.asarray(gg_mat, dtype=np.float64)
                 out["gaussian_global_impact_labels"] = all_names
                 out["gaussian_global_impacts_grouped"] = np.asarray(gg_grp, dtype=np.float64)
@@ -1248,6 +1260,7 @@ def _run_single_jax_dataset(
                 mappings_out,
                 prefit=False,
                 profile=not bool(args.noPostfitProfileBB),
+                gaussian_response=gaussian_response,
             )
 
         if args.computeSaturatedProjectionTests:

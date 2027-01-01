@@ -184,12 +184,38 @@ class ObservableUncertaintyMixin:
             _, vjp_fn = jax.vjp(_grad_x_nobb, x0_j, nobs_j)
             return lambda u: (*vjp_fn(u), None)
 
+    def _parameter_response(self, cov: np.ndarray, output: str) -> np.ndarray:
+        """Recover the inverse curvature for derivatives at a de-biased fit."""
+        response = self.cov_curv
+        if response is None and self.external_cov_loaded:
+            if not np.all(self.external_cov_mask[~self.frozen_mask]):
+                raise ValueError(f"Incomplete external covariance for {output}")
+            if self._postfit_plan().use_sandwich_cov:
+                if getattr(self.options, "noHessian", False):
+                    raise ValueError(f"{output} needs curvature for a saved sandwich covariance")
+                # A result file contains C only. Recover A at this point once
+                # per output and leave the saved fit, status and EDM untouched.
+                with self._profile_state():
+                    response = self.compute_postfit_covariances(keep_external_cov=True)[2]
+        elif response is None and getattr(self.options, "noHessian", False) and not np.any(cov):
+            if not np.all(self.frozen_mask):
+                raise ValueError(f"{output} needs curvature for floating parameters")
+        # Outside a fit a caller can supply a standalone inverse curvature.
+        return cov if response is None else np.asarray(response, dtype=np.float64)
+
+    def _gaussian_impact_response(self, cov: Optional[np.ndarray] = None) -> np.ndarray:
+        # An explicit matrix in the Gaussian impact API overrides the response.
+        if cov is not None:
+            return np.asarray(cov, dtype=np.float64)
+        if self.mcstat_debias_active and not self._mcstat_debias_suspended:
+            return self._parameter_response(self.cov, "Gaussian impact calculation")
+        return self.cov
+
     def gaussian_global_impacts_parms(
         self,
         cov: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Exact Gaussian-approximation global impacts on POIs/NOIs via memory-free VJP."""
-        cov_use = self.cov if cov is None else np.asarray(cov, dtype=np.float64)
+        """Gaussian impacts on POIs/NOIs. An explicit cov overrides the fitted response."""
         noi_global = [self.nparams + int(i) for i in getattr(self.indata, "noiidxs", [])]
         targets = list(range(self.npoi)) + noi_global
         n_t = len(targets)
@@ -205,7 +231,8 @@ class ObservableUncertaintyMixin:
         nobs_j, _, varnobs_j, x0_j, beta0_j, mt = self._current_args()
         vjp_grad = self._build_grad_vars_vjp(x_j, nobs_j, varnobs_j, x0_j, beta0_j, mt)
 
-        u_mat = jnp.asarray(-cov_use[targets, :], dtype=self.dtype)
+        response = self._gaussian_impact_response(cov)
+        u_mat = jnp.asarray(-response[targets, :], dtype=self.dtype)
         dxdx0_j, dxdnobs_j, dxdbeta0_j = jax.vmap(vjp_grad)(u_mat)
         dxdx0 = np.asarray(dxdx0_j, dtype=np.float64)
         dxdnobs = np.asarray(dxdnobs_j, dtype=np.float64)
@@ -347,6 +374,7 @@ class ObservableUncertaintyMixin:
         need_observables: bool = True,
         cov: Optional[np.ndarray] = None,
         chunk_size: int = 64,
+        _gaussian_response: Optional[np.ndarray] = None,
     ) -> tuple[
         np.ndarray,
         np.ndarray,
@@ -658,7 +686,9 @@ class ObservableUncertaintyMixin:
                 profile=profile,
                 full=full,
                 need_observables=need_observables,
-                cov_use=cov_use,
+                cov_use=self._gaussian_impact_response(
+                    cov if _gaussian_response is None else _gaussian_response
+                ),
                 chunk_size=cs,
             )
             impacts_gauss = imp_g_flat.reshape((*exp_shape, npar))
@@ -685,7 +715,7 @@ class ObservableUncertaintyMixin:
         cov_use: np.ndarray,
         chunk_size: int = 64,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Observable Gaussian global impacts via chunked VJP (`_dndvars` 1:1 with upstream)."""
+        """Observable Gaussian impacts from direct and fitted responses via chunked VJP."""
         x_j = jnp.asarray(self.x, dtype=self.dtype)
         nobs_j, _, varnobs_j, x0_j, beta0_j, mt = self._current_args()
         has_bb = bool(self.bbstat.enabled and beta0_j is not None)
@@ -865,6 +895,7 @@ class ObservableUncertaintyMixin:
         profile: bool = True,
         compute_chi2: bool = False,
         cov: Optional[np.ndarray] = None,
+        _gaussian_response: Optional[np.ndarray] = None,
         _residual_modes: Optional[Callable[[], tuple[np.ndarray, np.ndarray]]] = None,
     ) -> tuple[np.ndarray, list[Any]]:
         """High-level mapping evaluation matching upstream `Fitter.expected_events` 1:1."""
@@ -896,6 +927,7 @@ class ObservableUncertaintyMixin:
                 compute_cov=compute_cov,
                 compute_global_impacts=compute_global_impacts,
                 compute_gaussian_global_impacts=compute_gaussian_global_impacts,
+                _gaussian_response=_gaussian_response,
                 need_observables=need_obs,
                 inclusive=eff_inclusive,
                 cov=cov,
@@ -965,7 +997,9 @@ class ObservableUncertaintyMixin:
 
         return jax.vmap(apply)(rows)
 
-    def _residual_response_modes(self, cov: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _residual_response_modes(
+        self, cov: np.ndarray, *, response: Optional[np.ndarray] = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Return the inverse bread A and a factor for unpropagated covariance.
 
         A shift of input s moves the minimum by -A D_s, where D_s is
@@ -976,22 +1010,8 @@ class ObservableUncertaintyMixin:
         from scipy.linalg import eigh
 
         cov = np.asarray(cov, dtype=np.float64)
-        response = self.cov_curv
-        if response is None and self.external_cov_loaded:
-            if not np.all(self.external_cov_mask[~self.frozen_mask]):
-                raise ValueError("Incomplete external covariance for postfit histogram chi2")
-            if self._postfit_plan().use_sandwich_cov:
-                if getattr(self.options, "noHessian", False):
-                    raise ValueError("Postfit histogram chi2 needs curvature for a saved sandwich covariance")
-                # A result file contains C only. Recover A at this point once
-                # per output and leave the saved fit, status and EDM untouched.
-                with self._profile_state():
-                    response = self.compute_postfit_covariances(keep_external_cov=True)[2]
-        elif response is None and getattr(self.options, "noHessian", False) and not np.any(cov):
-            if not np.all(self.frozen_mask):
-                raise ValueError("Postfit histogram chi2 needs curvature for floating parameters")
-        # Outside a fit a caller can supply a standalone inverse curvature.
-        response = cov if response is None else np.asarray(response, dtype=np.float64)
+        if response is None:
+            response = self._parameter_response(cov, "Postfit histogram chi2")
         if not np.any(cov):
             return response, np.empty((self.npar, 0), dtype=np.float64)
 

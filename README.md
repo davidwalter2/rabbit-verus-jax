@@ -81,6 +81,14 @@ at the saved point. Missing covariance rows or disabled Hessians prevent
 that calculation and the affected histogram test is omitted with a warning.
 Use `--noChi2` to omit these tests.
 
+For de-biased fits, `--gaussianGlobalImpacts` and
+`--computeHistGaussianImpacts` also use inverse curvature to propagate
+the input shifts. The reported sandwich covariance still sets parameter
+uncertainties. The Gaussian impact groups describe individual input
+sources and need not add in quadrature to that total. A saved sandwich
+fit needs curvature information for these impacts. Use the original
+curvature mode and leave Hessian calculations enabled.
+
 The one-dimensional `--scan` output includes `nll_scan_<parameter>` for
 `rabbit_plot_likelihood_scan.py`. Its `scan` axis stores the grid coordinates
 as strings and its values are signed differences in negative log likelihood.
