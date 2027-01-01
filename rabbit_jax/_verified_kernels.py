@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 214 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 220 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2606,6 +2606,70 @@ def zgamma_log_abs(re_part, imag, epsilon):
     return _v11
 
 
+def bb_signed_den(v, s, gap):
+    _v3 = (s * gap)
+    _v4 = (v + _v3)
+    return _v4
+
+
+def bb_signed_inv(gap, r):
+    _v2 = 1.0
+    _v3 = 0.0
+    _v4 = (gap * r)
+    _v5 = (_v2 + _v4)
+    _v6 = (_v5 > _v3)
+    _v7 = (_v2 / jnp.where(_v6, _v5, 1.0))
+    _v8 = jnp.where(_v6, _v7, _v3)
+    return _v8
+
+
+def bb_signed_newton(r, total, top, slope):
+    _v4 = 0.0
+    _v5 = 1.0
+    _v6 = (top * r)
+    _v7 = (_v5 + _v6)
+    _v8 = (total * _v7)
+    _v9 = (slope > _v4)
+    _v10 = (_v8 / jnp.where(_v9, slope, 1.0))
+    _v11 = (r - _v10)
+    _v12 = jnp.maximum(_v11, _v4)
+    _v13 = jnp.where(_v9, _v12, r)
+    return _v13
+
+
+def bb_signed_centered(gap, top, dt, dtop):
+    _v4 = (dtop - dt)
+    _v5 = (gap * dtop)
+    _v6 = (top * _v4)
+    _v7 = (_v5 - _v6)
+    return _v7
+
+
+def bb_signed_ds(shift, s, scale, response, slope):
+    _v5 = 0.0
+    _v6 = (s * scale)
+    _v7 = (_v6 * response)
+    _v8 = (shift - _v7)
+    _v9 = (slope > _v5)
+    _v10 = (_v8 / jnp.where(_v9, slope, 1.0))
+    _v11 = jnp.where(_v9, _v10, _v5)
+    return _v11
+
+
+def bb_signed_dv(top, shift, s, scale, common, rate, dtop, slope):
+    _v8 = 0.0
+    _v9 = (scale * common)
+    _v10 = (rate * dtop)
+    _v11 = (_v9 - _v10)
+    _v12 = (s * _v11)
+    _v13 = (top * shift)
+    _v14 = (_v12 - _v13)
+    _v15 = (slope > _v8)
+    _v16 = (_v14 / jnp.where(_v15, slope, 1.0))
+    _v17 = jnp.where(_v15, _v16, _v8)
+    return _v17
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2821,4 +2885,10 @@ __all__ = [
     "zgamma_z",
     "zgamma_cubic",
     "zgamma_log_abs",
+    "bb_signed_den",
+    "bb_signed_inv",
+    "bb_signed_newton",
+    "bb_signed_centered",
+    "bb_signed_ds",
+    "bb_signed_dv",
 ]

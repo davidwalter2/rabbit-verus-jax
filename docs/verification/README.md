@@ -18,18 +18,18 @@
 | :--- | :--- | :--- |
 | Array/slice bounds & 64-bit integer overflow | **PROVED (Verus)** | Verified by Verus across Rust core modules (0 `assume`/`admit`/`external_body`) |
 | No `unsafe` inside verified core | **PROVED (Verus)** | 0 `unsafe` blocks in verified Rust (FFI shims isolated outside proofs) |
-| Exec loop termination (`decreases` clauses) | **PROVED (Verus)** | 0 `exec_allows_no_decreases_clause` waivers across 345 exec fn(s) |
-| Emitted Python/JAX matches Verus IR | **PROVED (Verus) + BYTE-CHECKED** | 214 formulas structurally well-scoped and byte-checked in CI |
-| Verus proof lemmas & functional contracts | **PROVED (Verus)** | 68 `proof fn` lemma(s), 34 `spec fn`(s), 308 exec fn(s) with `ensures` |
+| Exec loop termination (`decreases` clauses) | **PROVED (Verus)** | 0 `exec_allows_no_decreases_clause` waivers across 351 exec fn(s) |
+| Emitted Python/JAX matches Verus IR | **PROVED (Verus) + BYTE-CHECKED** | 220 formulas structurally well-scoped and byte-checked in CI |
+| Verus proof lemmas & functional contracts | **PROVED (Verus)** | 68 `proof fn` lemma(s), 34 `spec fn`(s), 314 exec fn(s) with `ensures` |
 | Formal real & algebraic theorems (Lean 4) | **SCANNED (not built)** | 168 Lean 4 theorem declarations scanned across 3 files (not built; 0 `sorry`, 0 `admit`, 0 custom `axiom`) |
 | Floating-point math, derivatives & GPU codegen | **TESTED (parity / `verikon`)** | FP64 reference parity, multi-scale Taylor `R1`/`R2`, XLA memory & work budgets |
-| Runtime glue, I/O & wrappers outside proof | **TESTED / REVIEWED** | [Risk-boundary guide (`TRUST.md`)](TRUST.md) (10 core + 156 wrapper files) |
+| Runtime glue, I/O & wrappers outside proof | **TESTED / REVIEWED** | [Risk-boundary guide (`TRUST.md`)](TRUST.md) (10 core + 157 wrapper files) |
 
-## Verus-Emitted Model Families (214 formulas)
+## Verus-Emitted Model Families (220 formulas)
 
 | Physics Family | Formulas | Recorded Parity Note |
 | :--- | :---: | :--- |
-| [Barlow–Beeston Bin-by-Bin Uncertainties](models/barlow_beeston_bin_by_bin_uncertainties.md) | 58 | KKT optimality proved; matches TF2 lite/full fits across 18k bins |
+| [Barlow–Beeston Bin-by-Bin Uncertainties](models/barlow_beeston_bin_by_bin_uncertainties.md) | 64 | KKT optimality proved; matches TF2 lite/full fits across 18k bins |
 | [Systematic Morphing & Expected Yields](models/systematic_morphing_expected_yields.md) | 7 | Sparse/dense systematic packing matches dense TF2 table bit-for-bit |
 | [Likelihoods & Nuisance Constraints](models/likelihoods_nuisance_constraints.md) | 13 | Baker-Cousins saturated NLL matches TF2 to 1e-12; delta m_W = 1.4e-5 MeV |
 | [Parameter Impacts](models/parameter_impacts.md) | 3 | Global & nuisance impacts match TF2 on CMS W-mass fits |

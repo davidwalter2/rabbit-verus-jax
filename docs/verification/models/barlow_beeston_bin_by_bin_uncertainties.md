@@ -2,7 +2,7 @@
 
 # Barlow–Beeston Bin-by-Bin Uncertainties — `Rabbit (Profile Likelihood Fits)`
 
-> **58 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **64 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 > **Recorded parity note:** KKT optimality proved; matches TF2 lite/full fits across 18k bins (topic-level snapshot, commit `6da9753`)
 
 **Symbols:** $k_{\mathrm{stat}}$: MC effective-event scale factor · $\beta_0$: Nominal bin-by-bin MC stat scale · $n_{\mathrm{obs}}$: Observed bin count · $\sigma_{\mathrm{obs}}^2$: Observed bin variance · $\beta$: Bin-by-bin MC stat scale factor · $n_{\mathrm{exp}}$: Expected bin yield
@@ -666,3 +666,69 @@ $$
 - **Edge-case / AD guards:** when $z + \mathrm{gap} \le 0$, returns $1$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 5 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_pole_beta`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/check_zgamma.py`
+
+## `bb_signed_den`
+*Stable gamma denominator v + s (top - t), with s and v propagated independently near a pole.*
+
+$$
+f(v, s, \mathrm{gap}) = v + s \cdot \mathrm{gap}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_signed_den`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/check_zgamma.py`
+
+## `bb_signed_inv`
+*Reciprocal of a transformed signed gamma denominator for nonnegative pole gap and step.*
+
+$$
+\begin{aligned}
+t_{1} &= 1 + \mathrm{gap} \cdot r \\
+f(\mathrm{gap}, r) &= \frac{1}{t_{1}}
+\end{aligned}
+$$
+
+- **Edge-case / AD guards:** when $t_{1} \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_signed_inv`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/check_zgamma.py`
+
+## `bb_signed_newton`
+*Newton iterate in the nonsingular chart.*
+
+$$
+f(r, \mathrm{total}, \mathrm{top}, \mathrm{slope}) = \begin{cases} \max\!\left(r - \frac{\mathrm{total} \cdot \left(1 + \mathrm{top} \cdot r\right)}{\mathrm{slope}}, 0\right), & \mathrm{slope} > 0 \\ r, & \text{otherwise} \end{cases}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_signed_newton`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/check_zgamma.py`
+
+## `bb_signed_centered`
+*Pole tangent after the common leading contribution has been cancelled per process.*
+
+$$
+f(\mathrm{gap}, \mathrm{top}, dt, \mathrm{dtop}) = \mathrm{gap} \cdot \mathrm{dtop} - \mathrm{top} \cdot \left(\mathrm{dtop} - dt\right)
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_signed_centered`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/check_zgamma.py`
+
+## `bb_signed_ds`
+*Implicit derivative of the magnitude of the signed Poisson multiplier.*
+
+$$
+f(\mathrm{shift}, s, \mathrm{scale}, \mathrm{response}, \mathrm{slope}) = \frac{\mathrm{shift} - s \cdot \mathrm{scale} \cdot \mathrm{response}}{\mathrm{slope}}
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{slope} \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 5 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_signed_ds`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/check_zgamma.py`
+
+## `bb_signed_dv`
+*Implicit derivative of the scaled distance to the first attainable gamma or data pole.*
+
+$$
+f(\mathrm{top}, \mathrm{shift}, s, \mathrm{scale}, \mathrm{common}, \mathrm{rate}, \mathrm{dtop}, \mathrm{slope}) = \frac{s \cdot \left(\mathrm{scale} \cdot \mathrm{common} - \mathrm{rate} \cdot \mathrm{dtop}\right) - \mathrm{top} \cdot \mathrm{shift}}{\mathrm{slope}}
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{slope} \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 8 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_signed_dv`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/check_zgamma.py`

@@ -221,6 +221,12 @@ pub const KID_ZGAMMA_INTERFERENCE: usize = 210;
 pub const KID_ZGAMMA_Z: usize = 211;
 pub const KID_ZGAMMA_CUBIC: usize = 212;
 pub const KID_ZGAMMA_LOG_ABS: usize = 213;
+pub const KID_BB_SIGNED_DEN: usize = 214;
+pub const KID_BB_SIGNED_INV: usize = 215;
+pub const KID_BB_SIGNED_NEWTON: usize = 216;
+pub const KID_BB_SIGNED_CENTERED: usize = 217;
+pub const KID_BB_SIGNED_DS: usize = 218;
+pub const KID_BB_SIGNED_DV: usize = 219;
 
 /// Verified inline helper emitting the NaN-free double-where positive root of
 /// `a * x^2 + bb * x + c = 0`.
@@ -6146,21 +6152,183 @@ pub fn build_zgamma_log_abs() -> (k: Kernel)
     b.finish(out, Rank::Any)
 }
 
+/// Stable gamma denominator v + s (top - t), with s and v propagated independently near a pole.
+pub fn build_bb_signed_den() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 220,
+        k.name_id == KID_BB_SIGNED_DEN,
+        k.n_params == 3,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_SIGNED_DEN, vec![Rank::Any, Rank::Any, Rank::Any],
+    );
+    let v = b.param(0);
+    let s = b.param(1);
+    let gap = b.param(2);
+    let correction = b.mul(s, gap);
+    let out = b.add(v, correction);
+    b.finish(out, Rank::Any)
+}
+
+/// Reciprocal of a transformed signed gamma denominator for nonnegative pole gap and step.
+pub fn build_bb_signed_inv() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 220,
+        k.name_id == KID_BB_SIGNED_INV,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_SIGNED_INV, vec![Rank::Any, Rank::Any],
+    );
+    let gap = b.param(0);
+    let r = b.param(1);
+    let one = b.c(ConstVal::Int(1));
+    let zero = b.c(ConstVal::Int(0));
+    let inc = b.mul(gap, r);
+    let den = b.add(one, inc);
+    let positive = b.gt(den, zero);
+    let div = b.safe_div(one, den, positive);
+    let out = b.where_(positive, div, zero);
+    b.finish(out, Rank::Any)
+}
+
+/// Newton iterate in the nonsingular chart. Inactive rows have zero slope and keep their previous value.
+pub fn build_bb_signed_newton() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 220,
+        k.name_id == KID_BB_SIGNED_NEWTON,
+        k.n_params == 4,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_SIGNED_NEWTON, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let r = b.param(0);
+    let total = b.param(1);
+    let top = b.param(2);
+    let slope = b.param(3);
+    let zero = b.c(ConstVal::Int(0));
+    let one = b.c(ConstVal::Int(1));
+    let scale_term = b.mul(top, r);
+    let scale = b.add(one, scale_term);
+    let numerator = b.mul(total, scale);
+    let positive = b.gt(slope, zero);
+    let step = b.safe_div(numerator, slope, positive);
+    let candidate = b.sub(r, step);
+    let clipped = b.max(candidate, zero);
+    let out = b.where_(positive, clipped, r);
+    b.finish(out, Rank::Any)
+}
+
+/// Pole tangent after the common leading contribution has been cancelled per process.
+pub fn build_bb_signed_centered() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 220,
+        k.name_id == KID_BB_SIGNED_CENTERED,
+        k.n_params == 4,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_SIGNED_CENTERED, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let gap = b.param(0);
+    let top = b.param(1);
+    let dt = b.param(2);
+    let dtop = b.param(3);
+    let change = b.sub(dtop, dt);
+    let first = b.mul(gap, dtop);
+    let second = b.mul(top, change);
+    let out = b.sub(first, second);
+    b.finish(out, Rank::Any)
+}
+
+/// Implicit derivative of the magnitude of the signed Poisson multiplier.
+pub fn build_bb_signed_ds() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 220,
+        k.name_id == KID_BB_SIGNED_DS,
+        k.n_params == 5,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_SIGNED_DS, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let shift = b.param(0);
+    let s = b.param(1);
+    let scale = b.param(2);
+    let response = b.param(3);
+    let slope = b.param(4);
+    let zero = b.c(ConstVal::Int(0));
+    let factor = b.mul(s, scale);
+    let prod = b.mul(factor, response);
+    let numer = b.sub(shift, prod);
+    let positive = b.gt(slope, zero);
+    let value = b.safe_div(numer, slope, positive);
+    let out = b.where_(positive, value, zero);
+    b.finish(out, Rank::Any)
+}
+
+/// Implicit derivative of the scaled distance to the first attainable gamma or data pole.
+pub fn build_bb_signed_dv() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 220,
+        k.name_id == KID_BB_SIGNED_DV,
+        k.n_params == 8,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_SIGNED_DV, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let top = b.param(0);
+    let shift = b.param(1);
+    let s = b.param(2);
+    let scale = b.param(3);
+    let common = b.param(4);
+    let rate = b.param(5);
+    let dtop = b.param(6);
+    let slope = b.param(7);
+    let zero = b.c(ConstVal::Int(0));
+    let common_part = b.mul(scale, common);
+    let data_part = b.mul(rate, dtop);
+    let change = b.sub(common_part, data_part);
+    let left = b.mul(s, change);
+    let right = b.mul(top, shift);
+    let numer = b.sub(left, right);
+    let positive = b.gt(slope, zero);
+    let value = b.safe_div(numer, slope, positive);
+    let out = b.where_(positive, value, zero);
+    b.finish(out, Rank::Any)
+}
+
 /// Verified helper pushing one verified kernel while preserving the `forall` invariant in O(1) Z3 work.
 fn push_verified(ks: &mut Vec<Kernel>, k: Kernel)
     requires
         spec_well_scoped_kernel(k),
         spec_ad_safe_kernel(k),
-        k.name_id < 214,
+        k.name_id < 220,
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 220
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 1,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 220
         },
 {
     ks.push(k);
@@ -6170,13 +6338,13 @@ fn push_group_core(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 220
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 220
         },
 {
     push_verified(ks, build_rabbit_half_mthetaalpha());
@@ -6212,13 +6380,13 @@ fn push_group_param_and_hess(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 220
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 220
         },
 {
     push_verified(ks, build_shared_mu_scale());
@@ -6254,13 +6422,13 @@ fn push_group_mcstat_bb_cons(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 220
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 32,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 220
         },
 {
     push_verified(ks, build_continuous_m_penalty());
@@ -6301,13 +6469,13 @@ fn push_group_param_and_dh_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 220
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 17,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 220
         },
 {
     push_verified(ks, build_gram_schmidt_center());
@@ -6333,13 +6501,13 @@ fn push_group_bb_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 220
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 21,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 220
         },
 {
     push_verified(ks, build_bb_gamma_full_log_param_x());
@@ -6369,13 +6537,13 @@ fn push_group_mcstat_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 220
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 11,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 220
         },
 {
     push_verified(ks, build_mcstat_jackknife_w_full());
@@ -6395,13 +6563,13 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 220
         },
     ensures
-        final(ks)@.len() == old(ks)@.len() + 79,
+        final(ks)@.len() == old(ks)@.len() + 85,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 220
         },
 {
     push_verified(ks, build_schur_face_release_curvature());
@@ -6483,15 +6651,21 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     push_verified(ks, build_zgamma_z());
     push_verified(ks, build_zgamma_cubic());
     push_verified(ks, build_zgamma_log_abs());
+    push_verified(ks, build_bb_signed_den());
+    push_verified(ks, build_bb_signed_inv());
+    push_verified(ks, build_bb_signed_newton());
+    push_verified(ks, build_bb_signed_centered());
+    push_verified(ks, build_bb_signed_ds());
+    push_verified(ks, build_bb_signed_dv());
 }
 
 /// Collect all Verus-verified Rabbit kernels in canonical order.
 pub fn build_all_verified_kernels() -> (ks: Vec<Kernel>)
     ensures
-        ks@.len() == 214,
+        ks@.len() == 220,
         forall|i: int| 0 <= i < ks@.len() ==> {
             let k = #[trigger] ks@[i];
-            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 214
+            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 220
         },
 {
     let mut ks: Vec<Kernel> = Vec::new();
