@@ -179,8 +179,8 @@ class ObservableUncertaintyMixin:
         mt: tuple[Any, ...],
         *,
         profile: bool,
-    ) -> tuple[jax.Array, jax.Array]:
-        """Compute `d^2 L / d ubeta^2` (diagonal or dense for covarianceFit+profile) and `sbeta = sqrt(d^2 lbeta / d ubeta^2)`."""
+    ) -> tuple[jax.Array, jax.Array, Optional[tuple[jax.Array, jax.Array]]]:
+        """Return the beta precision, constraint scale and optional per-bin rank-one update."""
         norm_obs = self._expected_norm_jax(x_j, mt, full=False)
         nexp_obs = jnp.sum(norm_obs, axis=-1)
         if profile:
@@ -210,10 +210,10 @@ class ObservableUncertaintyMixin:
         sbeta = jnp.sqrt(jnp.maximum(d2_lbeta, 0.0))
 
         if not profile:
-            return d2_lbeta, sbeta
+            return d2_lbeta, sbeta, None
 
-        def _loss_u(u: jax.Array) -> jax.Array:
-            nexp_p, _, beta_tot = self.bbstat.profile_and_apply(
+        def _prediction(u: jax.Array) -> jax.Array:
+            nexp_p, _, _ = self.bbstat.profile_and_apply(
                 nexp_obs,
                 norm_obs,
                 nobs_j,
@@ -226,17 +226,31 @@ class ObservableUncertaintyMixin:
                 ubeta=u,
                 beta0=beta0_j,
             )
-            ln_val = self._data_nll_scalar(nexp_p[: self.nbins], nobs_j, varnobs_j)
-            lb_val = self.bbstat.lbeta(beta_tot, full_nll=False, beta0=beta0_j)
-            return ln_val + (jnp.asarray(0.0, dtype=self.dtype) if lb_val is None else lb_val)
+            return nexp_p[: self.nbins]
+
+        def _data(pred: jax.Array) -> jax.Array:
+            return self._data_nll_scalar(pred, nobs_j, varnobs_j)
+
+        def _loss_u(u: jax.Array) -> jax.Array:
+            return _data(_prediction(u)) + _lbeta_u(u)
 
         if self.covarianceFit:
             u_flat0 = jnp.zeros((int(u0.size),), dtype=self.dtype)
             pd2_mat = jax.jacfwd(jax.grad(lambda uf: _loss_u(uf.reshape(u0.shape))))(u_flat0)
-            return pd2_mat, sbeta
+            return pd2_mat, sbeta, None
+
+        if self.bbstat.binByBinStatMode == "full":
+            # Observed yields are affine in their own bin's betas, even when
+            # dynamic scales or zero-variance masks are present. The likelihood
+            # therefore adds c v v^T per bin to the diagonal constraint precision.
+            pred, pullback = jax.vjp(_prediction, u0)
+            ones = jnp.ones_like(pred)
+            v, = pullback(ones)
+            _, c = jax.jvp(jax.grad(_data), (pred,), (ones,))
+            return d2_lbeta, sbeta, (v, c)
 
         _, d2_loss = jax.jvp(jax.grad(_loss_u), (u0,), (jnp.ones_like(u0),))
-        return d2_loss, sbeta
+        return d2_loss, sbeta, None
 
     def _compute_expected_jax(
         self,
@@ -362,7 +376,7 @@ class ObservableUncertaintyMixin:
                 mt=mt,
             )
             _, vjp_exp = jax.vjp(_eval_flat_bb, x_j, ubeta0)
-            pd2ldbeta2_j, sbeta_j = self._pd2ldbeta2_and_sbeta(
+            pd2ldbeta2_j, sbeta_j, update = self._pd2ldbeta2_and_sbeta(
                 x_j, nobs_j, lognobs_j, varnobs_j, beta0_j, mt, profile=profile
             )
             sbeta_np = np.asarray(sbeta_j, dtype=np.float64)
@@ -370,6 +384,7 @@ class ObservableUncertaintyMixin:
             bm_np = np.asarray(self.bbstat.betamask, dtype=bool)
             is_norm_add = self.bbstat.binByBinStatType == "normal-additive"
             is_full_bb = self.bbstat.binByBinStatMode == "full"
+            correction = None
             if self.covarianceFit and profile:
                 pd2_inv_mat = np.linalg.inv(pd2_np)
                 inv_pd2_diag = None
@@ -383,6 +398,14 @@ class ObservableUncertaintyMixin:
                         0.0,
                         1.0 / np.where(bm_np | (pd2_np == 0.0), 1.0, pd2_np),
                     )
+                if update is not None:
+                    # Sherman-Morrison, O(nbins * nproc) storage. Masked
+                    # output bins have no data term and retain their prior.
+                    v, c = (np.asarray(a, dtype=np.float64) for a in update)
+                    v = v[: self.nbins]
+                    u = inv_pd2_diag[: self.nbins] * v
+                    scale = c / (1.0 + c * np.einsum("bp,bp->b", v, u))
+                    correction = (u, scale)
         else:
             def _eval_flat_nobb(xv: jax.Array) -> jax.Array:
                 out = self._compute_expected_jax(
@@ -476,6 +499,10 @@ class ObservableUncertaintyMixin:
                 else:
                     assert inv_pd2_diag is not None
                     pd2_inv_ju_blk = ju_blk * inv_pd2_diag[None, ...]
+                    if correction is not None:
+                        u, scale = correction
+                        proj = np.einsum("ibp,bp->ib", ju_blk[:, : self.nbins], u)
+                        pd2_inv_ju_blk[:, : self.nbins] -= (proj * scale)[..., None] * u
                     var_bb_direct_blk = np.sum(
                         (ju_blk * pd2_inv_ju_blk).reshape((b, -1)), axis=1
                     )
