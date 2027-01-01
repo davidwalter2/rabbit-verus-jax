@@ -326,6 +326,10 @@ def test_ordinary_histogram_chi2_without_postfit_hessian(bb, tmp_path, monkeypat
     writer.add_norm_systematic("bkg", "bg", "obs", 1.15)
     path = writer.write(tmp_path, "ordinary")
     opts = ["--noBinByBinStat"] if bb == "none" else ["--binByBinStatMode", bb]
+    if bb == "lite":
+        # On this card trust-exact stalls above the gradient threshold.
+        # Use the same convergent Newton-CG solve for both comparisons.
+        opts += ["--minimizerMethod", "trust-ncg", "--minimizerGtol", "1.e-8"]
 
     def run(label, *flags):
         dest = tmp_path / label
@@ -333,6 +337,7 @@ def test_ordinary_histogram_chi2_without_postfit_hessian(bb, tmp_path, monkeypat
                          "--saveHists", "--noEDM", *opts, *flags]) == 0
         with h5py.File(dest / "fitresults.hdf5") as f:
             result = io_tools.get_fitresult(f)
+            assert result["status"] == 0
             if "--noHessian" in flags:
                 assert "cov" not in result and result["covstatus"] == 0
                 assert np.isnan(result["parms"].get().variances()).all()

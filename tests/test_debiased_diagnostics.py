@@ -328,3 +328,45 @@ def test_saved_saturated_plot_replay(tmp_path, folded, monkeypatch):
     from pathlib import Path
     Path(write("replacement")).replace(path)
     assert run("replaced", path, *load) == {"postfit_profile": False}
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "folded", "fixed", "score", "no_edm"])
+def test_unfinished_fit_has_no_postfit_statistic(tmp_path, mode):
+    """No automatic or saturated p-value may be based on a stopped fit."""
+    import h5py
+    from rabbit import io_tools
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_loo_writer import Sample
+
+    cli = _load_rabbit_fit_module()
+    axis, fold = SimpleAxis(name="x", size=4), SimpleAxis(name="fold", size=2)
+    w = TensorWriter()
+    w.add_channel([axis], "obs")
+    n = np.array([[51., 49.], [42., 38.], [39., 41.], [60., 60.]])
+    w.add_process(Sample([axis, fold], n), "sig", "obs", signal=True, fold_axis=-1)
+    w.add_process(np.array([26., 18., 41., 12.]), "bg", "obs")
+    w.add_data(np.array([226., 178., 201., 252.]), "obs")
+    w.add_norm_systematic("tilt", "bg", "obs", 1.08)
+    path = str(w.write(tmp_path, "model"))
+    flags = {"ordinary": [], "folded": ["--mcStatDebias", "kfold"],
+             "fixed": ["--noPostfitProfileBB"], "score": ["--noHessian"], "no_edm": ["--noEDM"]}[mode]
+    common = [path, "--unblind", ".*", "--covMode", "fisher", "--saveHists", "-t", "0", *flags]
+    for label, args in (("fresh", []), ("limited", ["--minimizerMaxiter", "1"])):
+        dest = tmp_path / label
+        assert cli.main([*common, "-o", str(dest), *args]) == 0
+        with h5py.File(dest / "fitresults.hdf5") as f:
+            out = io_tools.get_fitresult(f)
+            m = out["mappings"]["BaseMapping"]
+            assert "channels" in m and np.isfinite(m["chi2_prefit"])
+            assert np.isfinite(out["nllvalreduced"])
+            if label == "fresh":
+                assert out["status"] == 0 and "ndfsat" in out
+                assert np.isfinite(m["chi2"])
+                assert ("mcstat_gof_pvalue" in out) == (mode == "folded")
+            else:
+                assert (out["status"], out["covstatus"]) == (1, 0)
+                assert not out["postfit_profile"]
+                assert not {"chi2", "ndf", "ndfsat", "chi2_saturated", "mcstat_gof_pvalue"} & set(out)
+                assert "chi2" not in m and "ndf" not in m

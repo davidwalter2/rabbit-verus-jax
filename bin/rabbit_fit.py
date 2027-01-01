@@ -1531,13 +1531,13 @@ def _run_single_jax_dataset(
             # auxiliary centres as a reload with profiling disabled, for all
             # histogram outputs, without changing the fitted state.
             fixed_bb = bool(args.noPostfitProfileBB and fitter.bbstat.enabled)
-            chi2_available = write_cov
+            chi2_available = status == 0 and write_cov
             if not args.noPostfitProfileBB:
                 score_only = fitter._uses_score_chi2() and (
                     plan.run_minimize or (args.noFit and not fitter.external_cov_loaded
                                           and fitter._external_point_complete)
                 )
-                chi2_available = not (displaced or unfinished) and (write_cov or score_only)
+                chi2_available = status == 0 and (write_cov or score_only)
             with (fitter._profile_state() if fixed_bb else nullcontext()):
                 if fixed_bb:
                     fitter.bbstat.beta_default_assign()
@@ -1563,9 +1563,11 @@ def _run_single_jax_dataset(
             out.update(lcurve_out)
 
         if not (args.noChi2 or args.prefitOnly or fitter.constraints):
-            if not args.noFit:
+            if status != 0:
+                logger.warning("Omitting the saturated goodness of fit because the fit did not converge.")
+            elif not args.noFit:
                 out.update(fitter.saturated_test(nll_red, no_hessian=args.noHessian))
-            elif status == 0 and write_cov and fitter.external_cov_loaded:
+            elif write_cov and fitter.external_cov_loaded:
                 out.update(_replay_saturated(fitter, args, result_key, nll_red))
         if "ndfsat" in out:
             # The stock plotter selects the calibrated q and p-value only

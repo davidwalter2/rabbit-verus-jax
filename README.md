@@ -231,7 +231,10 @@ can magnify a shift along a fitted direction. This check also applies
 when writing a result for later reuse without plotting it immediately.
 A larger distance or an invalid EDM sets `status=1`
 and `covstatus=0`, warns and omits the profiled histogram χ². The CLI
-also skips `--computeSaturatedProjectionTests` for a failed nominal fit.
+skips postfit histogram χ², the saturated goodness of fit and
+`--computeSaturatedProjectionTests` whenever the nominal fit has
+nonzero status. Parameters, predicted histograms and prefit tests
+remain available for diagnosis.
 Refit interrupted runs or incomplete snapshots before using their postfit
 statistics. Reloading a complete covariance alone does not check that
 the original fit converged on this dataset.
