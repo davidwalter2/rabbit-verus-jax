@@ -212,7 +212,9 @@ def hybrid_count_and_pack(
     min_dense_bytes: int = 2 * 1024 * 1024, savings_num: int = 3, savings_den: int = 4, force: bool = False,
 ) -> Optional[tuple[list[int], list[np.ndarray], list[np.ndarray], np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]]:
     """Accept (rows, processes, columns) or separated observed fold views."""
-    folds = np.asarray(arr_3d)
+    from .fold_input import FoldBlocks
+    compact = isinstance(arr_3d, FoldBlocks)
+    folds = arr_3d if compact else np.asarray(arr_3d)
     if folds.ndim == 3:
         folds = folds[None]
     nf, nb, nproc, k_dim = folds.shape
@@ -230,7 +232,12 @@ def hybrid_count_and_pack(
     # Portable NumPy fallback. Count within individual folds to avoid
     # materializing a full contiguous copy when masked bins separate them.
     from . import _verified_dispatch as _vd
-    col_nnz = sum(np.count_nonzero(f, axis=0) for f in folds)
+    if compact:
+        chunk_rows = min(chunk_rows, max(1, (16 << 20) // (nproc * k_dim * 8)))
+        col_nnz = sum(np.count_nonzero(folds[f, start:start + chunk_rows], axis=0)
+                      for f in range(nf) for start in range(0, nb, chunk_rows))
+    else:
+        col_nnz = sum(np.count_nonzero(f, axis=0) for f in folds)
     dpids, dixs, sparse_cols, est_db, est_s = [], [], [], 0, 0
     for p in range(nproc):
         dl, sl, _ = _vd.partition_columns(col_nnz[p].tolist(), n_rows, thresh_num, thresh_den)
@@ -255,9 +262,9 @@ def hybrid_count_and_pack(
     rows = np.empty(est_s, dtype=np.int32)
     pos = 0
     for p, sa in enumerate(sparse_cols):
-        for f, fold in enumerate(folds):
+        for f in range(nf):
             for start in range(0, nb, chunk_rows):
-                part = fold[start:start + chunk_rows, p]
+                part = folds[f, start:start + chunk_rows][:, p]
                 first = f * nb + start
                 if p in dpids:
                     j = dpids.index(p)

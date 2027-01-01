@@ -43,6 +43,7 @@ from . import direct_loo as _direct_loo
 from . import unbinned_cf as _cf
 from . import packed_hessian as _packed_hessian
 from . import response_shards as _shards
+from . import fold_input as _fold_input
 from .direct_hessian import can_use_gauss_newton, gauss_newton_surrogate
 from . import bin_dgemm as _bd
 from .bbstat import JaxBinByBinStat, saturated_offset
@@ -592,7 +593,11 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             lk_f_np: Optional[np.ndarray] = None
             if getattr(indata, "logk_folds", None) is not None:
                 lk_f_raw = indata.logk_folds
-                if isinstance(lk_f_raw, np.ndarray) and lk_f_raw.dtype == np.float64 and (self._use_loo or lk_f_raw.flags.writeable):
+                if isinstance(lk_f_raw, _fold_input.FoldBlocks):
+                    if not self._use_loo or self._disable_hybrid_logk:
+                        raise ValueError("Compact fold input requires hybrid leave-one-out responses")
+                    lk_f_np = lk_f_raw
+                elif isinstance(lk_f_raw, np.ndarray) and lk_f_raw.dtype == np.float64 and (self._use_loo or lk_f_raw.flags.writeable):
                     lk_f_np = lk_f_raw
                 else:
                     lk_f_np = np.array(lk_f_raw, dtype=np.float64, copy=True)
@@ -649,11 +654,14 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self._norm_folds_j = jnp.asarray(nf_np[:, observed], dtype=self.dtype)
             self._sumw2_folds_j = jnp.asarray(sw2f_np[:, observed], dtype=self.dtype)
             if lk_f_np is not None:
-                lk_f_obs = lk_f_np[:, : self.nbins]
+                lk_f_obs = _fold_input.view(lk_f_np, slice(0, self.nbins))
                 k_dim_f = int(self._logk_k_dim) if self._logk_k_dim > 0 else int(
                     lk_f_obs.size // max(1, self._n_folds * self.nbins * self.nproc)
                 )
-                hyb_f = pack_response(lk_f_obs, self._n_folds, self.nbins, k_dim_f)
+                hyb_f = pack_response(
+                    lk_f_obs, self._n_folds, self.nbins, k_dim_f,
+                    force=isinstance(lk_f_obs, _fold_input.FoldBlocks),
+                )
                 if hyb_f is not None:
                     self._logk_folds_hybrid_j, self._logk_folds_hybrid_spec, self._logk_folds_indptr_h = hyb_f
                     self._logk_folds_j = self._logk_folds_hybrid_j

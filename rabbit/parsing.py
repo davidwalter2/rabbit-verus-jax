@@ -275,6 +275,11 @@ def common_parser() -> argparse.ArgumentParser:
         default="sandwich",
         choices=["curvature", "sandwich", "dataPropagated"],
     )
+    parser.add_argument(
+        "--foldReadMode", choices=["dense", "compact", "auto"], default="auto",
+        help="Host storage for dense delete-one responses under --mcStatDebias kfold. "
+        "Auto uses lossless blocks at 4 GiB and above. Compact forces hybrid packing.",
+    )
     parser.add_argument("--mcStatFoldBound", default=0.0, type=float)
     parser.add_argument("--mcStatFoldMaxDeviation", default=0.0, type=float)
     parser.add_argument("--mcStatFoldMinKstat", default=0.0, type=float)

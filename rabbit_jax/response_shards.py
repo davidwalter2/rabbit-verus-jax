@@ -224,13 +224,17 @@ def distribute(mesh, array, *, n_folds, nbins, nproc, k_dim, dense=False):
     block = (n + mesh.size - 1) // mesh.size
     if max(k * block * p, width) > np.iinfo(np.int32).max:
         raise OverflowError("Sharded response exceeds the 32-bit gather index range")
-    src = np.asarray(array).reshape(k, n, p, width)
-    views = [src[:, i::mesh.size] for i in range(mesh.size)]
+    from . import fold_input
+    src = fold_input.matrix(array, k, n, p, width)
+    views = [fold_input.view(src, slice(i, None, mesh.size)) for i in range(mesh.size)]
     parts = []
     for view in views:
         piece = None if dense or not view.shape[1] else native.hybrid_count_and_pack(view, force=True)
         if piece is None:
-            # Dense fallback uses the same layout with an empty residual.
+            if isinstance(view, fold_input.FoldBlocks):
+                if view.size:
+                    raise ValueError("Compact folds require hybrid sharding")
+                view = np.empty(view.shape)
             count = k * view.shape[1]
             piece = (list(range(p)),
                      [view[:, :, j].reshape(count, width) for j in range(p)],

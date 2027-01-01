@@ -6,6 +6,7 @@ import math
 import numpy as np
 
 from . import _verus_native as _vn
+from .fold_input import FoldBlocks
 
 
 def _replica_nominals(folds: np.ndarray) -> np.ndarray:
@@ -87,7 +88,8 @@ def protection_masks(
             raise ValueError("Nominal and variance folds must be writable")
         if np.shares_memory(nf, vf) or any(
             np.shares_memory(dest, src) for dest in (nf, vf)
-            for src in (norm, sumw, sumw2, logk, logk_folds) if src is not None
+            for src in (norm, sumw, sumw2, logk, logk_folds)
+            if src is not None and not isinstance(src, FoldBlocks)
         ):
             raise ValueError("Nominal and variance folds must be independent copies")
     check_deviation = max_dev > 0 and logk_folds is not None

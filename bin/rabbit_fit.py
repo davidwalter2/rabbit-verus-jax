@@ -1338,7 +1338,10 @@ def _run(args, parser, argv):
     if args.snapshotFile is None and float(getattr(args, "snapshotInterval", 0.0) or 0.0) > 0.0:
         args.snapshotFile = str(out_file.with_name(f"{out_file.stem}_snapshot.hdf5"))
 
-    indata = rinputdata.FitInputData(args.filename, pseudodata=args.pseudoData)
+    read_mode = args.foldReadMode if args.mcStatDebias == "kfold" else "dense"
+    indata = rinputdata.FitInputData(
+        args.filename, pseudodata=args.pseudoData, fold_read_mode=read_mode,
+    )
 
     if args.expectSignal and not args.allowNegativeParam:
         for pname, val_s in args.expectSignal:

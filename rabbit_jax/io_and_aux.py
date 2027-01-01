@@ -1126,7 +1126,11 @@ class JaxFitInputData:
         filename: Optional[Union[str, Path]] = None,
         pseudodata: Optional[Sequence[str]] = None,
         host_memory: bool = False,
+        *, fold_read_mode: str = "dense",
     ):
+        if fold_read_mode not in ("auto", "compact", "dense"):
+            raise ValueError("Invalid fold_read_mode")
+        self._fold_read_mode = fold_read_mode
         del host_memory  # JAX handles device placement transparently
         self.filename = str(filename) if filename is not None else None
         if filename is not None:
@@ -1425,7 +1429,14 @@ class JaxFitInputData:
         self.norm_folds = read_h5_array(f["hnorm_folds"])
         self.sumw2_folds = read_h5_array(f["hsumw2_folds"])
         if dense:
-            self.logk_folds = read_h5_array(f["hlogk_folds"])
+            # Legacy K>2 half-jackknife cards mutate responses during protection.
+            if self.mcstat_fold_logk == "leave_one_out" or k == 2:
+                from . import fold_input
+                self.logk_folds = fold_input.read(
+                    f["hlogk_folds"], shape("hlogk_folds"), self._fold_read_mode,
+                )
+            if self.logk_folds is None:
+                self.logk_folds = read_h5_array(f["hlogk_folds"])
         if delta:
             self.logk_folds_delta = read_h5_array(f["hlogk_folds_delta"])
 

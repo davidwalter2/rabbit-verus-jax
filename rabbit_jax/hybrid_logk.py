@@ -124,7 +124,8 @@ def build_hybrid_logk_from_host(
 
     # Preserve the fold stride. Flattening (fold, bin) would copy all
     # observed entries when masked bins occupy the tail of every fold.
-    folds = np.asarray(arr).reshape((int(n_folds), int(nbins), int(nproc), int(k_dim)))
+    from .fold_input import matrix
+    folds = matrix(arr, int(n_folds), int(nbins), int(nproc), int(k_dim))
     dense_bytes = int(n_rows * nproc * k_dim * 8)
 
     packed = _vn.hybrid_count_and_pack(

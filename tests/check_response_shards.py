@@ -15,7 +15,7 @@ def test_choice():
 
 
 @pytest.mark.parametrize("folds,dense", [(1, False), (3, False), (2, True), (8, False)])
-def test_apply(folds, dense, monkeypatch):
+def test_apply(folds, dense, monkeypatch, tmp_path):
     rng = np.random.default_rng(12)
     n, p, width = 103, 3, 9
     response = np.zeros((folds, n, p, width))
@@ -30,7 +30,14 @@ def test_apply(folds, dense, monkeypatch):
     mesh = shards.make_mesh(SimpleNamespace(nDevices=2, devices=[1, 0]),
                             sparse=False, nbins=n, response=True)
     monkeypatch.setattr(shards, "SIZE", 19)
-    buffers, plan, _ = shards.distribute(mesh, response, n_folds=folds, nbins=n,
+    src = response
+    if folds == 8:
+        import h5py
+        from rabbit_jax import fold_input
+        monkeypatch.setattr(fold_input, "_TILE_BYTES", 1000)
+        with h5py.File(tmp_path / "folds.h5", "w") as file:
+            src = fold_input.read(file.create_dataset("d", data=response), response.shape, "compact")
+    buffers, plan, _ = shards.distribute(mesh, src, n_folds=folds, nbins=n,
                                          nproc=p, k_dim=width, dense=dense)
     for leaf in jax.tree_util.tree_leaves(buffers):
         assert len(leaf.addressable_shards) == 2
