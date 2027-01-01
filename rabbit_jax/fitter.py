@@ -606,6 +606,16 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                     "Untagged two-fold MC-stat card: applying delete-one debiasing "
                     "and counting only split variance in the BB correction."
                 )
+            elif (convention is None and len(indata.norm_folds) > 2
+                  and getattr(indata, "logk_folds", None) is None
+                  and getattr(indata, "logk_folds_delta", None) is None):
+                # The tag disambiguates split responses. Shared variations
+                # can always be combined with the retained nominal yields.
+                self._use_loo = True
+                logger.warning(
+                    "Untagged MC-stat card with %d folds and shared variations. "
+                    "Applying delete-one debiasing.", len(indata.norm_folds),
+                )
             if self.sparse and not self._use_loo:
                 raise NotImplementedError("Sparse MC-stat folds require a leave_one_out card")
             nf_np = np.array(indata.norm_folds, dtype=np.float64, copy=True)

@@ -16,7 +16,8 @@ The Verus source defines the arithmetic kernels and proves structural properties
 
 ## Compatibility and limitations
 
-* Dense legacy cards without the leave-one-out tag retain the two-group estimator. For more than two folds, regenerate the card to use delete-one. Untagged sparse k-fold fits are rejected.
+* Untagged cards with two folds use delete-one. With more folds, dense and sparse cards also use delete-one when all systematic responses are shared (neither `hlogk_folds` nor `hlogk_folds_delta` is present). Refit these cards if an earlier version pooled the folds into two groups.
+* With more than two folds, untagged split responses describe the individual folds. Dense cards in this format retain the legacy two-group estimator. Sparse cards with these responses are rejected. Regenerate the card with the current writer to use delete-one.
 * The fitter uses automatic differentiation for delete-one curvature and for additive variations. The existing optimized two-group Hessian path cannot describe these models. Check memory before running a large fit. Sparse nominal and variance folds expand to bin-by-process arrays, while the split systematic response stays compact.
 * Sparse split variations must be symmetric. Absorbing nuisance or MC variance into the data covariance is unsupported by this writer.
 * For numerical checks run `python -m pytest tests/test_loo*.py tests/test_fold_card_layout.py` after `bash verus/build.sh --check`. The parity tests contain synthetic reference results from the TensorFlow implementation at `180879f`. Rebuild generated kernels with `bash verus/build.sh --out` after changing their Rust builders.

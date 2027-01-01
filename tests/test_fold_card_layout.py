@@ -125,14 +125,19 @@ def test_multiple_processes_sparse_folds(tmp_path, k):
     with h5py.File(path, "a") as f:
         del f.attrs["mcstat_fold_logk"]
     legacy = FitInputData(path)
-    if k == 2:
-        other = JaxFitter(legacy, Mu(legacy), SimpleNamespace(mcStatDebias="kfold"))
-        assert other._use_loo
-        _, untagged = other._compute_fold_yields_jax(other.x, other._model_tensors(), return_norm=True)
-        np.testing.assert_allclose(untagged, norms)
-    else:
+    other = JaxFitter(legacy, Mu(legacy), SimpleNamespace(mcStatDebias="kfold"))
+    assert other._use_loo
+    _, untagged = other._compute_fold_yields_jax(other.x, other._model_tensors(), return_norm=True)
+    np.testing.assert_allclose(untagged, norms)
+
+    if k > 2:
+        # A real split column needs the convention to disambiguate its rows.
+        with h5py.File(path, "a") as f:
+            write_flat_in_chunks(np.full((k, nominal.size, 1), .01), f, "hlogk_folds_delta")
+            f["hmcstat_folded_syst_idx"] = [0]
+        split = FitInputData(path)
         with pytest.raises(NotImplementedError, match="Sparse MC-stat folds"):
-            JaxFitter(legacy, Mu(legacy), SimpleNamespace(mcStatDebias="kfold"))
+            JaxFitter(split, Mu(split), SimpleNamespace(mcStatDebias="kfold"))
 
 
 def test_unknown_fold_convention(tmp_path):
@@ -151,3 +156,26 @@ def test_legacy_estimator_identified(tmp_path, caplog):
     fit = JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
     assert fit._fold_debias_active() and not fit._use_loo
     assert "legacy two-group" in caplog.text
+
+
+@pytest.mark.parametrize("k", [3, 4])
+def test_shared_untagged_dense_folds(tmp_path, k):
+    """A fold tag has no effect when all response columns are shared."""
+    path = make_card(tmp_path / "shared.h5", k=k)
+    with h5py.File(path, "a") as f:
+        del f["hlogk_folds"]
+    options = SimpleNamespace(mcStatDebias="kfold", mcStatFoldMinKstat=0., mcStatFoldMaxDeviation=0.)
+    tagged = FitInputData(path)
+    reference = JaxFitter(tagged, Mu(tagged), options)
+    with h5py.File(path, "a") as f:
+        del f.attrs["mcstat_fold_logk"]
+        del f.attrs["mcstat_fold_variation_policy"]
+    card = FitInputData(path)
+    fit = JaxFitter(card, Mu(card), options)
+    assert fit._use_loo and fit._fold_debias_active()
+    _, norms = fit._compute_fold_yields_jax(fit.x, fit._model_tensors(), return_norm=True)
+    raw = card.norm_folds[:, :card.nbins]
+    np.testing.assert_allclose(norms, (raw.sum(axis=0) - raw[::-1]) * (k / (k - 1)))
+    point = np.asarray(fit.x) + np.linspace(-.015, .025, fit.npar)
+    for actual, expected in zip(fit.loss_val_grad_hess(point), reference.loss_val_grad_hess(point)):
+        np.testing.assert_array_equal(actual, expected)
