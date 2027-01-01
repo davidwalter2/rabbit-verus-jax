@@ -978,7 +978,8 @@ def _replay_saturated(fitter, args, key, nll):
     presentation = {
         "outpath", "outname", "postfix", "verbose", "noColorLogger",
         "noFit", "externalPostfit", "externalPostfitResult", "noPostfitProfileBB",
-        "saveHists", "saveHistsPerProcess", "computeHistErrors", "computeHistCov",
+        "mapping", "compositeMapping", "saveHists", "saveHistsPerProcess",
+        "computeHistErrors", "computeHistCov",
         "computeHistErrorsPerProcess", "computeHistImpacts", "computeHistGaussianImpacts",
         "computeVariations", "doImpacts", "globalImpacts", "gaussianGlobalImpacts",
     }

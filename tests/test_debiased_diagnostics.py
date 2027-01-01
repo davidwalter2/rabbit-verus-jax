@@ -292,6 +292,11 @@ def test_saved_saturated_plot_replay(tmp_path, folded):
     assert replay["postfit_profile"]
     assert replay["chi2"] == reference["chi2"]
     assert replay["ndfsat"] == reference["ndfsat"]
+    # A projection changes the presentation and its own mapping statistic,
+    # but the fitted sample still has exactly one global test.
+    projected = run("projected", path, *load, "--saveHists", "-m", "Project", "obs", "x")
+    composite = run("composite", path, *load, "--saveHists", "-m", "BaseMapping", "--compositeMapping")
+    assert projected == composite == replay
     fixed = run("fixed", path, *load, "--noPostfitProfileBB")
     assert not fixed["postfit_profile"] and fixed["chi2_saturated"] == reference["chi2"]
     if folded:
