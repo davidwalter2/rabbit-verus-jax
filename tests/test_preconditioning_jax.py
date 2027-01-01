@@ -56,7 +56,7 @@ def test_selection_and_no_reference_for_empty_scope(monkeypatch):
 
 
 @pytest.mark.parametrize("chisq", [False, True])
-def test_reference_restores_observations_on_failure(monkeypatch, chisq):
+def test_reference_restores_observations_on_failure(monkeypatch, chisq, caplog):
     fit = _fit(preconditionFrom="gaussnewton", chisqFit=chisq)
     saved = fit.nobs_np.copy()
     pred = np.asarray(fit.expected_yield(profile=False))
@@ -71,7 +71,11 @@ def test_reference_restores_observations_on_failure(monkeypatch, chisq):
 
     monkeypatch.setattr(fit, "loss_hess", broken)
     with pytest.raises(RuntimeError, match="injected"):
-        fit._build_preconditioner()
+        pc.reference_matrix(fit, fit.x, "gaussnewton")
+    np.testing.assert_array_equal(fit.nobs_np, saved)
+    assert fit._build_preconditioner() is None
+    assert "injected reference failure" in caplog.text
+    assert "Running without preconditioning" in caplog.text
     np.testing.assert_array_equal(fit.nobs_np, saved)
     val, grad = fit.loss_val_grad()
     assert val == loss
@@ -214,3 +218,60 @@ def test_singular_frozen_rows_still_whiten_active_hessian(monkeypatch):
     monkeypatch.setattr(fitter.scipy.optimize, "minimize", check)
     with pytest.raises(RuntimeError, match="checked Hessian"):
         fit.minimize(method="trust-exact")
+
+
+def test_empty_replica_in_empty_data_bin_skips_asimov_reference(caplog):
+    data = _card(2)
+    data.norm_folds[0, 0] += data.norm_folds[1, 0]
+    data.norm_folds[1, 0] = 0.
+    data.data_obs = np.asarray(data.data_obs).copy()
+    data.data_obs[0] = 0.
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), _default_options(
+        precondition=True, preconditionParams=[".*"], preconditionFrom="gaussnewton",
+        mcStatDebias="kfold", noBinByBinStat=True))
+    assert fit._loo_empty[0]
+    before = fit.loss_val_grad()
+    assert fit._build_preconditioner() is None
+    assert "temporary Asimov" in caplog.text
+    assert "Positive Poisson data" not in caplog.text
+    assert "Running without preconditioning" in caplog.text
+    np.testing.assert_array_equal(fit.nobs_np, data.data_obs)
+    after = fit.loss_val_grad()
+    assert np.isfinite(after[0]) and after[0] == before[0]
+    np.testing.assert_array_equal(after[1], before[1])
+
+
+def test_hessian_fallback_does_not_swallow_actual_fit_errors(monkeypatch):
+    ref, fit = _fit(precondition=False), _fit()
+    ref.minimize(method="trust-exact")
+    orig = fit.loss_hess
+    calls = []
+
+    def once(*args, **kw):
+        calls.append(True)
+        if len(calls) == 1:
+            raise MemoryError("temporary matrix")
+        return orig(*args, **kw)
+
+    monkeypatch.setattr(fit, "loss_hess", once)
+    fit.minimize(method="trust-exact")
+    assert len(calls) > 1
+    np.testing.assert_allclose(fit.x, ref.x, atol=1.e-10)
+    np.testing.assert_allclose(fit.cov, ref.cov, atol=1.e-10)
+    fit.options.preconditionFrom = "bad"
+    with pytest.raises(ValueError, match="source"):
+        fit._build_preconditioner()
+
+
+def test_reference_restore_failure_is_fatal(monkeypatch):
+    fit = _fit(preconditionFrom="gaussnewton")
+    saved, setter = fit.nobs_np.copy(), fit.set_nobs
+
+    def fail_restore(data, variance):
+        if np.array_equal(data, saved):
+            raise RuntimeError("injected restore failure")
+        setter(data, variance)
+
+    monkeypatch.setattr(fit, "set_nobs", fail_restore)
+    with pytest.raises(RuntimeError, match="Could not restore observations"):
+        fit._build_preconditioner()

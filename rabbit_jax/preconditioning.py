@@ -13,6 +13,10 @@ from .diagnostics import match_regexp_params
 logger = logging.getLogger(__name__)
 
 
+class _RestoreError(RuntimeError):
+    """Aborting the fit is mandatory if the original data could not be restored."""
+
+
 def reference_matrix(fit, point, source):
     """Keep the actual likelihood and variances across a temporary Asimov evaluation."""
     if source == "hessian":
@@ -27,11 +31,19 @@ def reference_matrix(fit, point, source):
         jnp.asarray(point, dtype=fit.dtype), profile=False, full=False,
         fixed_beta=fit.bbstat.beta0 if fit.bbstat.enabled else None,
     )
+    if fit._loo_empty is not None and not (fit.chisqFit or fit.covarianceFit):
+        missing = fit._loo_empty & (np.asarray(asimov) > 0)
+        if missing.any():
+            raise ValueError("Positive temporary Asimov prediction with an empty "
+                             f"MC-stat replica in bins {np.flatnonzero(missing)[:8]}")
     try:
         fit.set_nobs(asimov, variances)
         return fit.loss_hess(point)
     finally:
-        fit.set_nobs(nobs, variances)
+        try:
+            fit.set_nobs(nobs, variances)
+        except Exception as exc:
+            raise _RestoreError("Could not restore observations after preconditioning") from exc
 
 
 def build(fit, point):
@@ -42,6 +54,10 @@ def build(fit, point):
     threshold = float(getattr(options, "preconditionBlockThreshold", 0.1))
     ridge = float(getattr(options, "preconditionRidge", 1.e-8))
     transform = getattr(options, "preconditionTransform", "ridge")
+    if source not in ("hessian", "gaussnewton"):
+        raise ValueError(f"Unknown preconditioning source {source!r}")
+    if transform not in ("ridge", "spectral"):
+        raise ValueError(f"Unknown preconditioning transform {transform!r}")
     if not np.isfinite(ridge) or ridge < 0.0:
         raise ValueError("preconditionRidge must be finite and nonnegative")
     if not np.isfinite(threshold) or threshold < 0.0:
@@ -63,7 +79,16 @@ def build(fit, point):
         logger.warning("No floating parameters selected for preconditioning")
         return None
     started = time.perf_counter()
-    hess = reference_matrix(fit, point, source)
+    try:
+        hess = reference_matrix(fit, point, source)
+    except _RestoreError:
+        raise
+    except Exception as exc:
+        # Only the optional reference calculation can fall back. The exact
+        # optimizer and all postfit curvature checks keep their usual errors.
+        logger.warning("Could not compute %s reference (%s). Running without preconditioning.",
+                       source, exc)
+        return None
     logger.info("Preconditioner reference (%s) took %.3f s", source, time.perf_counter() - started)
     if grouping != "expressions":
         scope = np.unique(np.concatenate([idx for _, idx in blocks]))
