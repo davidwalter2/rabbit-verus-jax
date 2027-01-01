@@ -103,6 +103,9 @@ logger = logging.getLogger(__name__)
 RESTART_MIN_IMPROVEMENT = 1e-9
 
 
+_CARD_VARIANCE = object()
+
+
 class CurvatureError(ValueError):
     """The floating-parameter curvature cannot define a postfit covariance."""
 
@@ -412,7 +415,9 @@ class JaxFitter(ObservableUncertaintyMixin):
         self.nbinsfull = int(getattr(indata, "nbinsfull", self.nbins))
         self.nobs_np = np.asarray(indata.data_obs, dtype=np.float64).ravel()[: self.nbins]
         self.varnobs_np: Optional[np.ndarray] = None
-        if getattr(indata, "data_var", None) is not None:
+        # The card may carry a sum of squared event weights for plotting.
+        # Only a diagonal Gaussian likelihood consumes those as variances.
+        if self.chisqFit and getattr(indata, "data_var", None) is not None:
             self.varnobs_np = np.asarray(indata.data_var, dtype=np.float64).ravel()[: self.nbins]
         self.data_cov_inv_j: Optional[jax.Array] = (
             jnp.asarray(indata.data_cov_inv, dtype=self.dtype)
@@ -864,6 +869,7 @@ class JaxFitter(ObservableUncertaintyMixin):
             v = self.nobs_np
         if not np.all(np.isfinite(v) & (v > 0.0)):
             raise ValueError("--chisqFit requires strictly positive finite per-bin variances.")
+        self.varnobs_np = np.asarray(v, dtype=np.float64)
         self._varnobs_j = jnp.asarray(v, dtype=self.dtype)
 
     # --- State & Parameter Helpers -----------------------------------------
@@ -955,20 +961,24 @@ class JaxFitter(ObservableUncertaintyMixin):
         self._invalidate_lin_cache()
 
     def set_nobs(
-        self, nobs: Any, varnobs: Optional[Any] = None
+        self, nobs: Any, varnobs: Any = _CARD_VARIANCE
     ) -> None:
+        """Set observations and the optional diagonal Gaussian variance.
+
+        With the variance omitted, retain the card's data variances as in
+        direct Python use. An explicit None selects the new observations
+        themselves, e.g. for a new dataset without stored variances.
+        """
+        if varnobs is _CARD_VARIANCE:
+            varnobs = getattr(self.indata, "data_var", None)
         n_arr = np.asarray(nobs, dtype=np.float64).ravel()[: self.nbins]
         _loo.check_observations(self, n_arr)
         self.nobs_np = n_arr
         self._nobs_j = jnp.asarray(n_arr, dtype=self.dtype)
         self._lognobs_j = jnp.log(jnp.where(self._nobs_j > 0.0, self._nobs_j, 1.0))
-        if varnobs is not None:
-            v_arr = np.asarray(varnobs, dtype=np.float64).ravel()[: self.nbins]
-            if self.chisqFit and not np.all(np.isfinite(v_arr) & (v_arr > 0.0)):
-                raise ValueError("--chisqFit requires strictly positive finite data variances.")
-            self.varnobs_np = v_arr
-            self._varnobs_j = jnp.asarray(v_arr, dtype=self.dtype)
-        elif self.chisqFit:
+        if self.chisqFit:
+            self.varnobs_np = (None if varnobs is None else
+                               np.asarray(varnobs, dtype=np.float64).ravel()[:self.nbins])
             self._init_varnobs()
         if self._mcstat_bb_comp_active and self.chisqFit:
             self._update_mcstat_bb_vref()

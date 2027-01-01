@@ -128,3 +128,54 @@ def test_gaussian_floating_parameter_removes_one_direction_and_requires_minimum(
     fit.x = np.array([2.])
     with pytest.raises(ValueError, match="minimum"):
         fit.chi2_mapping_response()
+
+
+@pytest.mark.parametrize("factor", [.227, 34., 760.])
+@pytest.mark.parametrize("bb", ["none", "lite", "full"])
+def test_poisson_mapping_ignores_saved_data_variance(factor, bb):
+    n = np.array([15., 30., 21., 11.])
+    mu = np.array([17., 27., 22., 10.])
+    card = FitInputData.from_arrays(
+        procs=["sig"], signals=["sig"], norm=mu[:, None], sumw2=mu[:, None],
+        data_obs=n,
+    )
+    opts = _default_options(noBinByBinStat=bb == "none",
+                            binByBinStatMode="lite" if bb == "none" else bb,
+                            binByBinStatType="gamma")
+    bare = JaxFitter(card, Mu(card), opts)
+    bare.freeze_params("sig")
+    expected = bare.chi2_mapping_response()
+    card.data_var = n * factor
+    fit = JaxFitter(card, Mu(card), opts)
+    fit.freeze_params("sig")
+    for load in (False, True):
+        if load:
+            fit.set_nobs(n, card.data_var)
+        assert fit.varnobs_np is None and fit._varnobs_j is None
+        result = fit.chi2_mapping_response()
+        for key in ("reference_variance", "cov", "chi2"):
+            np.testing.assert_allclose(result[key], expected[key], atol=1.e-10)
+        if bb == "none":
+            np.testing.assert_allclose(result["chi2"], np.sum((mu - n)**2 / mu))
+        np.testing.assert_allclose(fit.mapping_chi2(Sum()), bare.mapping_chi2(Sum()))
+    np.testing.assert_array_equal(card.data_var, n * factor)
+
+
+@pytest.mark.parametrize("mode", ["mc", "data"])
+def test_gaussian_mapping_uses_selected_variance_across_datasets(mode):
+    n = np.array([15., 30.])
+    mc_var = np.array([25., 40.])
+    card = FitInputData.from_arrays(
+        procs=["sig"], signals=["sig"], norm=n[:, None], sumw2=mc_var[:, None],
+        data_obs=n,
+    )
+    card.data_var = n * 3.
+    fit = JaxFitter(card, Mu(card), _default_options(
+        chisqFit=True, chisqVariance=mode, noBinByBinStat=True,
+    ))
+    fit.freeze_params("sig")
+    for data_var in (card.data_var, n * .227, None):
+        fit.set_nobs(n, data_var)
+        expected = mc_var if mode == "mc" else (n if data_var is None else data_var)
+        np.testing.assert_allclose(fit.varnobs_np, expected)
+        np.testing.assert_allclose(fit.chi2_mapping_response()["reference_variance"], expected)

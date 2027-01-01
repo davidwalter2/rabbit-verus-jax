@@ -427,7 +427,7 @@ def chi2_mapping_response(
 
     return chi2_fit_response(
         **terms,
-        var_n=None if fitter.covarianceFit else np.asarray(prediction if var is None else var),
+        var_n=None if fitter.covarianceFit else np.asarray(var if fitter.chisqFit else prediction),
         data_cov_inv=np.asarray(fitter.data_cov_inv_j) if fitter.covarianceFit else None,
         var_x0=np.asarray(_vk.inv_precision_to_var(fitter.cw)),
         floating_mask=~fitter.frozen_mask,
