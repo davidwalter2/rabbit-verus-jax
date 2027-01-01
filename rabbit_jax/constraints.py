@@ -1270,10 +1270,13 @@ def face_held_covariance(
         )
     Chel = Z @ T @ Z.T
     Chel = 0.5 * (Chel + Chel.T)
-    edm_tangent = _edm_quad(gF, Chel)
+    # At a constrained minimum the normal force can dwarf the tangent
+    # score. Subtract the fitted normal force before projecting so the
+    # roundoff in Z.T @ A.T is not amplified by the multipliers.
+    r = Z.T @ (gF - A.T @ mu)
+    edm_tangent = _edm_quad(r, T)
 
     # Bordered Schur update for per-face release_dnll
-    r = Z.T @ gF
     gains: list[float] = []
     for k in range(len(active)):
         a = A[k].copy()

@@ -317,6 +317,13 @@ def _external_rates_jvp(primals, tangents):
     return val, jnp.einsum("bpk,k->bp", jac, t)
 ```
 
+When a constraint binds, the gradient can point across the boundary
+even at a minimum. The constrained EDM uses the gradient along the
+active faces and the inverse Lagrangian curvature in those directions.
+Removing the normal force before projection avoids cancellation when
+the constraint multipliers are large. This applies to a one-pass fit
+and to covariance recovery from saved parameters.
+
 For expensive external callbacks under constrained `trust-constr` fits, you can skip the final dense Hessian and post-fit covariance during minimization with `--noHessian --noEDM` (checking convergence directly from `minimizer_status` / `minimizer_result` in `fitresults.hdf5`), then run a second pass with `--externalPostfit <pass1.hdf5> --noFit` to compute post-fit uncertainties.
 
 ---
