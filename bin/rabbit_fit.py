@@ -176,13 +176,17 @@ def _check_hessian_options(args: argparse.Namespace, parser: argparse.ArgumentPa
         else:
             # A loaded covariance can supply errors, but a sandwich matrix
             # alone does not give the derivative of the fitted point.
-            if debias:
+            if debias or (not sandwich and not args.noBinByBinStat and not args.constraints):
+                # The saved covariance alone cannot separate the statistical
+                # groups when the fixed-beta curvature is needed.
                 needs.append("doImpacts")
             if sandwich:
                 needs.extend(("computeHistGaussianImpacts", "computeHistImpacts"))
     incompatible = ["--" + key for key in needs if getattr(args, key)]
     if not args.prefitOnly and args.saveHists and not args.noChi2 and (not reuse or (debias and sandwich)):
         incompatible.append("--saveHists without --noChi2")
+    if debias and args.computeSaturatedProjectionTests:
+        incompatible.append("--computeSaturatedProjectionTests with MC-stat de-biasing")
     if debias and args.mcStatDebiasCov == "dataPropagated":
         incompatible.append("--mcStatDebiasCov dataPropagated")
     if incompatible:
@@ -1582,8 +1586,6 @@ def _run(args, parser, argv):
             parser.error("Saturated projection tests require unconstrained postfit results.")
         if not args.mapping:
             parser.error("Saturated projection tests need a projected data mapping (-m Project ...).")
-        if args.noHessian and args.mcStatDebias != "none":
-            parser.error("Saturated MC-stat projection tests require a Hessian.")
     cons = rcons_helpers.load_constraints(args.constraints, indata) if args.constraints else None
 
     # Validate & instantiate mappings (default to BaseMapping if --saveHists with no -m)

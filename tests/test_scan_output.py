@@ -239,6 +239,8 @@ def test_no_edm_skips_scan_point_solve(monkeypatch):
 
 @pytest.mark.parametrize("options,flag", [
     (["--doImpacts"], "--doImpacts"),
+    (["--noFit", "--externalPostfit", "fit.h5", "--doImpacts"], "--doImpacts"),
+    (["--computeSaturatedProjectionTests", "--mcStatDebias", "kfold"], "--computeSaturatedProjectionTests"),
     (["--globalImpacts"], "--globalImpacts"),
     (["--gaussianGlobalImpacts"], "--gaussianGlobalImpacts"),
     (["--computeVariations"], "--computeVariations"),
@@ -273,6 +275,8 @@ def test_missing_postfit_uncertainty_rejected_early(options, flag, capsys):
     ["--saveHists", "--computeHistErrors", "--prefitOnly"],
     ["--globalAsymImpacts"],
     ["--computeSaturatedProjectionTests"],
+    ["--noFit", "--externalPostfit", "fit.h5", "--doImpacts", "--noBinByBinStat"],
+    ["--noFit", "--externalPostfit", "fit.h5", "--doImpacts", "--covMode", "sandwich"],
     ["--noFit", "--externalPostfit", "fit.h5", "--scan", "sig"],
     ["--noFit", "--externalPostfit", "fit.h5", "--saveHists", "--computeHistCov",
      "--computeHistErrors", "--computeHistGaussianImpacts"],
