@@ -181,7 +181,8 @@ For these fixed-beta histograms, the likelihood-based `binByBinStat`
 group describes only the direct shift of the yields. The response through
 the fitted parameters contributes to the remaining `stat` group. Use
 `--computeHistGaussianImpacts` to propagate both effects of shifts in
-the MC auxiliary observations.
+the MC auxiliary observations. Here the port includes the direct yield
+shift that stock Rabbit 180879f1 omits from the Gaussian group.
 
 For a new fit, `--noHessian` disables postfit uncertainties and
 covariance-dependent impacts. In ordinary profiled fits without constraints,
@@ -196,6 +197,12 @@ with `--noHessian` or `--noEDM`. Use the same model, observations and
 frozen parameters. The test checks the score at the supplied point.
 Incomplete transfers and changes to the recorded freeze selection do
 not qualify for this exception.
+
+The CLI writes NaN for the estimated distance to the minimum (`edmval`)
+when it skips that check. This includes `--noHessian`, `--noEDM`, prefit
+output and reuse of a saved point without a new evaluation. The centre
+of each scan uses that same value. Other points retain their own EDM
+when evaluated. Check the fit status before interpreting a minimum.
 
 With `--prefitOnly`, the fitter omits parameter impacts and keeps
 requested prefit histogram impacts. Scans and significances need a

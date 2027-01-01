@@ -4029,11 +4029,12 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 self.status = 0 if (bool(getattr(res, "success", False)) or grad_norm < 1e-6) else 1
             else:
                 self.status = 0 if np.isfinite(edm) and 0.0 <= edm < 1e-5 else 1
+        reported_edm = np.nan if eff_no_edm or eff_no_hessian or compute_postfit is False else edm
         logger.info(
             f"[minimize] done: method={scipy_method}, nit={getattr(res, 'nit', -1)}, "
             f"nfev={getattr(res, 'nfev', -1)}, nhev={getattr(res, 'nhev', -1)}, "
             f"fun={float(getattr(res, 'fun', float('nan'))):.6f}, ||g||={grad_norm:.3e}, "
-            f"edm={edm:.3e}, status={self.status}"
+            f"edm={reported_edm:.3e}, status={self.status}"
         )
         return res
 

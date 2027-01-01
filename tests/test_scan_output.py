@@ -127,6 +127,7 @@ def test_scan_external_covariance_coverage(monkeypatch, state):
         scan = result["scans"]["tilt"]
         np.testing.assert_allclose(scan["grid"], [-1.2, 0., 1.2], atol=1.e-14)
         assert scan["delta_2nll"][1] == 0.
+        assert np.isnan(scan["edms"]).all()
     else:
         with pytest.raises(ValueError, match="covariance"):
             cli.main(argv)
@@ -366,3 +367,57 @@ def test_unbinned_histogram_chi2_requires_postfit_covariance(tmp_path, monkeypat
     assert exc.value.code == 2
     assert "postfit covariance for histogram chi2" in capsys.readouterr().err
     assert not (tmp_path / "fitresults.hdf5").exists()
+
+
+@pytest.mark.parametrize("mode", ["truncated", "disabled", "ordinary", "reloaded", "prefit"])
+def test_stored_edm_availability(mode, tmp_path):
+    """A skipped convergence check must not be reported as an exact optimum."""
+    import hist
+    from rabbit.tensorwriter import TensorWriter
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    axis = hist.axis.Integer(0, 2, name="bin", flow=False)
+
+    def sample(values):
+        data = hist.Hist(axis, storage=hist.storage.Weight())
+        data.view().value[:] = data.view().variance[:] = values
+        return data
+
+    writer = TensorWriter()
+    writer.add_channel([axis], "obs")
+    writer.add_data(sample([205., 329.]), "obs")
+    writer.add_process(sample([50., 80.]), "sig", "obs", signal=True)
+    writer.add_process(sample([5., 9.]), "bg", "obs")
+    writer.add_norm_systematic("bkg", "bg", "obs", 1.15)
+    path = writer.write(tmp_path, "edm")
+    common = [str(path), "-t", "0", "--unblind", ".*", "--noBinByBinStat", "--noChi2"]
+    scan = ["--scan", "bkg", "--scanPoints", "3", "--scanRange", "0.5"]
+    source = tmp_path / "saved"
+    if mode == "reloaded":
+        assert cli.main([*common, "-o", str(source)]) == 0
+    args = {
+        "truncated": ["--noHessian", "--minimizerMaxiter", "1"],
+        "disabled": ["--noEDM", *scan],
+        "ordinary": scan,
+        "reloaded": ["--noFit", "--externalPostfit", str(source / "fitresults.hdf5"), *scan],
+        "prefit": ["--prefitOnly"],
+    }[mode]
+    dest = tmp_path / "result"
+    assert cli.main([*common, "-o", str(dest), *args]) == 0
+    with h5py.File(dest / "fitresults.hdf5") as saved:
+        result = io_tools.get_fitresult(saved)
+        if mode == "truncated":
+            assert result["status"] != 0
+        if mode == "ordinary":
+            assert 0. <= result["edmval"] < 1.e-5
+        else:
+            assert np.isnan(result["edmval"])
+        if "--scan" in args:
+            edms = np.asarray(result["scans"]["bkg"]["edms"])
+            assert edms.shape == (3,)
+            np.testing.assert_equal(edms[1], result["edmval"])
+            if mode == "disabled":
+                assert np.isnan(edms).all()
+            else:
+                assert np.isfinite(edms[[0, 2]]).all()

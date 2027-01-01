@@ -1181,6 +1181,10 @@ def _run_single_jax_dataset(
                 lcurve_out[k_t] = s_t
                 lcurve_out[k_l] = s_l
 
+        # An in-memory zero may be the default or the disabled-EDM sentinel.
+        # Report a distance only when this dataset actually evaluated it.
+        edm_disabled = args.noEDM or args.noHessian
+        edm_evaluated = plan.run_minimize or plan.recompute_cov
         if plan.run_minimize:
             method = args.minimizerMethod
             if method in ("tf-trust-exact", "tf-trust-ncg", "tf-trust-krylov"):
@@ -1208,9 +1212,10 @@ def _run_single_jax_dataset(
             fitter.compute_postfit_covariances(
                 cov_mode=plan.effective_cov_mode.value, keep_external_cov=True
             )
+            edm_evaluated = True
 
         nll_red = float(fitter.reduced_nll())
-        edm = float(getattr(fitter, "edmval", 0.0))
+        edm = float(fitter.edmval) if edm_evaluated and not edm_disabled else np.nan
         status = int(getattr(fitter, "status", 0))
         cov_raw = np.asarray(
             getattr(fitter, "cov", np.zeros((npar, npar), dtype=np.float64)),
@@ -1549,6 +1554,12 @@ def _run_single_jax_dataset(
                 scans_out[t] = fitter.nll_scan_result(
                     t, n_points=int(args.scanPoints), scan_range=float(args.scanRange)
                 )
+                edms = scans_out[t]["edms"]
+                if edm_disabled:
+                    edms.fill(np.nan)
+                else:
+                    # A reload can skip the central fit but run all off-centre fits.
+                    edms[edms.size // 2] = edm
             out["scans"] = scans_out
 
         return out
