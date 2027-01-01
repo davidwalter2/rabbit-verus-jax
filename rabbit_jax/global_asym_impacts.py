@@ -57,14 +57,17 @@ def _sources(fit, include, exclude):
     return indices, labels, members
 
 
+def _skip_postfit_distance(fit):
+    return getattr(fit.options, "noHessian", False) or getattr(fit.options, "noEDM", False)
+
+
 def _converged(fit):
     """Resolve inconclusive optimizer stops using the nominal EDM criterion."""
     if not np.isfinite(fit.x).all():
         return False
     if fit.status == 0:
         return np.isfinite(getattr(fit.minimizer_result, "fun", 0.))
-    if (fit.constraints or getattr(fit.options, "noHessian", False)
-            or getattr(fit.options, "noEDM", False)):
+    if fit.constraints or _skip_postfit_distance(fit):
         return False
     # Near a high-statistics minimum even a tiny displacement can give
     # a large gradient. Solve for that displacement with a single RHS,
@@ -111,7 +114,12 @@ def refit(fit, *, include=None, exclude=None, sigma=1., linear_warmstart=False):
                 # A fixed source can move its penalty, never its fitted value.
                 fit.x += np.where(fit.frozen_mask, 0., sign * sigma * start)
                 try:
-                    fit.minimize(mcstat_warm_start=False, compute_postfit=False)
+                    if not fit.constraints and _skip_postfit_distance(fit):
+                        # Allow the bounded stationarity check on precision-limited
+                        # stops. Neither the covariance nor the EDM is exported.
+                        fit.minimize(mcstat_warm_start=False, no_hessian=True)
+                    else:
+                        fit.minimize(mcstat_warm_start=False, compute_postfit=False)
                     if not _converged(fit):
                         raise RuntimeError(f"unsuccessful fit (status={fit.status})")
                 except Exception as exc:

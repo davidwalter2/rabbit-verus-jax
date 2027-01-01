@@ -232,7 +232,11 @@ curvature or a bounded number of Hessian-vector products. With
 `--noEDM` and a covariance calculation it can reuse the distance already
 computed there. The fallback requires a finite, nonnegative EDM below
 0.00001. It keeps the reported EDM unavailable and respects an explicit
-iteration limit.
+iteration limit. Unconstrained asymmetric impact refits under
+`--noHessian` or `--noEDM` use the same bounded check on a precision
+stop. A failed refit still gives a warning and a NaN shift. The iterative
+check can be inconclusive on ill-conditioned models. If the nominal
+fit reports a failed solve, refit with the postfit Hessian enabled.
 
 When `--noFit` recalculates the EDM, it checks the distance to the
 minimum in the local quadratic approximation. For ordinary fits with

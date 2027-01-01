@@ -102,7 +102,7 @@ def test_failed_significance_profile_restores_nominal_state(monkeypatch):
         fit.significance("sig")
 
 
-def test_matrix_free_stationarity():
+def test_matrix_free_stationarity(monkeypatch, caplog):
     from types import SimpleNamespace
     from rabbit_jax.saturated_projection import _stationary
 
@@ -131,6 +131,15 @@ def test_matrix_free_stationarity():
     for bad in (np.nan, 0., -1.):
         weights[0] = bad
         assert not _stationary(fit, None)
+    assert "invalid curvature" in caplog.text
+    weights[0] = 1.
+    monkeypatch.setattr("scipy.sparse.linalg.cg",
+                        lambda op, g, **kw: (np.zeros_like(g), kw["maxiter"]))
+    assert not _stationary(fit, None)
+    assert "CG status 320" in caplog.text
+    monkeypatch.setattr("scipy.sparse.linalg.cg", lambda op, g, **kw: (np.zeros_like(g), 0))
+    assert not _stationary(fit, None)
+    assert "failed the residual test" in caplog.text
 
 
 def test_precision_limited_conditional_refit(monkeypatch):

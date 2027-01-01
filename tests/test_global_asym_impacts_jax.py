@@ -125,8 +125,11 @@ def test_cli(tmp_path, linear):
                                [-.35, .35], atol=1.e-6)
 
 
-@pytest.mark.parametrize("events", [1.e4, 1.e6])
-def test_default_tolerances_at_high_statistics(events):
+@pytest.mark.parametrize("events, no_hessian, no_edm", [
+    (1.e4, False, False), (1.e6, False, False),
+    (1.e6, True, False), (1.e6, False, True), (1.e6, True, True),
+])
+def test_default_tolerances_at_high_statistics(events, no_hessian, no_edm, monkeypatch):
     from rabbit.inputdata import FitInputData
     rng = np.random.default_rng(141)
     n, p = 35, 10
@@ -140,7 +143,14 @@ def test_default_tolerances_at_high_statistics(events):
         return JaxFitter(card, Mu(card, allowNegativeParam=True),
                          _default_options(allowNegativeParam=True))
     fit = fitter()
+    fit.options.noHessian = no_hessian
+    fit.options.noEDM = no_edm
     fit.minimize()
+    assert fit.status == 0
+    if no_hessian or no_edm:
+        # The impact calculation must not request a fresh dense postfit Hessian.
+        monkeypatch.setattr(fit, "_postfit_bread",
+                            lambda *args, **kwargs: pytest.fail("dense postfit curvature"))
     nominal_x = fit.x.copy()
     labels, shifts, groups, grouped = fit.global_asym_impacts_parms()
     assert len(labels) == p and len(groups) == 2
@@ -176,3 +186,29 @@ def test_refit_edm_distinguishes_bad_displacements(monkeypatch):
     fit.options.noHessian = True
     _, shifts, _, _ = fit.global_asym_impacts_parms(include="tilt")
     assert np.isnan(shifts).all()
+
+
+@pytest.mark.parametrize("flag", ["noHessian", "noEDM"])
+def test_impact_stop_with_no_postfit_distance(flag, monkeypatch):
+    """Distinguish an unchecked stop from an explicit iteration cap."""
+    from types import SimpleNamespace
+
+    fit = model()
+    setattr(fit.options, flag, True)
+    x, x0 = fit.x.copy(), fit.x0.copy()
+    result = SimpleNamespace(success=False, fun=1., jac=np.full(fit.npar, .01), nit=1,
+                             hess=np.eye(fit.npar))
+    monkeypatch.setattr(fit, "_minimize_unconstrained_leg", lambda *args, **kwargs: result)
+
+    def gradient():
+        # A small distance on the down shift, a large one on the up shift.
+        return 1., np.full(fit.npar, 1.e-4 if fit.x0[1] < x0[1] else 1.)
+
+    monkeypatch.setattr(fit, "loss_val_grad", gradient)
+    _, shifts, _, _ = fit.global_asym_impacts_parms(include="tilt")
+    assert np.isfinite(shifts[0, 0]).all() and np.isnan(shifts[0, 1]).all()
+    fit.options.minimizerMaxiter = 1
+    _, shifts, _, _ = fit.global_asym_impacts_parms(include="tilt")
+    assert np.isnan(shifts).all()
+    np.testing.assert_array_equal(fit.x, x)
+    np.testing.assert_array_equal(fit.x0, x0)

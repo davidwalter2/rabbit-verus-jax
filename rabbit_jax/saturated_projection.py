@@ -213,10 +213,14 @@ def _stationary(fit, block, spectral=None):
             step, failed = cg(operator, gradient, maxiter=min(512, max(64, 2 * len(active))),
                               atol=0., rtol=1.e-7)
             if failed or not np.isfinite(step).all():
+                logger.warning("Matrix-free stationarity check failed (CG status %s). "
+                               "Retry with the postfit Hessian enabled.", failed)
                 return False
             if np.linalg.norm(apply(step) - gradient) > 1.e-6 * np.linalg.norm(gradient):
+                logger.warning("Matrix-free stationarity check failed the residual test.")
                 return False
         except np.linalg.LinAlgError:
+            logger.warning("Matrix-free stationarity check found invalid curvature.")
             return False
     else:
         block = np.asarray(block)
