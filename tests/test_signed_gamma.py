@@ -147,3 +147,24 @@ def test_nonnegative_and_mixed_batches_match_known_profile():
         )
         np.testing.assert_allclose(actual, rate, rtol=5.e-13)
         np.testing.assert_allclose(profiled, beta, rtol=5.e-13)
+
+
+def test_empty_bin_with_only_negative_yield_identifies_failed_profile():
+    from rabbit_jax.fitter import CurvatureError
+
+    # The signal has a positive centre and nonzero variance. At mu=-1
+    # the fixed background in bin 0 still permits a finite profile.
+    fit = model([[1., 3.], [1., 0.], [0., 4.]], [[1., 0.], [1., 0.], [0., 1.]])
+    fit.x[0] = -1.
+    values = np.asarray(fit.expected_yield())
+    np.testing.assert_array_equal(np.isfinite(values), [True, False, True])
+    with pytest.raises(CurvatureError, match=r"full gamma Poisson prediction in observed bin\(s\) 1 \(zero-based\)"):
+        fit.compute_postfit_covariances()
+    assert fit.status == 1
+
+
+def test_zero_centre_allows_empty_negative_process():
+    norm = jnp.array([[-7.]])
+    beta = signed_gamma.profile(jnp.ones_like(norm), jnp.zeros_like(norm), norm,
+                                jnp.array([0.]), jnp.zeros_like(norm, dtype=bool))
+    np.testing.assert_array_equal(beta, [[0.]])

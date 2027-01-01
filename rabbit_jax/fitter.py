@@ -3597,7 +3597,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             b_act = 0.5 * (bread[np.ix_(active, active)] + bread[np.ix_(active, active)].T)
             if not np.isfinite(b_act).all() or not np.isfinite(g[active]).all():
                 self.status = 1
-                raise CurvatureError("Non-finite postfit gradient or curvature on floating parameters")
+                raise CurvatureError(self._nonfinite_postfit_message())
             if on_gpu and active.size >= 256:
                 if self._jit_cho_inv is None:
                     @jax.jit
@@ -3699,6 +3699,24 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             np.diag(cov_rep) - np.diag(cov_curv) if (plan.debias_active or plan.use_sandwich_cov) else None
         )
         return edm, bread, cov_curv, cov_rep
+
+    def _nonfinite_postfit_message(self) -> str:
+        message = "Non-finite postfit gradient or curvature on floating parameters"
+        bb = self.bbstat
+        if (bb.enabled and not (self.chisqFit or self.covarianceFit)
+                and bb.binByBinStatType == "gamma" and bb.binByBinStatMode == "full"):
+            # Only re-evaluate on an existing failure. Report indices, never
+            # blinded parameters, event counts or predicted yields.
+            try:
+                bad = np.flatnonzero(~np.isfinite(np.asarray(self.expected_yield(profile=True))))
+            except Exception:
+                return message
+            if bad.size:
+                shown = ", ".join(map(str, bad[:8]))
+                more = ", ..." if bad.size > 8 else ""
+                message += (f". Non-finite full gamma Poisson prediction in observed bin(s) "
+                            f"{shown}{more} (zero-based). Check signed process yields and MC variances.")
+        return message
 
     def _compute_cov_and_edm(self) -> tuple[float, np.ndarray]:
         edm, _, _, cov_rep = self.compute_postfit_covariances()

@@ -44,6 +44,13 @@ To keep the CUDA driver from initializing other GPUs on shared nodes, set
 `with rabbit_jax.response_shards.placement(options):` around input and model
 construction, fitting, and diagnostics when selecting a device subset.
 
+For Poisson fits with full gamma bin-by-bin statistics, every observed bin
+needs a nonnegative total rate, even when its count is zero. For example,
+if only negative yields contribute and their gamma centres require positive
+weights, no finite profile exists. The profile returns NaN. On a non-finite
+postfit curvature failure the fitter reports the first affected full-sample
+bin indices in the flattened observed array, starting at zero.
+
 With `--mcStatDebias kfold` the reader stores dense fold responses and
 sparse fold differences of
 4 GiB or more in lossless host blocks by default. It reads the HDF5 dataset
