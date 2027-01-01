@@ -239,7 +239,10 @@ stop. A failed refit still gives a warning and a NaN shift.
 For a precision stop without optimizer curvature, including a conditional
 significance fit, the check evaluates the observed curvature for up to
 1,024 floating parameters. From 256 parameters it batches the
-Hessian-vector products where the model supports it. The temporary block occupies
+Hessian-vector products for supported built-in models. The check uses
+one direction at a time for external parameter models, including those
+inside composite models, so callbacks need no batching rule for the
+check. The temporary block occupies
 at most 8 MiB, plus work space for the products and eigensolver. This
 check does not compute a covariance. Above 1,024 floating parameters it
 tries up to 512 conjugate-gradient iterations. If that limit is reached

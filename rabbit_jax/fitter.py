@@ -105,6 +105,7 @@ from .mcstat import (
 )
 from . import preconditioning
 from .param_models import (
+    BASELINE_MODELS,
     CompositeParamModel,
     JaxParamModel,
     SaturatedProjectModel,
@@ -113,6 +114,17 @@ from .param_models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Restrict the optional vmap to the built-in graph. Dotted plugins,
+# including subclasses and children of a composite, may implement
+# second derivatives with callbacks supporting one direction only.
+_BATCHED_MODELS = frozenset((*BASELINE_MODELS.values(), SaturatedProjectModel))
+
+
+def _can_batch_stationarity(model: JaxParamModel) -> bool:
+    if type(model) is CompositeParamModel:
+        return all(_can_batch_stationarity(child) for child in model.param_models)
+    return type(model) in _BATCHED_MODELS
 
 
 _CARD_VARIANCE = object()
@@ -3344,7 +3356,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Batch observed HVPs at the current point without computing a covariance."""
         # External callbacks can support a single direction but not vmap.
         if (self.external_terms or self.unbinned_terms or self._regularizers
-                or self.regularizer is not None):
+                or self.regularizer is not None or not _can_batch_stationarity(self.param_model)):
             return None
         xv = jnp.asarray(self.x, dtype=self.dtype)
         ordinary = self._mcstat_debias_suspended

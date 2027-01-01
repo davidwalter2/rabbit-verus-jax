@@ -450,3 +450,95 @@ def test_stationarity_with_directional_regularizer():
         assert _stationary(fit, None)
         fit.x[1] = .1
         assert not _stationary(fit, None)
+
+
+@pytest.mark.parametrize("composite", [False, True])
+def test_stationarity_with_external_parameter_model(tmp_path, monkeypatch, composite):
+    """Exercise an external second derivative defined only for one direction."""
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import h5py
+    import jax
+
+    from rabbit import io_tools
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from rabbit_jax.param_models import CompositeParamModel, Ones
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    @jax.custom_jvp
+    def slope(p):
+        return p
+
+    @slope.defjvp
+    def slope_jvp(primals, tangents):
+        p, = primals
+        v, = tangents
+        return p, jax.pure_callback(np.copy, jax.ShapeDtypeStruct(v.shape, v.dtype), v)
+
+    @jax.custom_jvp
+    def rate(p):
+        return .5 * (1. + p*p)
+
+    @rate.defjvp
+    def rate_jvp(primals, tangents):
+        p, = primals
+        v, = tangents
+        return rate(p), slope(p)*v
+
+    class ExternalRate(Mu):
+        @classmethod
+        def parse_args(cls, indata, **kwargs):
+            model = cls(indata, **kwargs)
+            model.is_linear = False
+            if composite:
+                return CompositeParamModel([Ones(indata), CompositeParamModel([model])])
+            return model
+
+        def compute(self, param, full=False):
+            return super().compute(rate(param), full)
+
+    plugin = ModuleType("stationarity_plugin")
+    plugin.ExternalRate = ExternalRate
+    monkeypatch.setitem(sys.modules, plugin.__name__, plugin)
+    writer = TensorWriter()
+    writer.add_channel([SimpleAxis(name="bin", size=1)], "obs")
+    writer.add_process(np.array([100.]), "sig", "obs", signal=True)
+    for i in range(255):
+        writer.add_systematic(np.array([100.01]), f"s{i:03d}", "sig", "obs")
+    writer.add_data(np.array([100.]), "obs")
+    card = str(writer.write(tmp_path))
+
+    # Control only the optimizer stop. Use the real score, products and
+    # distance check on both sides of the convergence threshold.
+    def stopped(self, *args, **kwargs):
+        assert self.npar == 256
+        self.x[0] = point
+        value, gradient = self.loss_val_grad()
+        assert np.linalg.norm(gradient) > 1.e-6
+        assert np.isfinite(self.loss_hessp(np.ones(self.npar))).all()
+        return SimpleNamespace(success=False, fun=value, jac=gradient, nit=1, x=self.x.copy())
+
+    monkeypatch.setattr(JaxFitter, "_minimize_unconstrained_leg", stopped)
+    cli = _load_rabbit_fit_module()
+    for point, expected in [(1.000001, 0), (1.1, 1)]:
+        target = tmp_path / str(expected)
+        assert cli.main([card, "-t", "0", "--unblind", ".*", "-o", str(target),
+                         "--paramModel", "stationarity_plugin.ExternalRate",
+                         "--allowNegativeParam", "--minimizerMethod", "trust-krylov",
+                         "--noBinByBinStat", "--noDirectHessian", "--noHessian", "--noChi2"]) == 0
+        with h5py.File(target / "fitresults.hdf5") as h:
+            result = io_tools.get_fitresult(h)
+            assert result["status"] == expected
+            assert result["covstatus"] == 0
+            assert "cov" not in result
+
+
+def test_builtin_composite_keeps_batched_stationarity():
+    from rabbit_jax.fitter import _can_batch_stationarity
+    from rabbit_jax.param_models import CompositeParamModel, Ones
+
+    data = _card(2)
+    assert _can_batch_stationarity(
+        CompositeParamModel([CompositeParamModel([Mu(data)]), Ones(data)]))
