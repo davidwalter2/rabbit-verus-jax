@@ -216,7 +216,12 @@ class ObservableUncertaintyMixin:
         # An explicit matrix in the Gaussian impact API overrides the response.
         if cov is not None:
             return np.asarray(cov, dtype=np.float64)
-        if self.mcstat_debias_active and not self._mcstat_debias_suspended:
+        # Ordinary sandwich fits also report a spread distinct from
+        # the derivative of the fitted point. A constrained fit instead
+        # supplies its held covariance as the response.
+        if (not self.constraints and not self._mcstat_debias_suspended
+                and (self.mcstat_debias_active or self.covMode == "sandwich"
+                     or self.cov_curv is not None)):
             return self._parameter_response(None, "Gaussian impact calculation")
         return self.cov
 
@@ -236,11 +241,11 @@ class ObservableUncertaintyMixin:
                 np.zeros((0, len(group_labels)), dtype=np.float64),
             )
 
+        # Recover a saved fit's curvature before allocating the VJP tape.
+        response = self._gaussian_impact_response(cov)
         x_j = jnp.asarray(self.x, dtype=self.dtype)
         nobs_j, _, varnobs_j, x0_j, beta0_j, mt = self._current_args()
         vjp_grad = self._build_grad_vars_vjp(x_j, nobs_j, varnobs_j, x0_j, beta0_j, mt)
-
-        response = self._gaussian_impact_response(cov)
         u_mat = jnp.asarray(-response[targets, :], dtype=self.dtype)
         dxdx0_j, dxdnobs_j, dxdbeta0_j = jax.vmap(vjp_grad)(u_mat)
         dxdx0 = np.asarray(dxdx0_j, dtype=np.float64)
@@ -405,6 +410,10 @@ class ObservableUncertaintyMixin:
             )
 
         cov_use = np.asarray(self.cov if cov is None else cov, dtype=np.float64)
+        if compute_gaussian_global_impacts:
+            _gaussian_response = self._gaussian_impact_response(
+                cov if _gaussian_response is None else _gaussian_response
+            )
         mcstat_impacts = bool(
             compute_global_impacts
             and getattr(self, "mcstat_debias_active", False)
@@ -695,9 +704,7 @@ class ObservableUncertaintyMixin:
                 profile=profile,
                 full=full,
                 need_observables=need_observables,
-                cov_use=self._gaussian_impact_response(
-                    cov if _gaussian_response is None else _gaussian_response
-                ),
+                cov_use=_gaussian_response,
                 chunk_size=cs,
             )
             impacts_gauss = imp_g_flat.reshape((*exp_shape, npar))

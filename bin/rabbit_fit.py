@@ -1153,7 +1153,8 @@ def _run_single_jax_dataset(
         # A saved sandwich covariance contains no inverse curvature. If
         # needed, recover it once for the parameter and histogram outputs.
         gaussian_response = None
-        if (plan.debias_active and not args.prefitOnly and fitter.external_cov_loaded
+        if ((plan.debias_active or plan.use_sandwich_cov)
+                and not args.prefitOnly and fitter.external_cov_loaded
                 and fitter.cov_curv is None and (args.gaussianGlobalImpacts or
                 (args.saveHists and mappings and args.computeHistGaussianImpacts))):
             gaussian_response = fitter._gaussian_impact_response()

@@ -797,3 +797,59 @@ def test_saved_frozen_parameter_cannot_be_released_without_refit(tmp_path, monke
     refit = run(False, ["--externalPostfit", str(path)])
     assert refit["covstatus"] == 3 and refit["cov"][1, 1] > 0.
     assert np.isfinite(refit["mappings"]["bins"]["chi2"])
+
+
+@pytest.mark.parametrize("debias", ["none", "continuousM"])
+def test_sandwich_impact_response(tmp_path, debias):
+    """The covariance of a misspecified fit differs from its sensitivity."""
+    import h5py
+    from tests.test_loo_parity import _card
+
+    card = _card(4)
+
+    if debias == "continuousM":
+        card.external_terms = [dict(name="mcstat", params=["tilt"], grad_values=None,
+                                    hess_dense=np.array([[-.02]]), hess_sparse=None,
+                                    const=0., lognorm=0., mcstat_variance="bare")]
+
+    def make_fit():
+        fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
+            covMode="sandwich" if debias == "none" else "observed",
+            mcStatDebias=debias, mcStatDebiasCov="sandwich",
+            allowNegativeParam=True, noBinByBinStat=True,
+        ))
+        fit.set_nobs(card.data_obs)
+        return fit
+
+    fit = make_fit()
+    fit.minimize(method="trust-exact")
+    assert fit.status == 0 and fit.mcstat_debias_active == (debias != "none")
+    a, c = fit.cov_curv.copy(), fit.cov.copy()
+    # The tilt has a unit Gaussian prior. Moving its centre shifts
+    # the score by -e_1 and moves the optimum by A e_1.
+    np.testing.assert_array_equal(fit.cw_np, [0., 1.])
+    assert not np.isclose(a[0, 1], c[0, 1])
+    shift, step = a[:, 1], 1.e-5
+    delta = (fit.expected_yield(fit.x + step * shift)
+             - fit.expected_yield(fit.x - step * shift)) / (2 * step)
+    path = tmp_path / "sandwich.h5"
+    with h5py.File(path, "w") as h:
+        h["parms"] = np.asarray(fit.parms, dtype="S")
+        h["x"] = fit.x
+        h["cov"] = c
+    restored = make_fit()
+    restored.load_fitresult(path)
+    assert restored.cov_curv is None
+    for f in (fit, restored):
+        params = f.gaussian_global_impacts_parms()[0]
+        np.testing.assert_allclose(params[0, 1], shift[0], rtol=1.e-10)
+        fun = _Identity().compute_flat
+        hists = f.expected_with_variance(fun, profile=True, compute_cov=True,
+                                         compute_gaussian_global_impacts=True)
+        np.testing.assert_allclose(hists[-2][:, 1], delta, rtol=1.e-7, atol=1.e-8)
+        unchanged = f.expected_with_variance(fun, profile=True, compute_cov=True)
+        np.testing.assert_array_equal(hists[2], unchanged[2])
+        np.testing.assert_array_equal(f.cov, c)
+        manual = f.gaussian_global_impacts_parms(cov=c)[0]
+        np.testing.assert_allclose(manual[0, 1], c[0, 1], rtol=1.e-10)
+    assert restored.cov_curv is None

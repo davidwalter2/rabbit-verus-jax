@@ -89,7 +89,8 @@ leave Hessians enabled to recover the split into data and bin-by-bin
 contributions, including the extra MC-stat term for de-biased fits. This works with or without a scan.
 Use `--noChi2` to omit these tests.
 
-For de-biased fits, `--gaussianGlobalImpacts` and
+For de-biased fits and ordinary fits with `--covMode sandwich`,
+`--gaussianGlobalImpacts` and
 `--computeHistGaussianImpacts` also use inverse curvature to propagate
 the input shifts. The reported sandwich covariance still sets parameter
 uncertainties. The Gaussian impact groups describe individual input
