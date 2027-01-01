@@ -165,3 +165,79 @@ def test_constrained_checkpoints(tmp_path, monkeypatch, iterations):
     with fit._profile_state():
         fit.minimize()
     assert len(written) == count
+
+
+@pytest.mark.parametrize("sign", [1., -1.])
+def test_almost_parallel_multipliers(sign):
+    # Rounded inputs from two rotated linear bounds. The 80-digit
+    # least-squares solution has two positive lower-bound multipliers.
+    a = np.array([
+        [-.029351721215006288, -.22988886842488485, -.3224730511369924,
+         .5276157259793257, -.6771299799132007, -.09475310799182367, -.3105466155899763],
+        [-.029351720620000597, -.22988886895795935, -.32247305138097254,
+         .5276157261480615, -.6771299797166842, -.09475310808010098, -.3105466151131219],
+    ])
+    g = np.array([-293517.2415017835, -2298888.9141377173, -3224730.833842975,
+                  5276157.787408983, -6771300.476261987, -947531.1746713448,
+                  -3105466.4664463783])
+    lo, hi = ([0., 0.], [np.inf, np.inf]) if sign > 0 else ([-np.inf, -np.inf], [0., 0.])
+    fit = face_held_covariance(g, np.eye(g.size), np.zeros(2), sign * a, lower=lo, upper=hi)
+    faces = fit["active"]
+    assert len(faces) == 2
+    assert all(sign * f["multiplier"] > 0. and f["weakly_binding"] for f in faces)
+    assert fit["edm_tangent"] < 1.e-16
+    assert np.trace(fit["cov_held"]) == pytest.approx(5.)
+    assert faces[0]["release_dnll"] == pytest.approx(5.0000002254e-5, abs=1.e-12)
+    assert 0. <= faces[1]["release_dnll"] < 1.e-16
+
+    # Preserve the sign test when the smaller multiplier really is negative.
+    wrong = a.T @ np.array([1.e7, -100.])
+    fit = face_held_covariance(wrong, np.eye(g.size), np.zeros(2), sign * a, lower=lo, upper=hi)
+    assert len(fit["active"]) == 1
+
+
+@pytest.mark.parametrize("eps", [0., 1.e-9, 1.e-6, 1.e-3])
+def test_release_nearly_parallel_faces(eps):
+    # With a unit quadratic and one bound still held, the gain is half
+    # the squared length of the score orthogonal to that bound.
+    a = np.array([[1., 0., 0.], [1., eps, 0.]])
+    mu = np.array([9.e5, 1.1e6])
+    g = a.T @ mu + [0., 0., .25]
+    fit = face_held_covariance(g, np.eye(3), np.zeros(2), a,
+                               lower=[0., 0.], upper=[np.inf, np.inf])
+    expected = .5 * eps**2 * mu**2 / [1. + eps**2, 1.]
+    np.testing.assert_allclose([f["release_dnll"] for f in fit["active"]], expected,
+                               rtol=1.e-12, atol=1.e-16)
+    assert [f["weakly_binding"] for f in fit["active"]] == list(expected < .5)
+    assert fit["edm_tangent"] == pytest.approx(.5 * .25**2)
+
+
+def test_releasing_redundant_bound():
+    a = np.array([[1., 2., 3.], [2., 4., 6.]])
+    fit = face_held_covariance(a.sum(axis=0), np.eye(3), np.zeros(2), a,
+                               lower=[0., 0.], upper=[np.inf, np.inf])
+    assert [f["release_dnll"] for f in fit["active"]] == [0., 0.]
+    assert fit["release_dnll_joint"] == pytest.approx(.5 * (9. * 14.))
+
+
+def test_close_faces_with_nonuniform_curvature():
+    # Exact binary inputs. The common tangent is independent of eps.
+    eps = 2.**-26
+    a = np.array([1., 2., 3.])
+    v = np.array([-1., 1., 0.])
+    tangent = np.array([-1., -1., 1.])
+    rows = np.stack((a, a + eps * v))
+    mu = np.array([2.**20, 2.**17])
+    d = np.array([1., 3., 7.])
+    g = rows.T @ mu
+    fit = face_held_covariance(g, np.diag(d), np.zeros(2), rows,
+                               lower=[0., 0.], upper=[np.inf, np.inf])
+    expected = np.outer(tangent, tangent) / (tangent @ (d * tangent))
+    np.testing.assert_allclose(fit["cov_held"], expected, rtol=1.e-10, atol=1.e-13)
+    # Gram determinant in the inverse-Hessian metric, evaluated before
+    # multiplying by eps squared to avoid subtracting near-equal terms.
+    gram = (a @ (a/d)) * (v @ (v/d)) - (a @ (v/d))**2
+    remaining = np.sum(rows[::-1]**2 / d, axis=1)
+    gain = .5 * mu**2 * eps**2 * gram / remaining
+    np.testing.assert_allclose([f["release_dnll"] for f in fit["active"]], gain,
+                               rtol=1.e-9, atol=1.e-14)

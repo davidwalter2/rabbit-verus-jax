@@ -1004,7 +1004,15 @@ def face_tangent_basis(A: np.ndarray) -> np.ndarray:
                     changed = True
     idx = np.flatnonzero(free)
     if rows.any():
-        Zf = scipy.linalg.null_space(A[np.ix_(rows, idx)])
+        faces = A[np.ix_(rows, idx)]
+        left, sv, vh = scipy.linalg.svd(faces)
+        rank = int(np.sum(sv > np.finfo(float).eps * max(faces.shape) * sv[0]))
+        Zf = vh[rank:].T
+        if rank > 1 and sv[rank - 1] < np.cbrt(np.finfo(float).eps) * sv[0]:
+            # Form well scaled linear combinations of the original rows
+            # with extended accumulation before computing the null space.
+            basis = np.matmul(left[:, :rank].T, faces, dtype=np.longdouble)
+            Zf = scipy.linalg.null_space(np.asarray(basis / sv[:rank, None], dtype=float))
     else:
         Zf = np.eye(len(idx), dtype=np.float64)
     Z = np.zeros((n, Zf.shape[1]), dtype=np.float64)
@@ -1117,7 +1125,14 @@ def active_faces(
     active = np.flatnonzero((near_lo | near_up) & live)
     mu = np.zeros(0, dtype=np.float64)
     while len(active):
-        mu = np.linalg.lstsq(J[np.ix_(active, F)].T, g[F], rcond=None)[0]
+        normals = J[np.ix_(active, F)].T
+        mu, _, rank, sv = np.linalg.lstsq(normals, g[F], rcond=None)
+        if rank == len(active) and sv[-1] < np.sqrt(np.finfo(float).eps) * sv[0]:
+            # A large normal force on an almost parallel neighbour can
+            # corrupt the sign of a small multiplier. Refine the original
+            # least-squares solution before applying the same sign test.
+            residual = g[F] - np.matmul(normals, mu, dtype=np.longdouble)
+            mu += np.linalg.lstsq(normals, residual.astype(float), rcond=None)[0]
         wrong = ((side[active] == 1) & (mu < 0)) | ((side[active] == -1) & (mu > 0))
         if not wrong.any():
             break
@@ -1273,7 +1288,7 @@ def face_held_covariance(
     # At a constrained minimum the normal force can dwarf the tangent
     # score. Subtract the fitted normal force before projecting so the
     # roundoff in Z.T @ A.T is not amplified by the multipliers.
-    r = Z.T @ (gF - A.T @ mu)
+    r = Z.T @ np.asarray(gF - np.matmul(A.T, mu, dtype=np.longdouble), dtype=float)
     edm_tangent = _edm_quad(r, T)
 
     # Bordered Schur update for per-face release_dnll
@@ -1281,17 +1296,26 @@ def face_held_covariance(
     for k in range(len(active)):
         a = A[k].copy()
         others = np.delete(A, k, axis=0)
+        score = gF
         if len(others):
-            Q = scipy.linalg.orth(others.T)
-            a = a - Q @ (Q.T @ a)
+            # Keep the same SVD rank as orth(others.T), and use the
+            # right singular vectors to subtract large normal forces
+            # in the original coordinates before projecting the score.
+            Q, sv, Vh = scipy.linalg.svd(others.T, full_matrices=False)
+            rank = int(np.sum(sv > np.finfo(float).eps * max(others.shape) * sv[0]))
+            Q = Q[:, :rank]
+            a -= Q @ (Q.T @ a)
+            a -= Q @ (Q.T @ a)
+            coeff = Vh[:rank].T @ ((Q.T @ gF) / sv[:rank])
+            score = np.asarray(gF - np.matmul(others.T, coeff, dtype=np.longdouble), dtype=float)
         anorm = np.linalg.norm(a)
-        if anorm <= 0.0:
+        if anorm <= np.finfo(float).eps * max(A.shape) * np.linalg.norm(A[k]):
             gains.append(0.0)
             continue
         z = a / anorm
         u = Z.T @ (WF @ z)
         s = float(_vk.schur_face_release_curvature(_vk_f64(z), _vk_f64(WF), _vk_f64(u), _vk_f64(T)))
-        q = float(z @ gF - u @ T @ r)
+        q = float(z @ score - u @ T @ r)
         gains.append(float(_vk.quad_ratio_half(_vk_f64(q), _vk_f64(s))) if s > 0 else np.inf)
 
     Wi = _chol_inv(WF)

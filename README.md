@@ -357,6 +357,14 @@ Removing the normal force before projection avoids cancellation when
 the constraint multipliers are large. This applies to a one-pass fit
 and to covariance recovery from saved parameters.
 
+For nearly parallel bounds, the fitter refines ill-conditioned
+multiplier estimates before testing their signs. Each `release_dnll`
+estimates how much the local quadratic loss can fall when one bound
+is removed while the others remain held. The fitter rescales independent
+combinations of nearly parallel rows to evaluate the covariance along
+their intersection. A redundant bound has zero
+individual gain even when releasing all the bounds has a large effect.
+
 For expensive external callbacks under constrained `trust-constr` fits, you can skip the final dense Hessian and post-fit covariance during minimization with `--noHessian --noEDM` (checking convergence directly from `minimizer_status` / `minimizer_result` in `fitresults.hdf5`), then run a second pass with `--externalPostfit <pass1.hdf5> --noFit` to compute post-fit uncertainties.
 
 ---
