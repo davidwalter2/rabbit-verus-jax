@@ -254,6 +254,13 @@ in memory, retry with `--minimizerMethod trust-exact` and omit
 environment. This selects the SciPy optimizer that returns its final
 curvature in the fit coordinates.
 
+Before using `--noFit --externalPostfit` with hard constraints, the
+fitter checks the saved point against the current bounds, including
+when a saved covariance is present. A zero gradient alone cannot
+certify feasibility. If the point violates a bound, omit `--noFit` to
+start a new fit there. `--constraintActiveTol` controls covariance
+classification only and cannot waive this check.
+
 When `--noFit` recalculates the EDM, it checks the distance to the
 minimum in the local quadratic approximation. For ordinary fits with
 score projection the limit is 0.01 standard deviations. For fits using

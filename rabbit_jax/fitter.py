@@ -63,6 +63,7 @@ from .hybrid_logk import (
 from .constraints import (
     CompositeConstraint,
     Constraint,
+    _constraint_violation,
     face_held_covariance,
     face_held_impacts,
     solve_trust_constr,
@@ -3691,6 +3692,33 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             value, g, bread = self.loss_val_grad_hess()
             meat_mode = "observed"
         return value, g, bread, meat_mode
+
+    def _check_saved_constraint_point(self) -> None:
+        """An unconstrained minimum may violate the current hard bounds."""
+        if not self.constraints:
+            return
+        comp = CompositeConstraint(self.constraints)
+        comp.set_layout([p.decode("utf-8") if isinstance(p, bytes) else str(p)
+                         for p in self.parms])
+
+        def values(x):
+            return comp.values(self._to_physical_x(x))
+
+        point = jnp.asarray(self.x, dtype=jnp.float64)
+        current = np.asarray(values(point), dtype=np.float64)
+        if not np.isfinite(current).all():
+            raise ValueError("Saved point has non-finite hard constraint values. Refit without --noFit.")
+        violation = _constraint_violation(current, comp.lower, comp.upper)
+        if not np.all(violation == 0.):
+            # Test outside points in the original coordinates. Never let
+            # the activity tolerance waive a violation, or use the scale
+            # of an unrelated bound at the other end of the interval.
+            jac = np.asarray(jax.jacrev(values)(point))[:, ~self.frozen_mask]
+            slope = np.max(np.abs(jac), axis=1, initial=0.)
+            boundary = np.clip(current, comp.lower, comp.upper)
+            tol = 1.e-8*slope + 1.e-12*np.maximum(np.abs(current), np.abs(boundary))
+            if not np.all(np.isfinite(tol) & (violation <= tol)):
+                raise ValueError("Saved point violates a hard constraint. Refit without --noFit.")
 
     def _constraint_active_tol(self) -> Optional[float]:
         tol = getattr(self.options, "constraintActiveTol", getattr(self.options, "activeTol", None))

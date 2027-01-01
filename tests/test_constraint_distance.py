@@ -732,3 +732,70 @@ def test_frozen_row_with_distant_opposite_bound():
     with pytest.raises(ValueError, match="frozen"):
         solve_trust_constr(lambda x: x[0]**2, [0., -1.], [lim],
                            parms=["x", "y"], floating_mask=[True, False])
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("matrix", [False, True])
+def test_infeasible_external_point_cannot_pass_as_a_minimum(tmp_path, monkeypatch, matrix, power):
+    writer = TensorWriter()
+    writer.add_channel([SimpleAxis(name="bin", size=2)])
+    writer.add_data(np.array([200., 100.]), "ch0")
+    for name, rate in zip(["sig", "bg"], 100.*np.eye(2)):
+        writer.add_process(rate, name, signal=True)
+    card = str(writer.write(tmp_path))
+    unit = 2.**power
+
+    class Cap:
+        @staticmethod
+        def parse_args(indata):
+            return LinearConstraint({"sig": unit}, upper=unit, indata=indata)
+
+    monkeypatch.setitem(helpers.BASELINE_CONSTRAINTS, "Cap", Cap)
+    cli = _load_rabbit_fit_module()
+    args = [card, "-t", "0", "--unblind", ".*", "--allowNegativeParam",
+            "--noBinByBinStat", "--constraints", "Cap", "--minimizerMethod", "trust-constr"]
+    # Exact minimum in the absence of the cap. The score and EDM are zero.
+    source = tmp_path / "unconstrained.h5"
+    with h5py.File(source, "w") as f:
+        f["parms"] = [b"sig", b"bg"]
+        f["x"] = [2., 1.]
+        f.attrs["reason"] = "converged"
+        if matrix:
+            f["cov"] = np.diag([.02, .01])
+    args += ["--externalPostfit", str(source)]
+    with pytest.raises(ValueError, match="violates.*hard constraint"):
+        cli.main([*args, "-o", str(tmp_path / "skipped"), "--noFit"])
+    with pytest.raises(ValueError, match="violates.*hard constraint"):
+        cli.main([*args, "-o", str(tmp_path / "fast"), "--noFit", "--noHessian",
+                  "--noChi2", "--constraintActiveTol", "1e100"])
+    # The same parameters are allowed to seed a real fit.
+    assert cli.main([*args, "-o", str(tmp_path / "refit")]) == 0
+    with h5py.File(tmp_path / "refit" / "fitresults.hdf5") as h:
+        result = io_tools.get_fitresult(h)
+        assert result["status"] == 0
+        np.testing.assert_allclose(result["parms"].get().values(), [1., 1.], atol=1.e-6)
+
+
+def test_external_feasibility_in_physical_coordinates():
+    from rabbit_jax.fitter import JaxFitter, _default_options
+    from rabbit_jax.param_models import Mu
+    from tests.test_loo_parity import _card
+
+    data = _card(2)
+    # The fitted variable is squared to give the physical signal rate.
+    unit = 2.**-80
+    limit = LinearConstraint({"sig": unit}, upper=4.*unit)
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=False), _default_options(
+        minimizerMethod="trust-constr", allowNegativeParam=False), constraints=[limit])
+    sig = fit._parm_to_idx["sig"]
+    fit.x[sig] = 2. + 1.e-12
+    fit._check_saved_constraint_point()
+    fit.x[sig] = 2.1
+    with pytest.raises(ValueError, match="violates.*hard constraint"):
+        fit._check_saved_constraint_point()
+    fit.frozen_mask[:] = True
+    with pytest.raises(ValueError, match="violates.*hard constraint"):
+        fit._check_saved_constraint_point()
+    fit.x[sig] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        fit._check_saved_constraint_point()

@@ -1097,6 +1097,9 @@ def _run_single_jax_dataset(
             profile=not bool(args.noPostfitProfileBB),
         )
 
+        if args.noFit and not args.prefitOnly and fitter.constraints:
+            fitter._check_saved_constraint_point()
+
     if args.covMode is None:
         # A saved Fisher matrix already gives the inverse curvature needed
         # for an ordinary response. Sandwich fits still need explicit options.
