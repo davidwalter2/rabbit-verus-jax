@@ -280,7 +280,7 @@ def test_shared_fold_estimator_roundtrip(tmp_path):
                      "--noFit", "--scan", "sig", "--scanPoints", "1"]) == 0
 
 
-@pytest.mark.parametrize("kind", ["old_jax", "stock", "copy", "tagged", "two", "known"])
+@pytest.mark.parametrize("kind", ["old_jax", "stock", "copy", "tagged", "two", "known", "ordinary"])
 def test_warn_on_unknown_saved_estimator(tmp_path, kind):
     from rabbit import io_tools
     import logging
@@ -300,6 +300,8 @@ def test_warn_on_unknown_saved_estimator(tmp_path, kind):
                   edmval=0., status=0, covstatus=3, cov=np.eye(n))
     opts = {"mcStatDebias": "kfold", "noFit": str(kind == "copy")}
     meta = {"engine": "rabbit_verus_jax", "args": opts}
+    if kind == "ordinary":
+        opts["mcStatDebias"] = "none"
     if kind == "stock":
         meta = {"meta_info": {"args": opts}}
     if kind in ("copy", "tagged", "two"):
@@ -318,7 +320,11 @@ def test_warn_on_unknown_saved_estimator(tmp_path, kind):
     if wanted:
         assert "refit" in notices[0].lower() and f"{k} folds" in notices[0]
     assert fit._external_fold_estimator == meta.get("mcstat_fold_estimator")
-    fit._check_external_response()
+    if kind == "ordinary":
+        with pytest.raises(ValueError, match="--mcStatDebias none"):
+            fit._check_external_response()
+    else:
+        fit._check_external_response()
 
 
 @pytest.mark.parametrize("mode", ["none", "kfold"])
@@ -389,3 +395,43 @@ def test_periodic_snapshot_records_current_objective(tmp_path):
     with fit._ordinary_likelihood():
         checkpoint("none", None)
     checkpoint("kfold", "leave_one_out/4")
+
+
+@pytest.mark.parametrize("layout", ["stock", "old_jax"])
+@pytest.mark.parametrize("copied", [False, True, "True"])
+def test_older_parameter_only_provenance(tmp_path, layout, copied):
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    path = _shared_fold_card(tmp_path)
+    card = FitInputData(path)
+    fit = JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold", noBinByBinStat=True))
+    result = dict(param_names=list(fit.parms), params=fit.x, variances=np.full(fit.npar, np.nan),
+                  prefit_params=fit.x, prefit_variances=np.ones(fit.npar), nllvalreduced=0.,
+                  edmval=0., status=0, covstatus=0)
+    opts = {"mcStatDebias": "none", "noFit": copied}
+    if layout == "stock":
+        # Only the nested options record the stock command.
+        meta = {"meta_info": {"args": opts}, "args": {"noFit": not copied}}
+    else:
+        meta = {"engine": "rabbit_verus_jax", "args": opts}
+    source = tmp_path / "results.hdf5"
+    io_tools.write_fitresults_hdf5(source, {"results": result}, meta)
+    fit.load_fitresult(source)
+    assert not fit.external_cov_loaded
+    if not copied:
+        assert not fit._external_point_complete
+        with pytest.raises(ValueError, match="--mcStatDebias none"):
+            fit._check_external_response()
+        return
+
+    # The options of a transfer do not identify the original likelihood.
+    assert fit._external_cov_options == {} and fit._external_point_complete
+    fit._check_external_response()
+    cli = _load_rabbit_fit_module()
+    dest = tmp_path / "recopy"
+    assert cli.main([path, "-t", "0", "--unblind", ".*", "--noBinByBinStat", "--noChi2",
+                     "--noFit", "--noHessian", "--externalPostfit", str(source), "-o", str(dest)]) == 0
+    fit.load_fitresult(dest / "fitresults.hdf5")
+    assert not fit.external_cov_loaded and fit._external_cov_options == {}
+    fit._check_external_response()

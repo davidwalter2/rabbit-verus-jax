@@ -119,8 +119,11 @@ Request sandwich and de-biased modes explicitly. A fresh fit can use
 different settings. A parameter-only result or new checkpoint records
 the original `--mcStatDebias` setting. Keep it when recovering a
 covariance with `--noFit`. You can choose a new `--covMode` for the
-same minimum. Refit to change the MC correction. For older checkpoints
-that lack this information, check the original command. A transfer of predictions with `--noFit --saveHists --noChi2`
+same minimum. Keep the recorded flag even if the input had no folds
+and `kfold` was inactive. Refit to change the MC correction. Check the original
+command for older checkpoints and parameter-only copies. Older Rabbit
+and JAX files made with `--noFit` may record only the copy command.
+A transfer of predictions with `--noFit --saveHists --noChi2`
 can still use a saved covariance directly and preserves its settings.
 
 Results record the MC fold count and the choice of delete-one or

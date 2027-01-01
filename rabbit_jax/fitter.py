@@ -1200,13 +1200,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self._external_frozen_mask[idxs] = saved_frozen[idxs_ext]
 
         if isinstance(metadata, dict):
-            options = io_tools.saved_covariance_options(metadata)
-            source = metadata.get("args")
-            # For older central-value copies the CLI options can describe
-            # the copy operation alone. Leave the original mode unknown.
-            if (cov_ext is not None or "covariance_options" in metadata
-                    or not isinstance(source, dict) or source.get("noFit") not in (True, "True")):
-                self._external_cov_options = options
+            self._external_cov_options = io_tools.saved_covariance_options(
+                metadata, parameter_only=cov_ext is None
+            )
 
         # A parameter-only snapshot can support a profiled score test.
         # An incomplete transfer cannot substitute defaults for fitted values.

@@ -543,8 +543,8 @@ _SATURATED_FIELDS = (
 )
 
 
-def saved_covariance_options(meta):
-    """Keep the declared estimator with a saved matrix across CLI copies."""
+def saved_covariance_options(meta, *, parameter_only=False):
+    """Keep the original estimator with a saved matrix or point across CLI copies."""
     if not isinstance(meta, dict):
         return {}
     if "covariance_options" in meta:
@@ -555,6 +555,10 @@ def saved_covariance_options(meta):
         info = meta.get("meta_info")
         params = info.get("args") if isinstance(info, dict) else None
     if not isinstance(params, dict):
+        return {}
+    # Older parameter-only copies recorded the transfer command. Read
+    # noFit and the MC setting from the same source in both file formats.
+    if parameter_only and "covariance_options" not in meta and params.get("noFit") in (True, "True"):
         return {}
     return {name: params[name] for name in ("covMode", "mcStatDebias", "mcStatDebiasCov")
             if isinstance(params.get(name), str)}
