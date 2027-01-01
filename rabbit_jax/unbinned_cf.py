@@ -75,7 +75,9 @@ class TabulatedLineshapeKernel(PhysicsKernel):
 
     def __init__(self, param_names=None, provider=None):
         if isinstance(provider, dict):
-            raise NotImplementedError("Unrecognized tabulated lineshape provider")
+            from rabbit.lineshapes import make_provider
+
+            provider = make_provider(provider)
         self.provider = provider
 
         own = getattr(provider, "param_names", None)
@@ -512,7 +514,13 @@ class MassCFTerm:
             window = jax.tree_util.tree_map(jnp.asarray, self._aux["window"])
         else:
             window = aux["window"]
-        return cf_window.integrate(self, values, window)
+        table = None if aux is None else aux.get("kernel_table")
+        return cf_window.integrate(self, values, window, table)
+
+    def _kernel_log_cf(self, values, t, table):
+        if table is not None:
+            return self.kernel.provider.log_cf_from_table(table, t)
+        return self.kernel.log_cf(values, t)
 
     def _mass_shift(self, values):
         """Predicted mass minus ``m_ref``: the scalar (candidate-independent) part."""
@@ -589,7 +597,7 @@ class MassCFTerm:
         delta, sigma, logjac = self._residual(values, rows)
         t = aux["t"][None, :] / sigma[:, None]
         sr, si, wr, wi = self._exponent(values, rows, aux)
-        kr, ki = self.kernel.log_cf(values, t)
+        kr, ki = self._kernel_log_cf(values, t, aux.get("kernel_table"))
         if kr is not None:
             sr = sr + kr
         if ki is not None:
@@ -624,6 +632,14 @@ class MassCFTerm:
             raise ValueError(f"Expected {self.nparams} parameters for unbinned term {self.name}")
         values = {name: params[i] for i, name in enumerate(self.param_names)}
         rows, aux = self.operands() if buffers is None else buffers
+        if self.n and isinstance(self.kernel, TabulatedLineshapeKernel):
+            from rabbit.lineshapes import ZGammaLineshape
+
+            provider = self.kernel.provider
+            if type(provider) is ZGammaLineshape:
+                # Compute the FFT once per call. Do not retain tracers in
+                # the provider or modify the fitter's shared buffers.
+                aux = dict(aux, kernel_table=provider.cf_tab_ext(values))
         if "jac" in aux:
             ids, coeff = aux["jac"]
             theta = jnp.stack([values[p] for p in self.jac_params])

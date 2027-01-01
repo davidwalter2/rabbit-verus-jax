@@ -215,6 +215,12 @@ pub const KID_BB_GAMMA_POLE_STEP: usize = 204;
 pub const KID_BB_GAMMA_POLE_UPDATE: usize = 205;
 pub const KID_BB_GAMMA_POLE_TANGENT: usize = 206;
 pub const KID_BB_GAMMA_POLE_BETA: usize = 207;
+pub const KID_ZGAMMA_PROP: usize = 208;
+pub const KID_ZGAMMA_PHOTON: usize = 209;
+pub const KID_ZGAMMA_INTERFERENCE: usize = 210;
+pub const KID_ZGAMMA_Z: usize = 211;
+pub const KID_ZGAMMA_CUBIC: usize = 212;
+pub const KID_ZGAMMA_LOG_ABS: usize = 213;
 
 /// Verified inline helper emitting the NaN-free double-where positive root of
 /// `a * x^2 + bb * x + c = 0`.
@@ -5922,21 +5928,239 @@ pub fn build_bb_gamma_pole_beta() -> (k: Kernel)
     b.finish(out, Rank::Any)
 }
 
+/// Squared modulus of the Z propagator with fixed or running width.
+pub fn build_zgamma_prop() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 214,
+        k.name_id == KID_ZGAMMA_PROP,
+        k.n_params == 4,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_ZGAMMA_PROP, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let q2 = b.param(0);
+    let mz = b.param(1);
+    let gz = b.param(2);
+    let running = b.param(3);
+    let zero = b.c(ConstVal::Int(0));
+    let one = b.c(ConstVal::Int(1));
+    let mz2 = b.mul(mz, mz);
+    let off = b.sub(q2, mz2);
+    let real2 = b.mul(off, off);
+    let fixed1 = b.mul(mz2, gz);
+    let fixed = b.mul(fixed1, gz);
+    let num = b.mul(q2, gz);
+    let ok = b.ne_(mz, zero);
+    let ratio = b.safe_div(num, mz, ok);
+    let run = b.mul(ratio, ratio);
+    let is_running = b.ne_(running, zero);
+    let imag2 = b.where_(is_running, run, fixed);
+    let den = b.add(real2, imag2);
+    let valid = b.gt(den, zero);
+    let out = b.safe_div(one, den, valid);
+    b.finish(out, Rank::Any)
+}
+
+/// Pure photon contribution to the Born matrix element.
+pub fn build_zgamma_photon() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 214,
+        k.name_id == KID_ZGAMMA_PHOTON,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_ZGAMMA_PHOTON, vec![Rank::Any, Rank::Any],
+    );
+    let q2 = b.param(0);
+    let charge = b.param(1);
+    let half = b.c(ConstVal::Rat(1, 2));
+    let zero = b.c(ConstVal::Int(0));
+    let q4 = b.mul(q2, q2);
+    let qq = b.mul(charge, charge);
+    let num = b.mul(half, qq);
+    let ok = b.gt(q4, zero);
+    let out = b.safe_div(num, q4, ok);
+    b.finish(out, Rank::Any)
+}
+
+/// Photon and Z interference for one quark chirality in the Gmu scheme.
+pub fn build_zgamma_interference() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 214,
+        k.name_id == KID_ZGAMMA_INTERFERENCE,
+        k.n_params == 6,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_ZGAMMA_INTERFERENCE, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let q2 = b.param(0);
+    let mz = b.param(1);
+    let prop = b.param(2);
+    let s2 = b.param(3);
+    let charge = b.param(4);
+    let isospin = b.param(5);
+    let one = b.c(ConstVal::Int(1));
+    let zero = b.c(ConstVal::Int(0));
+    let four = b.c(ConstVal::Int(4));
+    let mz2 = b.mul(mz, mz);
+    let pos = b.gt(q2, zero);
+    let ratio = b.safe_div(mz2, q2, pos);
+    let diff = b.sub(one, ratio);
+    let prop_re = b.mul(diff, prop);
+    let f = b.mul(four, s2);
+    let v = b.sub(one, f);
+    let c2 = b.sub(one, s2);
+    let den = b.mul(f, c2);
+    let ok = b.ne_(den, zero);
+    let coeff = b.safe_div(v, den, ok);
+    let es = b.mul(charge, s2);
+    let g = b.sub(isospin, es);
+    let t = b.mul(prop_re, coeff);
+    let u = b.mul(t, charge);
+    let out = b.mul(u, g);
+    b.finish(out, Rank::Any)
+}
+
+/// Pure Z contribution for one quark chirality in the Gmu scheme.
+pub fn build_zgamma_z() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 214,
+        k.name_id == KID_ZGAMMA_Z,
+        k.n_params == 4,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_ZGAMMA_Z, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let prop = b.param(0);
+    let s2 = b.param(1);
+    let charge = b.param(2);
+    let isospin = b.param(3);
+    let one = b.c(ConstVal::Int(1));
+    let zero = b.c(ConstVal::Int(0));
+    let four = b.c(ConstVal::Int(4));
+    let c32 = b.c(ConstVal::Int(32));
+    let f = b.mul(four, s2);
+    let v = b.sub(one, f);
+    let vv = b.mul(v, v);
+    let num = b.add(one, vv);
+    let c2 = b.sub(one, s2);
+    let cc = b.mul(c2, c2);
+    let ss = b.mul(s2, s2);
+    let factor = b.mul(c32, ss);
+    let den = b.mul(factor, cc);
+    let ok = b.gt(den, zero);
+    let coeff = b.safe_div(num, den, ok);
+    let es = b.mul(charge, s2);
+    let g = b.sub(isospin, es);
+    let gg = b.mul(g, g);
+    let t = b.mul(prop, coeff);
+    let out = b.mul(t, gg);
+    b.finish(out, Rank::Any)
+}
+
+/// Four-point Lagrange interpolation with the second node at fractional coordinate zero.
+pub fn build_zgamma_cubic() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 214,
+        k.name_id == KID_ZGAMMA_CUBIC,
+        k.n_params == 5,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_ZGAMMA_CUBIC, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let f = b.param(0);
+    let ym = b.param(1);
+    let y0 = b.param(2);
+    let y1 = b.param(3);
+    let y2 = b.param(4);
+    let one = b.c(ConstVal::Int(1));
+    let two = b.c(ConstVal::Int(2));
+    let half = b.c(ConstVal::Rat(1, 2));
+    let sixth = b.c(ConstVal::Rat(1, 6));
+    let fm = b.add(f, one);
+    let f1 = b.sub(f, one);
+    let f2 = b.sub(f, two);
+    let neg_f = b.neg(f);
+    let m1 = b.mul(neg_f, f1);
+    let m2 = b.mul(m1, f2);
+    let wm = b.mul(m2, sixth);
+    let s1 = b.mul(fm, f1);
+    let s2 = b.mul(s1, f2);
+    let w0 = b.mul(s2, half);
+    let u1 = b.mul(fm, f);
+    let nu1 = b.neg(u1);
+    let u2 = b.mul(nu1, f2);
+    let w1 = b.mul(u2, half);
+    let t = b.mul(u1, f1);
+    let w2 = b.mul(t, sixth);
+    let a = b.mul(wm, ym);
+    let d = b.mul(w0, y0);
+    let e = b.mul(w1, y1);
+    let h = b.mul(w2, y2);
+    let ad = b.add(a, d);
+    let ade = b.add(ad, e);
+    let out = b.add(ade, h);
+    b.finish(out, Rank::Any)
+}
+
+/// Log modulus of a Fourier amplitude with a squared-modulus floor for the line shape.
+pub fn build_zgamma_log_abs() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 214,
+        k.name_id == KID_ZGAMMA_LOG_ABS,
+        k.n_params == 3,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_ZGAMMA_LOG_ABS, vec![Rank::Any, Rank::Any, Rank::Any],
+    );
+    let re_part = b.param(0);
+    let imag = b.param(1);
+    let epsilon = b.param(2);
+    let half = b.c(ConstVal::Rat(1, 2));
+    let zero = b.c(ConstVal::Int(0));
+    let re2 = b.mul(re_part, re_part);
+    let im2 = b.mul(imag, imag);
+    let norm = b.add(re2, im2);
+    let arg = b.add(norm, epsilon);
+    let ok = b.gt(arg, zero);
+    let val = b.safe_log(arg, ok);
+    let out = b.mul(half, val);
+    b.finish(out, Rank::Any)
+}
+
 /// Verified helper pushing one verified kernel while preserving the `forall` invariant in O(1) Z3 work.
 fn push_verified(ks: &mut Vec<Kernel>, k: Kernel)
     requires
         spec_well_scoped_kernel(k),
         spec_ad_safe_kernel(k),
-        k.name_id < 208,
+        k.name_id < 214,
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 1,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
         },
 {
     ks.push(k);
@@ -5946,13 +6170,13 @@ fn push_group_core(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
         },
 {
     push_verified(ks, build_rabbit_half_mthetaalpha());
@@ -5988,13 +6212,13 @@ fn push_group_param_and_hess(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
         },
 {
     push_verified(ks, build_shared_mu_scale());
@@ -6030,13 +6254,13 @@ fn push_group_mcstat_bb_cons(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 32,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
         },
 {
     push_verified(ks, build_continuous_m_penalty());
@@ -6077,13 +6301,13 @@ fn push_group_param_and_dh_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 17,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
         },
 {
     push_verified(ks, build_gram_schmidt_center());
@@ -6109,13 +6333,13 @@ fn push_group_bb_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 21,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
         },
 {
     push_verified(ks, build_bb_gamma_full_log_param_x());
@@ -6145,13 +6369,13 @@ fn push_group_mcstat_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 11,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
         },
 {
     push_verified(ks, build_mcstat_jackknife_w_full());
@@ -6171,13 +6395,13 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 214
         },
     ensures
-        final(ks)@.len() == old(ks)@.len() + 73,
+        final(ks)@.len() == old(ks)@.len() + 79,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 214
         },
 {
     push_verified(ks, build_schur_face_release_curvature());
@@ -6253,15 +6477,21 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     push_verified(ks, build_bb_gamma_pole_update());
     push_verified(ks, build_bb_gamma_pole_tangent());
     push_verified(ks, build_bb_gamma_pole_beta());
+    push_verified(ks, build_zgamma_prop());
+    push_verified(ks, build_zgamma_photon());
+    push_verified(ks, build_zgamma_interference());
+    push_verified(ks, build_zgamma_z());
+    push_verified(ks, build_zgamma_cubic());
+    push_verified(ks, build_zgamma_log_abs());
 }
 
 /// Collect all Verus-verified Rabbit kernels in canonical order.
 pub fn build_all_verified_kernels() -> (ks: Vec<Kernel>)
     ensures
-        ks@.len() == 208,
+        ks@.len() == 214,
         forall|i: int| 0 <= i < ks@.len() ==> {
             let k = #[trigger] ks@[i];
-            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 208
+            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 214
         },
 {
     let mut ks: Vec<Kernel> = Vec::new();

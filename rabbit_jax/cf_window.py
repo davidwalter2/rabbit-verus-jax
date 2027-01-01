@@ -108,7 +108,7 @@ def prepare(term, norm):
     term._norm_dt = dt
 
 
-def integrate(term, values, window):
+def integrate(term, values, window, kernel_table=None):
     """One probability per resolution class, shared by all candidate blocks."""
     mid, arrays = window
     shift = term._mass_shift(values)
@@ -129,7 +129,7 @@ def integrate(term, values, window):
                 imag = imag + k * rows[family["im"]]
         if hasattr(term, "_window_material"):
             real, imag = term._window_material(values, rows, mid, real, imag)
-        kr, ki = term.kernel.log_cf(values, t)
+        kr, ki = term._kernel_log_cf(values, t, kernel_table)
         if kr is not None:
             real = real + kr
         if ki is not None:

@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 208 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 214 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2484,6 +2484,128 @@ def bb_gamma_pole_beta(base, z, gap, top, nobs):
     return _v11
 
 
+def zgamma_prop(q2, mz, gz, running):
+    _v4 = 0.0
+    _v5 = 1.0
+    _v6 = (mz * mz)
+    _v7 = (q2 - _v6)
+    _v8 = (_v7 * _v7)
+    _v9 = (_v6 * gz)
+    _v10 = (_v9 * gz)
+    _v11 = (q2 * gz)
+    _v12 = (mz != _v4)
+    _v13 = (_v11 / jnp.where(_v12, mz, 1.0))
+    _v14 = (_v13 * _v13)
+    _v15 = (running != _v4)
+    _v16 = jnp.where(_v15, _v14, _v10)
+    _v17 = (_v8 + _v16)
+    _v18 = (_v17 > _v4)
+    _v19 = (_v5 / jnp.where(_v18, _v17, 1.0))
+    return _v19
+
+
+def zgamma_photon(q2, charge):
+    _v2 = (1.0 / 2.0)
+    _v3 = 0.0
+    _v4 = (q2 * q2)
+    _v5 = (charge * charge)
+    _v6 = (_v2 * _v5)
+    _v7 = (_v4 > _v3)
+    _v8 = (_v6 / jnp.where(_v7, _v4, 1.0))
+    return _v8
+
+
+def zgamma_interference(q2, mz, prop, s2, charge, isospin):
+    _v6 = 1.0
+    _v7 = 0.0
+    _v8 = 4.0
+    _v9 = (mz * mz)
+    _v10 = (q2 > _v7)
+    _v11 = (_v9 / jnp.where(_v10, q2, 1.0))
+    _v12 = (_v6 - _v11)
+    _v13 = (_v12 * prop)
+    _v14 = (_v8 * s2)
+    _v15 = (_v6 - _v14)
+    _v16 = (_v6 - s2)
+    _v17 = (_v14 * _v16)
+    _v18 = (_v17 != _v7)
+    _v19 = (_v15 / jnp.where(_v18, _v17, 1.0))
+    _v20 = (charge * s2)
+    _v21 = (isospin - _v20)
+    _v22 = (_v13 * _v19)
+    _v23 = (_v22 * charge)
+    _v24 = (_v23 * _v21)
+    return _v24
+
+
+def zgamma_z(prop, s2, charge, isospin):
+    _v4 = 1.0
+    _v5 = 0.0
+    _v6 = 4.0
+    _v7 = 32.0
+    _v8 = (_v6 * s2)
+    _v9 = (_v4 - _v8)
+    _v10 = (_v9 * _v9)
+    _v11 = (_v4 + _v10)
+    _v12 = (_v4 - s2)
+    _v13 = (_v12 * _v12)
+    _v14 = (s2 * s2)
+    _v15 = (_v7 * _v14)
+    _v16 = (_v15 * _v13)
+    _v17 = (_v16 > _v5)
+    _v18 = (_v11 / jnp.where(_v17, _v16, 1.0))
+    _v19 = (charge * s2)
+    _v20 = (isospin - _v19)
+    _v21 = (_v20 * _v20)
+    _v22 = (prop * _v18)
+    _v23 = (_v22 * _v21)
+    return _v23
+
+
+def zgamma_cubic(f, ym, y0, y1, y2):
+    _v5 = 1.0
+    _v6 = 2.0
+    _v7 = (1.0 / 2.0)
+    _v8 = (1.0 / 6.0)
+    _v9 = (f + _v5)
+    _v10 = (f - _v5)
+    _v11 = (f - _v6)
+    _v12 = (-f)
+    _v13 = (_v12 * _v10)
+    _v14 = (_v13 * _v11)
+    _v15 = (_v14 * _v8)
+    _v16 = (_v9 * _v10)
+    _v17 = (_v16 * _v11)
+    _v18 = (_v17 * _v7)
+    _v19 = (_v9 * f)
+    _v20 = (-_v19)
+    _v21 = (_v20 * _v11)
+    _v22 = (_v21 * _v7)
+    _v23 = (_v19 * _v10)
+    _v24 = (_v23 * _v8)
+    _v25 = (_v15 * ym)
+    _v26 = (_v18 * y0)
+    _v27 = (_v22 * y1)
+    _v28 = (_v24 * y2)
+    _v29 = (_v25 + _v26)
+    _v30 = (_v29 + _v27)
+    _v31 = (_v30 + _v28)
+    return _v31
+
+
+def zgamma_log_abs(re_part, imag, epsilon):
+    _v3 = (1.0 / 2.0)
+    _v4 = 0.0
+    _v5 = (re_part * re_part)
+    _v6 = (imag * imag)
+    _v7 = (_v5 + _v6)
+    _v8 = (_v7 + epsilon)
+    _v9 = (_v8 > _v4)
+    _v10 = jnp.log(jnp.where(_v9, _v8, 1.0))
+    _v11 = (_v3 * _v10)
+    return _v11
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2693,4 +2815,10 @@ __all__ = [
     "bb_gamma_pole_update",
     "bb_gamma_pole_tangent",
     "bb_gamma_pole_beta",
+    "zgamma_prop",
+    "zgamma_photon",
+    "zgamma_interference",
+    "zgamma_z",
+    "zgamma_cubic",
+    "zgamma_log_abs",
 ]

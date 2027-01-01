@@ -4,7 +4,7 @@
 //!
 //! 100% inside `verus!{}`: 0 `admit`, 0 `assume`, 0 `external_body`, 0 `assume_specification`.
 //! Verus statically proves:
-//!   - Every kernel ID `0..208` maps to a total signature.
+//!   - Every kernel ID `0..214` maps to a total signature.
 //!   - `Expr::Exp(_)` is statically unreachable on AD-safe kernels (`spec_ad_safe_expr`).
 //!   - `emit_module` is total and panic-free on all well-scoped, AD-safe kernels.
 
@@ -353,7 +353,7 @@ fn kernel_sig_90_130(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
 
 fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        130 <= name_id && name_id < 208,
+        130 <= name_id && name_id < 214,
 {
     if name_id == KID_MCSTAT_SPLIT_MEAT_COV_APPLY {
         ("mcstat_split_meat_cov_apply", vec!["v_val", "u_val", "vu_val", "vsum_val"])
@@ -505,6 +505,18 @@ fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
         ("bb_gamma_pole_tangent", vec!["p", "weight", "da", "dg"])
     } else if name_id == KID_BB_GAMMA_POLE_BETA {
         ("bb_gamma_pole_beta", vec!["base", "z", "gap", "top", "nobs"])
+    } else if name_id == KID_ZGAMMA_PROP {
+        ("zgamma_prop", vec!["q2", "mz", "gz", "running"])
+    } else if name_id == KID_ZGAMMA_PHOTON {
+        ("zgamma_photon", vec!["q2", "charge"])
+    } else if name_id == KID_ZGAMMA_INTERFERENCE {
+        ("zgamma_interference", vec!["q2", "mz", "prop", "s2", "charge", "isospin"])
+    } else if name_id == KID_ZGAMMA_Z {
+        ("zgamma_z", vec!["prop", "s2", "charge", "isospin"])
+    } else if name_id == KID_ZGAMMA_CUBIC {
+        ("zgamma_cubic", vec!["f", "ym", "y0", "y1", "y2"])
+    } else if name_id == KID_ZGAMMA_LOG_ABS {
+        ("zgamma_log_abs", vec!["re_part", "imag", "epsilon"])
     } else if name_id == KID_POISSON_RESPONSE_NLL {
         ("poisson_response_nll", vec!["nexp", "nobs"])
     } else if name_id == KID_MCSTAT_LOO_SHARED_ADDITIVE {
@@ -516,7 +528,7 @@ fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
 
 fn kernel_signature(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        name_id < 208,
+        name_id < 214,
 {
     if name_id < 45 {
         kernel_sig_0_45(name_id)
@@ -702,7 +714,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
             let k = #[trigger] kernels@[i];
             spec_well_scoped_kernel(k)
                 && spec_ad_safe_kernel(k)
-                && k.name_id < 208
+                && k.name_id < 214
         },
 {
     let mut out: Vec<u8> = Vec::new();
@@ -733,7 +745,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
                 let k = #[trigger] kernels@[i];
                 spec_well_scoped_kernel(k)
                     && spec_ad_safe_kernel(k)
-                    && k.name_id < 208
+                    && k.name_id < 214
             },
         decreases nk - ki,
     {

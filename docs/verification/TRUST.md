@@ -19,7 +19,7 @@
 | **Mutable State, Sharding & Memory** | Partially updated cache/GPU tables on error, silent copies, or thread work blowup | `verikon run` (injected faults + XLA `memory_analysis`) + `verikon bench --mode structural` | 1 |
 | **Cache, I/O & Serialization** | Binary ABI drift, stale cache reuse, or malformed HDF5/TFLite output | `boundary_guard.py` (C++17 ABI & sentinels) + round-trip / schema tests | 19 |
 | **FFI & Native Library Bridge** | C-ABI signature mismatch, missing shared library, or unhandled error code | Fail-closed `MissingArtifactError` / error-code tests + `boundary_guard.py` | 4 |
-| **CLI, Diagnostics & Wrappers** | Wrong CLI default, mislabeled plot/table output, or broken packaging | Unit tests, CLI regression tests, and PR review | 129 |
+| **CLI, Diagnostics & Wrappers** | Wrong CLI default, mislabeled plot/table output, or broken packaging | Unit tests, CLI regression tests, and PR review | 132 |
 
 ## Generated & Byte-Checked Files (Not Hand-Edited Glue)
 
@@ -89,6 +89,9 @@
 - `rabbit/datacard_converter.py`
 - `rabbit/debugdata.py`
 - `rabbit/inputdata.py`
+- `rabbit/lineshapes/__init__.py`
+- `rabbit/lineshapes/make_lumi_table.py`
+- `rabbit/lineshapes/zgamma.py`
 - `rabbit/mappings/__init__.py`
 - `rabbit/mappings/helpers.py`
 - `rabbit/mappings/mapping.py`
