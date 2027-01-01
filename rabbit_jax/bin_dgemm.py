@@ -1571,12 +1571,18 @@ def get_bin_dgemm_fisher_kernels(
     pm_procs_j: Optional[jax.Array],
     plan: Optional[_HybridKPartitionPlan] = None,
 ) -> tuple[Any, ...]:
+    # The k=2 cached fold yields are unscaled halves, so the delete-one
+    # Fisher is 2 * (J_full.T D J_full - sum_f J_f.T D J_f).
+    # A split log response means J_full need not equal sum_f J_f.
+    loo = bool(fold_active and fitter._use_loo)
+    if loo and k_folds != 2:
+        raise ValueError("The half-sample Fisher kernel requires exactly two folds")
     use_split_k = plan is not None
     k_d = plan.k_d if plan is not None else 0
     k_s = plan.k_s if plan is not None else 0
     cap_s = plan.cap_s if plan is not None else 0
     key = (
-        bool(fold_active),
+        bool(fold_active), loo,
         int(k_folds),
         bool(split_lk),
         bool(use_fold_bound),
@@ -1674,6 +1680,7 @@ def get_bin_dgemm_fisher_kernels(
         def _accum_split_v(
             H_dd_in, H_ds_in, H_ss_in, H_pt_d_in, H_pt_s_in, H_pp_in,
             Vd_list, Vs_list, Vpm_list, coeff, act_s_local,
+            Ld_o, Ls_o, J_c, w_full_th, w_full_pm, b0, rc,
         ):
             H_dd_out = H_dd_in
             H_ds_c = jnp.zeros((k_d, cap_s), dtype=dtype) if (k_d > 0 and cap_s > 0) else None
@@ -1682,9 +1689,18 @@ def get_bin_dgemm_fisher_kernels(
             H_pt_s_c = jnp.zeros((n_lin, cap_s), dtype=dtype) if (active_pm_scatter and cap_s > 0) else None
             H_pp_out = H_pp_in
 
-            Vd_sum = sum(Vd_list[1:], Vd_list[0]) if (k_d > 0 and Vd_list) else None
-            Vs_sum = sum(Vs_list[1:], Vs_list[0]) if (cap_s > 0 and Vs_list) else None
-            Vpm_sum = sum(Vpm_list[1:], Vpm_list[0]) if (active_pm_scatter and Vpm_list) else None
+            if loo:
+                w0 = slice_pad_bins(w_full_th, b0, rc, cb)
+                Vd_sum = jnp.einsum("bp,bpk->bk", w0, Ld_o) if k_d > 0 else None
+                Vs_sum = jnp.einsum("bp,bpk->bk", w0, Ls_o) if cap_s > 0 else None
+                Vpm_sum = (
+                    jnp.einsum("ibp,bp->bi", J_c, slice_pad_bins(w_full_pm, b0, rc, cb))
+                    if active_pm_scatter else None
+                )
+            else:
+                Vd_sum = sum(Vd_list[1:], Vd_list[0]) if (k_d > 0 and Vd_list) else None
+                Vs_sum = sum(Vs_list[1:], Vs_list[0]) if (cap_s > 0 and Vs_list) else None
+                Vpm_sum = sum(Vpm_list[1:], Vpm_list[0]) if (active_pm_scatter and Vpm_list) else None
 
             if debiased and fold_active:
                 if k_d > 0 and Vd_sum is not None:
@@ -1799,13 +1815,13 @@ def get_bin_dgemm_fisher_kernels(
             def _accum_split_k(
                 H_dd_in, H_ds_in, H_ss_in, H_pt_d_in, H_pt_s_in, H_pp_in,
                 lk_o, lk_fl,
-                wf_th, wf_pm, d1_all,
+                w_full_th, wf_th, w_full_pm, wf_pm, d1_all,
                 M_m_tt, M_m_pt, M_m_pp,
                 pidx_all, coeff_all,
                 b0, rc, p0_o, cnt_o, p0_f_arr, cnt_f_arr,
                 inv_s_map, act_s_local,
             ):
-                need_o = use_fold_bound or has_marg
+                need_o = loo or use_fold_bound or has_marg
                 Ld_o, Ls_o = mat_obs_sp(lk_o, b0, rc, p0_o, cnt_o, inv_s_map) if need_o else (None, None)
                 assert mat_f_sp is not None
                 J_c = _build_J_c(pidx_all, coeff_all, b0, rc) if active_pm_scatter else None
@@ -1834,6 +1850,7 @@ def get_bin_dgemm_fisher_kernels(
                 H_dd, H_ds, H_ss, H_pt_d, H_pt_s, H_pp = _accum_split_v(
                     H_dd_in, H_ds_in, H_ss_in, H_pt_d_in, H_pt_s_in, H_pp_in,
                     Vd_list, Vs_list, Vpm_list, coeff, act_s_local,
+                    Ld_o, Ls_o, J_c, w_full_th, w_full_pm, b0, rc,
                 )
                 if has_marg:
                     assert Ld_o is not None and Ls_o is not None
@@ -1886,6 +1903,7 @@ def get_bin_dgemm_fisher_kernels(
                 H_dd, H_ds, H_ss, H_pt_d, H_pt_s, H_pp = _accum_split_v(
                     H_dd_in, H_ds_in, H_ss_in, H_pt_d_in, H_pt_s_in, H_pp_in,
                     Vd_list, Vs_list, Vpm_list, coeff, act_s_local,
+                    Ld_o, Ls_o, J_c, w_full_th, w_full_pm, b0, rc,
                 )
                 if has_marg:
                     H_dd, H_ds, H_ss, H_pt_d, H_pt_s, H_pp = _add_marg_split(
@@ -1922,12 +1940,12 @@ def get_bin_dgemm_fisher_kernels(
         def _accum(
             H_tt_in, H_pt_in, H_pp_in,
             lk_o, lk_fl,
-            wf_th, wf_pm, d1_all,
+            w_full_th, wf_th, w_full_pm, wf_pm, d1_all,
             M_m_tt, M_m_pt, M_m_pp,
             pidx_all, coeff_all,
             b0, rc, p0_o, cnt_o, p0_f_arr, cnt_f_arr,
         ):
-            need_o = use_fold_bound or has_marg
+            need_o = loo or use_fold_bound or has_marg
             L_o = mat_obs(lk_o, b0, rc, p0_o, cnt_o) if need_o else None
             assert mat_f is not None
             J_c = _build_J_c(pidx_all, coeff_all, b0, rc) if active_pm_scatter else None
@@ -1950,7 +1968,10 @@ def get_bin_dgemm_fisher_kernels(
                     wpm_c = slice_pad_bins(wf_pm[f_idx], b0, rc, cb)
                     V_pm_list.append(jnp.einsum("ibp,bp->bi", J_c, wpm_c))
 
-            V_th_sum = sum(V_th_list[1:], V_th_list[0])
+            V_th_sum = (
+                jnp.einsum("bp,bpk->bk", slice_pad_bins(w_full_th, b0, rc, cb), L_o)
+                if loo else sum(V_th_list[1:], V_th_list[0])
+            )
             if debiased:
                 H_tt_out = _sym_upper_matmul_update(H_tt_in, V_th_sum, V_th_sum, tiles_full, scale=coeff)
                 for V_k in V_th_list:
@@ -1959,7 +1980,10 @@ def get_bin_dgemm_fisher_kernels(
                 H_tt_out = _sym_upper_matmul_update(H_tt_in, V_th_sum, V_th_sum, tiles_full)
 
             if active_pm_scatter:
-                V_pm_sum = sum(V_pm_list[1:], V_pm_list[0])
+                V_pm_sum = (
+                    jnp.einsum("ibp,bp->bi", J_c, slice_pad_bins(w_full_pm, b0, rc, cb))
+                    if loo else sum(V_pm_list[1:], V_pm_list[0])
+                )
                 if debiased:
                     acc_pt = V_pm_sum.T @ V_th_sum
                     acc_pp = V_pm_sum.T @ V_pm_sum
@@ -2009,7 +2033,10 @@ def get_bin_dgemm_fisher_kernels(
                     jnp.einsum("bp,bpk->bk", slice_pad_bins(wf_th[fi], b0, rc, cb), L_o)
                     for fi in range(k_folds)
                 ]
-                V_th_sum = sum(V_th_list[1:], V_th_list[0])
+                V_th_sum = (
+                    jnp.einsum("bp,bpk->bk", slice_pad_bins(w_full_th, b0, rc, cb), L_o)
+                    if loo else sum(V_th_list[1:], V_th_list[0])
+                )
                 if debiased:
                     H_tt_out = _sym_upper_matmul_update(H_tt_in, V_th_sum, V_th_sum, tiles_full, scale=coeff)
                     for V_k in V_th_list:
@@ -2023,7 +2050,10 @@ def get_bin_dgemm_fisher_kernels(
                         jnp.einsum("ibp,bp->bi", J_c, slice_pad_bins(wf_pm[fi], b0, rc, cb))
                         for fi in range(k_folds)
                     ]
-                    V_pm_sum = sum(V_pm_list[1:], V_pm_list[0])
+                    V_pm_sum = (
+                        jnp.einsum("ibp,bp->bi", J_c, slice_pad_bins(w_full_pm, b0, rc, cb))
+                        if loo else sum(V_pm_list[1:], V_pm_list[0])
+                    )
                     if debiased:
                         acc_pt = V_pm_sum.T @ V_th_sum
                         acc_pp = V_pm_sum.T @ V_pm_sum
@@ -2093,7 +2123,7 @@ def assemble_fisher_bin_dgemm(
     return_jax: bool = False,
 ) -> np.ndarray | jax.Array:
     """Assemble exact [npar, npar] Fisher curvature via rank-1 bin-chunked cuBLAS DGEMM."""
-    fold_active = bool(fitter.mcStatDebias == "kfold" and fitter._norm_folds_j is not None)
+    fold_active = bool(fitter._fold_debias_active() and (debiased or not fitter._use_loo))
     k_folds = int(fitter._n_folds) if (fold_active and fitter._n_folds is not None) else 0
     split_lk = bool(fold_active and (fitter._logk_folds_j is not None))
     use_fold_bound = bool(split_lk and (fitter.mcstat_fold_bound > 0.0 or fitter._has_shared_loo))
@@ -2211,7 +2241,7 @@ def assemble_fisher_bin_dgemm(
                 H_dd, H_ds, H_ss, H_pt_d, H_pt_s, H_pp = accum_fn(
                     H_dd, H_ds, H_ss, H_pt_d, H_pt_s, H_pp,
                     lk_obs, lk_f,
-                    w_f_th, w_f_pm, d1_fb,
+                    w_full_th, w_f_th, w_full_pm, w_f_pm, d1_fb,
                     M_m_tt, M_m_pt, M_m_pp,
                     pidx_j, coeff_j,
                     jnp.int32(b0), jnp.int32(rc), p0_o, cnt_o,
@@ -2251,7 +2281,7 @@ def assemble_fisher_bin_dgemm(
                 H_tt, H_pt, H_pp = accum_fn(
                     H_tt, H_pt, H_pp,
                     lk_obs, lk_f,
-                    w_f_th, w_f_pm, d1_fb,
+                    w_full_th, w_f_th, w_full_pm, w_f_pm, d1_fb,
                     M_m_tt, M_m_pt, M_m_pp,
                     pidx_j, coeff_j,
                     jnp.int32(b0), jnp.int32(rc), p0_o, cnt_o,

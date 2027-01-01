@@ -130,3 +130,25 @@ def test_delete_one_sharing_is_reported(caplog):
     n = np.count_nonzero(fit.mcstat_fold_shared_templates)
     assert n == 4
     assert f"{n} noisy templates shared, maximum scaled deviation {expected:.6g}" in caplog.text
+
+
+@pytest.mark.parametrize("bound,maxdev", [(0., 0.), (.04, .15), (.5, .001)])
+@pytest.mark.parametrize("debiased", [True, False])
+def test_twofold_dgemm_fisher_uses_full_jacobian(bound, maxdev, debiased, monkeypatch):
+    data = _card(2)
+    # Force the derivative of the sum of replicas to differ from the
+    # full derivative, including in one completely shared process.
+    data.logk_folds[0, :, 0, 0] += .10
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), _default_options(
+        mcStatDebias="kfold", binByBinStatMode="lite", binByBinStatType="gamma",
+        mcStatFoldMinKstat=0., mcStatFoldMaxDeviation=maxdev, mcStatFoldBound=bound,
+        forceBinDgemm=True,
+    ))
+    fit.set_nobs(data.data_obs)
+    x = np.array([1.25, .38])
+    assert fit._can_use_bin_dgemm(use_kfold=debiased)
+    dgemm = fit.fisher_curvature(x, debiased=debiased)
+    assert fit._jit_bin_dgemm_fisher_kernels
+    monkeypatch.setattr(fit, "_can_use_linearized_hvp", lambda: False)
+    exact = fit.fisher_curvature(x, debiased=debiased)
+    np.testing.assert_allclose(dgemm, exact, atol=1.e-10, rtol=1.e-10)

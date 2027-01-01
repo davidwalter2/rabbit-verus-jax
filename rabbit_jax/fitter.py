@@ -3255,9 +3255,7 @@ class JaxFitter(ObservableUncertaintyMixin):
         if self._can_use_linearized_hvp():
             build_j, chunk_j = self._get_linearized_fisher_kernels(debiased=debiased)
             cache = build_j(xv, *args)
-            # The legacy Fisher DGEMM uses sum(J_f) for the full Jacobian.
-            # Split nonlinear variations require the independent full Jacobian.
-            if not self._use_loo and self._can_use_bin_dgemm(use_kfold=debiased, meat=False):
+            if self._can_use_bin_dgemm(use_kfold=debiased, meat=False):
                 return self._assemble_fisher_bin_dgemm(cache, self._model_tensors(), debiased=debiased)
             return self._assemble_hessian_linearized_chunked(chunk_j, cache, self._model_tensors(), extra_factor=1.0)
         chunk_fn = self._jit_hessp_fisher_deb_chunk if debiased else self._jit_hessp_fisher_full_chunk
