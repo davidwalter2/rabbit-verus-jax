@@ -184,3 +184,26 @@ def test_external_scan_recovers_curvature_without_overwriting_covariance(monkeyp
     assert np.isfinite(scan["delta_2nll"]).all()
     assert scan["delta_2nll"][1] == pytest.approx(0., abs=1.e-8)
     np.testing.assert_allclose(fit._profile_adjustments(0, [1.]), expected[0, 0] / saved[0, 0])
+
+
+def test_invalid_reference_keeps_the_saturated_statistic(caplog):
+    fit = _model()
+    fit.compute_postfit_covariances()
+    expected = 2.*(fit.reduced_nll() - fit.mcstat_bb_compensator_value())
+    # An extreme sandwich trace makes the effective degrees of freedom
+    # negative. In the old CLI, logging sqrt(var) aborted the whole fit.
+    fit.cov = np.eye(len(fit.x))*1.e6
+    with caplog.at_level("WARNING"):
+        result = fit.saturated_test()
+    np.testing.assert_allclose(result["chi2"], expected)
+    np.testing.assert_allclose(result["mcstat_gof_q"], expected)
+    assert np.isnan(result["mcstat_gof_pvalue"])
+    assert np.isnan(result["mcstat_gof_var"])
+    assert "Invalid MC-stat goodness-of-fit reference" in caplog.text
+
+
+def test_no_chi_square_reference_at_zero_effective_dof():
+    from rabbit_jax.mcstat import mcstat_gof
+    result = mcstat_gof(1., np.ones(2), np.ones(2), (1, 1), trace_AinvH=4.)
+    assert result["nu"] == 0.
+    assert np.isnan(result["pvalue"]) and np.isnan(result["var"])

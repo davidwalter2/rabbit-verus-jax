@@ -1333,7 +1333,7 @@ def mcstat_gof(
     lam = s * (1.0 + r)
     mean1 = float(np.sum(lam) + n_constrained - trace_AinvH)
     c = float(_vk.mcstat_gof_satterthwaite_c(s_j, r_j, float(n_constrained)))
-    nu = mean1 / c
+    nu = mean1 / c if c > 0. and np.isfinite(c) else float("nan")
     if rho_split is None:
         # Legacy estimator combining two independent groups of a and b folds.
         g_mean = -float(np.sum(s * r))
@@ -1348,7 +1348,15 @@ def mcstat_gof(
         g_var = float(_vk.mcstat_gof_g_var(s_j, jnp.asarray(split), 1., 1.)) / (a + b - 1)
     g_sigma = float(_vk.positivity_sqrt_init(jnp.asarray(g_var, dtype=jnp.float64)))
 
-    if g_sigma > 0.0:
+    # The trace correction can exhaust all effective degrees of freedom.
+    # An invalid reference distribution must not invalidate the fitted
+    # point, produce a p-value or reach a square root of a negative variance.
+    variance = 2.0 * c * mean1 + g_var
+    if not (nu > 0. and variance >= 0. and np.isfinite([nu, variance, g_mean, g_sigma]).all()):
+        logger.warning("Invalid MC-stat goodness-of-fit reference. "
+                       "The variance and p-value are unavailable.")
+        variance = pvalue = float("nan")
+    elif g_sigma > 0.0:
         u = np.linspace(-9.0, 9.0, 2001)
         w = scipy.stats.norm.pdf(u)
         sf = scipy.stats.chi2.sf(np.maximum((q - g_mean - g_sigma * u) / c, 0.0), nu)
@@ -1358,7 +1366,7 @@ def mcstat_gof(
     return dict(
         q=float(q),
         mean=mean1 + g_mean,
-        var=2.0 * c * mean1 + g_var,
+        var=variance,
         c=c,
         nu=nu,
         g_mean=g_mean,

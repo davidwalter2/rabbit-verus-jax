@@ -419,7 +419,44 @@ def test_adversarial_matrix_cov_modes_debias_and_impacts(
         "--minimizerMethod",
         "trust-exact",
     ]
-    rc = rabbit_fit_cli.main(cli_args)
+    extra = []
+    if (debias_mode, cov_mode) == ("kfold", "fisher"):
+        # Keep the original unprotected cards and their exact CLI options.
+        # The signed jackknife Fisher matrix need not be positive definite.
+        # At these fitted points the TensorFlow reference has one negative
+        # eigenvalue (-9.84, -0.98, -14264, respectively). Publishing the
+        # inverse as a covariance for any of these inputs would be wrong.
+        from rabbit_jax.fitter import CurvatureError
+        original = JaxFitter._postfit_bread
+        spectra = []
+        sharing = []
+
+        def record(fit, plan):
+            result = original(fit, plan)
+            sharing.append(np.asarray(fit._loo_shared).copy())
+            spectra.append(np.linalg.eigvalsh(result[2]))
+            return result
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(JaxFitter, "_postfit_bread", record)
+            with pytest.raises(CurvatureError, match="not positive definite"):
+                rabbit_fit_cli.main(cli_args)
+        assert len(spectra) == 1
+        assert np.isfinite(spectra[0]).all()
+        assert spectra[0][0] < -0.5 and spectra[0][1] > 0.
+        assert not (out_dir / "fit.hdf5").exists()
+        # Run the full positive-curvature and snapshot contract below on
+        # the same input with an explicit response-sharing cut. This shares
+        # only part of the templates and keeps the split Fisher path active.
+        extra = ["--mcStatFoldMaxDeviation", "0.03"]
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(JaxFitter, "_postfit_bread", record)
+            rc = rabbit_fit_cli.main(cli_args + extra)
+        assert len(spectra) == 2 and spectra[1][0] > 0.
+        assert np.count_nonzero(sharing[0]) < np.count_nonzero(sharing[1]) < sharing[1].size
+    else:
+        rc = rabbit_fit_cli.main(cli_args)
     assert rc == 0
 
     from rabbit import io_tools as riotools
@@ -474,6 +511,7 @@ def test_adversarial_matrix_cov_modes_debias_and_impacts(
             "--snapshot",
             str(snap_path),
             "--noFit",
+            *extra,
         ]
     )
     assert rc_nf == 0
