@@ -29,7 +29,9 @@ def sample(cf, mode):
                             "p0":[.77, .84, .84, .72]}, fsr_minterp="cubic")
         norm = {"sigma":[1.1, 1.5, 1.8], "class":np.arange(n) % 3, "vgf":np.ones(3)}
         extra.update(norm=norm, norm_window=(80., 100.), norm_tpoints=313)
-    elif mode == "power":
+    elif mode in ("power", "power_fsr"):
+        if mode == "power_fsr":
+            options.update(fsr={"r": [1., .97, .85], "w": [.81, .17, .02]})
         options.update(vpow=.5, tau_max=140.)
         mass = 91. + r
         r = 2.*(np.sqrt(mass) - np.sqrt(91.))
@@ -77,7 +79,7 @@ if __name__ == "__main__":
     assert backend in ("tf", "jax")
     fields = ("density", "nll", "gradient", "hessian")
     results = {}
-    for mode in ("fixed", "running", "window", "power"):
+    for mode in ("fixed", "running", "window", "power", "power_fsr"):
         for key, value in zip(fields, evaluate(backend, mode), strict=True):
             assert np.all(np.isfinite(value))
             results[f"{mode}_{key}"] = value

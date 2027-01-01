@@ -142,15 +142,17 @@ def test_fail_closed_and_parameter_order():
 def test_incompatible_coordinate_systems(power, grid):
     provider = ZGammaLineshape(nm=128, vpow=grid)
     kernel = cf.TabulatedLineshapeKernel(provider=provider.config())
-    with pytest.raises(ValueError, match="same vpow"):
+    with pytest.raises(ValueError, match="same vpow") as caught:
         cf.MassCFTerm(
             "z", kernel=kernel, tgrid=np.linspace(0., 2., 8),
             families=[], sigma=np.ones(2), mobs=np.zeros(2), m_ref=91.,
             vpow=power, corr_form="fluctuation", corr_mass=np.full(2, 91.),
         )
+    assert "term 'z'" in str(caught.value)
+    assert f"provider={grid!r}, term={power!r}" in str(caught.value)
 
 
-@pytest.mark.parametrize("mode", ["running", "window"])
+@pytest.mark.parametrize("mode", ["running", "window", "power_fsr"])
 def test_radiation_table_is_runtime_operand(mode):
     term, x = sample(cf, mode)
     rows, aux = term.operands()

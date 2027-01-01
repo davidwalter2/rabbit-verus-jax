@@ -347,7 +347,10 @@ class MassCFTerm:
 
             provider = self.kernel.provider
             if isinstance(provider, ZGammaLineshape) and provider.vpow != self.vpow:
-                raise ValueError("ZGammaLineshape and MassCFTerm must use the same vpow")
+                raise ValueError(
+                    f"Unbinned term {self.name!r}: ZGammaLineshape and MassCFTerm must use "
+                    f"the same vpow (provider={provider.vpow!r}, term={self.vpow!r})"
+                )
             if self.n and type(provider) is ZGammaLineshape:
                 # A production FSR table can approach 1 GiB. Keep it out of
                 # the compiled program even if JAX was imported before Rabbit.
