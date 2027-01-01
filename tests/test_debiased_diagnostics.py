@@ -245,3 +245,70 @@ def test_saturated_plot_metadata(flags, tmp_path):
         else:
             assert r["postfit_profile"]
             assert p == result["mcstat_gof_pvalue"]
+
+
+@pytest.mark.parametrize("folded", [False, True])
+def test_saved_saturated_plot_replay(tmp_path, folded):
+    """Only a replay of the same fitted sample may reuse its plot statistic."""
+    import h5py
+    from rabbit import io_tools
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_loo_writer import Sample
+
+    cli = _load_rabbit_fit_module()
+    axis = SimpleAxis(name="x", size=4)
+    fold = SimpleAxis(name="fold", size=2)
+
+    def write(name):
+        w = TensorWriter()
+        w.add_channel([axis], "obs")
+        n = np.array([[51., 49.], [42., 38.], [39., 41.], [60., 60.]])
+        w.add_process(Sample([axis, fold], n), "sig", "obs", signal=True, fold_axis=-1)
+        w.add_process(np.array([26., 18., 41., 12.]), "bg", "obs")
+        w.add_data(np.array([132., 93., 125., 126.]), "obs")
+        w.add_norm_systematic("tilt", "bg", "obs", 1.08)
+        return str(w.write(tmp_path, name))
+
+    path = write("model")
+    opts = ["--mcStatDebias", "kfold", "--mcStatDebiasCov", "sandwich"] if folded else []
+    common = ["--unblind", ".*", "--covMode", "fisher", *opts]
+
+    def run(label, card, *flags, sample="0"):
+        dest = tmp_path / label
+        assert cli.main([card, "-o", str(dest), "-t", sample, *common, *flags]) == 0
+        with h5py.File(dest / "fitresults.hdf5") as saved:
+            result = io_tools.get_fitresult(saved)
+            return {key: result[key] for key in (
+                "chi2", "ndfsat", "mcstat_gof_q", "mcstat_gof_pvalue",
+                "postfit_profile", "chi2_saturated", "mcstat_pvalue_saturated",
+            ) if key in result}
+
+    reference = run("source", path)
+    assert reference["postfit_profile"] and reference["ndfsat"] > 0
+    load = ["--noFit", "--externalPostfit", str(tmp_path / "source" / "fitresults.hdf5")]
+    replay = run("replay", path, *load, "--saveHists")
+    assert replay["postfit_profile"]
+    assert replay["chi2"] == reference["chi2"]
+    assert replay["ndfsat"] == reference["ndfsat"]
+    fixed = run("fixed", path, *load, "--noPostfitProfileBB")
+    assert not fixed["postfit_profile"] and fixed["chi2_saturated"] == reference["chi2"]
+    if folded:
+        p = reference["mcstat_gof_pvalue"]
+        assert np.isfinite(p) and replay["mcstat_gof_pvalue"] == p
+        assert replay["mcstat_gof_q"] == reference["mcstat_gof_q"]
+        assert fixed["mcstat_pvalue_saturated"] == p
+    for omitted in (
+        run("off", path, *load, "--noChi2"),
+        run("different_input", write("copy"), *load),
+        run("different_dataset", path, *load, sample="-1"),
+        run("different_model", path, *load, "--noBinByBinStat"),
+    ):
+        assert omitted == {"postfit_profile": False}
+
+    # Replacing the card at the old path can preserve even the likelihood
+    # value. A different input must not inherit the original plot label.
+    from pathlib import Path
+    Path(write("replacement")).replace(path)
+    assert run("replaced", path, *load) == {"postfit_profile": False}

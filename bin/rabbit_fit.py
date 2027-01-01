@@ -953,6 +953,36 @@ def _fit_datasets(args, indata):
                     yield key, "toy", obs, var, rng
 
 
+def _replay_saturated(fitter, args, key, nll):
+    """Restore a saved plot label only for the same sample and likelihood."""
+    if not fitter._external_point_complete or fitter._external_test is None:
+        return {}
+    saved_key, settings, stamp, previous_nll, fields = fitter._external_test
+    if (stamp != riotools.input_stamp(args.filename)
+            or saved_key != key or fields["ndfsat"] != fitter.ndfsat or not np.isfinite(nll)
+            or not np.isclose(nll, previous_nll, rtol=1.e-12, atol=1.e-9)):
+        return {}
+    # Compare model, data, blinding and fit settings by default. Only
+    # changes to output selection and replay controls are harmless here.
+    presentation = {
+        "outpath", "outname", "postfix", "verbose", "noColorLogger",
+        "noFit", "externalPostfit", "externalPostfitResult", "noPostfitProfileBB",
+        "saveHists", "saveHistsPerProcess", "computeHistErrors", "computeHistCov",
+        "computeHistErrorsPerProcess", "computeHistImpacts", "computeHistGaussianImpacts",
+        "computeVariations", "doImpacts", "globalImpacts", "gaussianGlobalImpacts",
+    }
+    current = {k: str(v) for k, v in vars(args).items() if k not in presentation}
+    if current != {k: v for k, v in settings.items() if k not in presentation}:
+        return {}
+    if fitter._fold_debias_active() and (
+        "mcstat_gof_pvalue" not in fields or fields.get("mcstat_gof_q") != fields["chi2"]
+    ):
+        return {}
+    if fitter.mcstat_debias_active and "mcstat_gof_pvalue" not in fields:
+        return {}
+    return fields
+
+
 def _run_single_jax_dataset(
     fitter: Any,
     indata: Any,
@@ -964,6 +994,7 @@ def _run_single_jax_dataset(
     do_blinding: bool,
     mappings: Sequence[Any] = (),
     toy_rng: Optional[np.random.Generator] = None,
+    result_key: Optional[str] = None,
 ) -> dict[str, Any]:
     fitter.defaultassign()
     # Apply --expectSignal if requested (sets initial POI values before Asimov/fit)
@@ -1473,8 +1504,12 @@ def _run_single_jax_dataset(
         if lcurve_out:
             out.update(lcurve_out)
 
-        if (not args.noChi2) and (not args.prefitOnly) and (not args.noFit) and (not fitter.constraints):
-            out.update(fitter.saturated_test(nll_red, no_hessian=args.noHessian))
+        if not (args.noChi2 or args.prefitOnly or fitter.constraints):
+            if not args.noFit:
+                out.update(fitter.saturated_test(nll_red, no_hessian=args.noHessian))
+            elif write_cov and fitter.external_cov_loaded:
+                out.update(_replay_saturated(fitter, args, result_key, nll_red))
+        if "ndfsat" in out:
             # The stock plotter selects the calibrated q and p-value only
             # on a saturated path. Without q it doubles nllvalreduced,
             # which would include the unbinned density in a joint fit.
@@ -1671,7 +1706,7 @@ def _run(args, parser, argv):
             raise ValueError(f"Duplicate fit result {key!r} requested")
         results_by_key[key] = _run_single_jax_dataset(
             fitter, indata, args,
-            dataset_kind=kind, nobs=obs, varnobs=var, toy_rng=rng,
+            dataset_kind=kind, nobs=obs, varnobs=var, toy_rng=rng, result_key=key,
             do_blinding=do_blinding and kind == "data", mappings=mappings,
         )
 
@@ -1694,6 +1729,7 @@ def _run(args, parser, argv):
         "systs": syst_names,
         "systgroups": [g.decode("utf-8") if isinstance(g, bytes) else str(g) for g in indata.systgroups],
         "input_file": str(args.filename),
+        "input_stamp": riotools.input_stamp(args.filename),
         "args": {k: str(v) for k, v in vars(args).items()},
     }
 

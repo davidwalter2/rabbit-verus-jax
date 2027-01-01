@@ -384,6 +384,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.external_cov_mask: Optional[np.ndarray] = None
         self._external_frozen_mask: Optional[np.ndarray] = None
         self._external_point_complete = False
+        self._external_test = None
         self.minimizer_result: Any = None
         self._last_minimizer_method: str = ""
         self.status: int = 0
@@ -970,6 +971,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.external_cov_mask = None
         self._external_frozen_mask = None
         self._external_point_complete = False
+        self._external_test = None
 
     def defaultassign(self) -> None:
         self.xdefaultassign()
@@ -1106,6 +1108,10 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                     ):
                         cov_ext = cov_cand
                 point_ok = res_ext.get("status", 0) == 0
+                if point_ok and cov_ext is not None and isinstance(metadata, dict):
+                    result_key = ("results_" + fitresult_key if fitresult_key is not None
+                                  else "results" if "results" in fext else "results_asimov")
+                    self._external_test = io_tools.saved_plot_test(res_ext, metadata, result_key)
                 if isinstance(metadata, dict):
                     saved_frozen, prior_rows = _saved_freeze_masks(
                         metadata, parms_ext, res_ext, cov_ext
@@ -4118,7 +4124,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         keys = ("x", "x0", "frozen_mask", "frozen_params", "_has_frozen", "cov", "cov_curv",
                 "bread", "mcstat_extra_var", "minimizer_result", "status", "edmval",
                 "_last_minimizer_method", "snapshot_file", "external_cov_loaded", "external_cov_mask",
-                "_external_frozen_mask", "_external_point_complete")
+                "_external_frozen_mask", "_external_point_complete", "_external_test")
         saved = {k: getattr(self, k) for k in keys}
         beta = self.bbstat.beta if self.bbstat.enabled else None
         try:

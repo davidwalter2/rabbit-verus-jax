@@ -78,6 +78,14 @@ when the reduced likelihood includes unbinned terms or the output
 keeps bin-by-bin parameters fixed. For old JAX files without this flag,
 read the stored probability directly or regenerate the file.
 
+A `--noFit --externalPostfit` replay can display the original saturated
+statistic and calibration without another fit. This requires a complete
+JAX result with an input stamp, the same dataset key, matching fit
+options, parameter selection and reduced likelihood. The input path,
+inode, size and modification time must match. Changing the histogram
+outputs is allowed. Snapshots, transfers and older unstamped files do
+not reuse this label.
+
 With ordinary `--covMode sandwich`, the profiled histogram χ² for a
 regularized fit or an external likelihood term uses the inverse fit
 curvature to propagate changes in the inputs. Reloading a saved sandwich

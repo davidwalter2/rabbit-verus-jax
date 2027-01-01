@@ -543,6 +543,28 @@ _SATURATED_FIELDS = (
 )
 
 
+def input_stamp(filename):
+    """Identify a local input without a second read of the card."""
+    try:
+        info = Path(filename).stat()
+    except OSError:
+        return None
+    return f"{info.st_ino}/{info.st_size}/{info.st_mtime_ns}"
+
+
+def saved_plot_test(result, metadata, key):
+    """Retain only the settings and scalars needed to recognize an exact replay."""
+    if (metadata.get("engine") != "rabbit_verus_jax"
+            or not metadata.get("input_stamp") or result.get("status") != 0
+            or not isinstance(metadata.get("args"), dict)
+            or not (result.get("postfit_profile") or "chi2_saturated" in result)
+            or not all(k in result for k in ("chi2", "ndfsat", "nllvalreduced"))):
+        return None
+    fields = {k: result[k] for k in _SATURATED_FIELDS if k.startswith("mcstat_gof_") and k in result}
+    fields.update(chi2=result["chi2"], ndfsat=result["ndfsat"], ndf=result["ndfsat"])
+    return key, metadata["args"], metadata["input_stamp"], result["nllvalreduced"], fields
+
+
 def _scan_histograms(scans):
     """Rabbit's plotter reads a categorical scan axis and multiplies ΔNLL by two."""
     seen = set()
