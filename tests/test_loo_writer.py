@@ -52,7 +52,11 @@ def test_write_read_split(tmp_path, sparse, kind):
     assert card.mcstat_fold_variation_policy == "shared_per_bin"
     opts = _default_options(mcStatDebias="kfold", noBinByBinStat=True, allowNegativeParam=True)
     fitter = JaxFitter(card, Mu(card, allowNegativeParam=True), opts)
-    np.testing.assert_array_equal(fitter._sumw2_folds_j[:, :, 1], 0)
+    if sparse:
+        assert fitter._sumw2_folds_j.shape == (4, card.norm.nnz)
+        np.testing.assert_array_equal(fitter._sumw2_folds_j[:, card.norm.indices[:, 1] == 1], 0)
+    else:
+        np.testing.assert_array_equal(fitter._sumw2_folds_j[:, :, 1], 0)
     got = fitter._compute_fold_yields_jax(jnp.array([1.2, 1.]), fitter._model_tensors())
     expected = []
     for omit in range(3, -1, -1):

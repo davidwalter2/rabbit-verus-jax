@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import math
 
 import jax.numpy as jnp
 import numpy as np
@@ -58,18 +57,6 @@ def profile_correction(u, dref, vref, split, total, static_lite):
     return jnp.sum(vk.mcstat_loo_profile_correction(split_now, cur, split_ref, vref))
 
 
-def expand_nominals(values, norm):
-    """Align sparse nominal and variance entries with the fitter's bin layout."""
-    rows, cols = norm.indices.T
-    if (np.any(rows < 0) or np.any(rows >= norm.shape[0])
-            or np.any(cols < 0) or np.any(cols >= norm.shape[1])
-            or len(np.unique(rows * np.int64(norm.shape[1]) + cols)) != len(rows)):
-        raise ValueError("Invalid or duplicate sparse nominal coordinates")
-    result = np.zeros((len(values), *norm.shape), dtype=values.dtype)
-    result[:, rows, cols] = values
-    return result
-
-
 def prepare(fit, data, nf, vf, logk, lf, min_ks, max_dev, chunk):
     """Apply guards to private copies of the raw folds. Keep split logk read-only."""
     if not all(np.isfinite(v) and v >= 0 for v in (min_ks, max_dev, fit.mcstat_fold_bound)):
@@ -78,33 +65,17 @@ def prepare(fit, data, nf, vf, logk, lf, min_ks, max_dev, chunk):
         raise ValueError("Expected taper or tanh for mcStatFoldBoundForm")
     if fit.mcStatDebiasCov == "dataPropagated":
         raise ValueError("dataPropagated covariance does not propagate the fold templates")
-    norm = fit._norm_dense_np
     diagnostics = {}
-    optout, shared = protection_masks(
-        norm, fit._sumw_np, fit._sumw2_np, nf, vf, logk, lf, min_kstat=min_ks,
-        max_dev=max_dev, systematic_type=fit.systematic_type, chunk_bins=chunk, diagnostics=diagnostics,
-    )
-    delta = getattr(data, "logk_folds_delta", None)
-    if delta is not None:
-        # Sparse deltas act only on the indicated symmetric nuisance columns.
-        # Other, shared variations may use both components of mthetaalpha.
-        rows, cols = data.norm.indices.T
-        fit._loo_syst_idx = jnp.asarray(data.mcstat_folded_syst_idx, dtype=jnp.int32)
-        fit._logk_folds_obs_2d_j = jnp.asarray(delta, dtype=fit.dtype)
-        fit._logk_folds_j = fit._logk_folds_obs_2d_j
-        if max_dev > 0:
-            for start in range(0, len(rows), chunk):
-                r, c = rows[start:start + chunk], cols[start:start + chunk]
-                d = np.linalg.norm(delta[:, start:start + chunk], axis=-1)
-                if fit.systematic_type == "normal":
-                    n = np.abs(norm[r, c])
-                    d = np.divide(d, n, out=np.zeros_like(d), where=n > 0)
-                else:
-                    d[_replica_nominals(nf[:, r, c]) == 0] = 0
-                dev = math.sqrt(len(nf) - 1) * np.max(d, axis=0)
-                diagnostics["maximum"] = max(diagnostics.get("maximum", 0.), float(np.max(dev, where=~optout[r, c], initial=0.)))
-                flag = dev > max_dev
-                shared[r, c] = flag & ~optout[r, c]
+    if fit.sparse:
+        from . import sparse_loo
+        if logk is not None or lf is not None:
+            raise ValueError("Sparse MC-stat cards require sparse response tensors")
+        optout, shared = sparse_loo.prepare(fit, data, nf, vf, min_ks, max_dev, chunk, diagnostics)
+    else:
+        optout, shared = protection_masks(
+            fit._norm_dense_np, fit._sumw_np, fit._sumw2_np, nf, vf, logk, lf, min_kstat=min_ks,
+            max_dev=max_dev, systematic_type=fit.systematic_type, chunk_bins=chunk, diagnostics=diagnostics,
+        )
     logger.info(
         "Delete-one MC-stat (%d folds): %d low-statistics templates opted out, "
         "%d noisy templates shared, maximum scaled deviation %s",
@@ -113,6 +84,8 @@ def prepare(fit, data, nf, vf, logk, lf, min_ks, max_dev, chunk):
     )
     fit.mcstat_fold_optout_templates = optout
     fit.mcstat_fold_shared_templates = shared
+    if fit.sparse:
+        return
     fit._loo_shared = jnp.asarray((optout | shared)[:fit.nbins])
     if fit.systematic_type == "log_normal":
         empty = np.zeros(fit.nbins, dtype=bool)
@@ -133,35 +106,23 @@ def check_observations(fit, nobs):
 
 def replica_norms(fit, raw, logk, split, rnorm, theta, mta):
     """Contract split variations before applying sharing masks and bounds."""
+    if fit.sparse:
+        from . import sparse_loo
+        return sparse_loo.replicas(fit, raw, split, rnorm, theta, mta)
     k = raw.shape[0]
     replicas = replica_nominals(raw)
-    mult = fit.systematic_type == "log_normal"
     if not fit._has_logk:
         return replicas * rnorm
-    if fit._logk_is_sparse:
-        # Only the nominal and contracted shifts need dense (bin, process)
-        # scratch space. No dense [k, bins, processes, systematics] expansion.
-        rows, cols = fit._norm_rows, fit._norm_cols
-        vals = jnp.zeros_like(fit._norm_vals).at[fit._lk_rows].add(
-            fit._lk_vals * mta[fit._lk_cols]
-        )
-        full = jnp.zeros_like(fit._norm_dense_j).at[rows, cols].add(vals)[:fit.nbins]
-        variation = full
-        if split is not None:
-            delta = split @ theta[fit._loo_syst_idx]
-            shift = jnp.zeros((k, fit.nbinsfull, fit.nproc), dtype=raw.dtype)
-            variation = full + shift.at[:, rows, cols].set(delta)[:, :fit.nbins]
-    else:
-        full = fit._logk_matvec(logk, mta, full=False)
-        variation = full
-        if split is not None:
-            variation = fit._logk_folds_matvec(split, mta)
-            if not mult:
-                variation = vk.mcstat_loo_rescale(variation, k)
+    full = fit._logk_matvec(logk, mta, full=False)
+    variation = full
+    if split is not None:
+        variation = fit._logk_folds_matvec(split, mta)
+        if fit.systematic_type == "normal":
+            variation = vk.mcstat_loo_rescale(variation, k)
     return shifted_replicas(fit, replicas, rnorm, full, variation, split is not None)
 
 
-def shifted_replicas(fit, replicas, rnorm, full, variation, split):
+def shifted_replicas(fit, replicas, rnorm, full, variation, split, *, additive=None):
     """Common response, including the coupling among all deleted replicas."""
     mult = fit.systematic_type == "log_normal"
     if split:
@@ -172,4 +133,6 @@ def shifted_replicas(fit, replicas, rnorm, full, variation, split):
             )
     if mult:
         return vk.mcstat_fold_yield_log_normal(replicas, rnorm, variation)
-    return vk.mcstat_fold_yield_normal(replicas, rnorm, variation, fit._additive_scale[:fit.nbins])
+    if additive is None:
+        additive = fit._additive_scale[:fit.nbins]
+    return vk.mcstat_fold_yield_normal(replicas, rnorm, variation, additive)

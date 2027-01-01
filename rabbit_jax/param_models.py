@@ -65,10 +65,14 @@ def _decode_name(name: Any) -> str:
     return name.decode("utf-8") if isinstance(name, bytes) else str(name)
 
 
-def _norm_dense(indata: Any) -> jax.Array:
+def _norm_process(indata: Any, proc_idx: int) -> jax.Array:
+    """The ABCD models only need one nominal process column."""
     if getattr(indata, "sparse", False):
-        return jnp.asarray(indata.norm.to_dense(), dtype=indata.dtype)
-    return jnp.asarray(indata.norm, dtype=indata.dtype)
+        rows, cols = indata.norm.indices.T
+        selected = cols == proc_idx
+        values = jnp.asarray(indata.norm.values[selected], dtype=indata.dtype)
+        return jnp.zeros(indata.norm.shape[0], dtype=indata.dtype).at[rows[selected]].add(values)
+    return jnp.asarray(indata.norm, dtype=indata.dtype)[:, proc_idx]
 
 
 # =============================================================================
@@ -2277,7 +2281,7 @@ class ABCD(JaxParamModel):
             )
         self.n_bins = n
 
-        norm_proc = _norm_dense(indata)[:, proc_idx]
+        norm_proc = _norm_process(indata, proc_idx)
         self.mc_factor_D = _vk.abcd_mc_factor_d(
             norm_proc[idx_A], norm_proc[idx_B], norm_proc[idx_C], norm_proc[idx_D]
         )
@@ -2428,7 +2432,7 @@ class ExtendedABCD(JaxParamModel):
                 )
         self.n_bins = n
 
-        norm_proc = _norm_dense(indata)[:, proc_idx]
+        norm_proc = _norm_process(indata, proc_idx)
         self.mc_factor_D = _vk.extended_abcd_mc_factor_d(
             norm_proc[idx_A],
             norm_proc[idx_B],
@@ -2673,7 +2677,7 @@ class SmoothABCD(JaxParamModel):
 
         self.basis = _chebyshev_basis(smooth_ax_A, self.order, indata.dtype)
 
-        norm_proc = _norm_dense(indata)[:, proc_idx]
+        norm_proc = _norm_process(indata, proc_idx)
         self.mc_factor_D = _vk.abcd_mc_factor_d(
             norm_proc[np.concatenate(outer_global_indices["A"])],
             norm_proc[np.concatenate(outer_global_indices["B"])],
@@ -2931,7 +2935,7 @@ class SmoothExtendedABCD(JaxParamModel):
 
         self.basis = _chebyshev_basis(smooth_ax_A, self.order, indata.dtype)
 
-        norm_proc = _norm_dense(indata)[:, proc_idx]
+        norm_proc = _norm_process(indata, proc_idx)
         self.mc_factor_D = _vk.extended_abcd_mc_factor_d(
             norm_proc[np.concatenate(outer_global_indices["A"])],
             norm_proc[np.concatenate(outer_global_indices["B"])],
