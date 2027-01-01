@@ -982,6 +982,8 @@ def _chol_inv(M: np.ndarray) -> np.ndarray | None:
 
 
 _FACE_DTYPE = np.longdouble
+# Use the same change of basis for the tangent space and normal forces.
+_FACE_REFINEMENT_RATIO = np.cbrt(np.finfo(float).eps)
 
 
 def _face_product(weights, faces, offset=None):
@@ -1080,7 +1082,7 @@ def face_tangent_basis(A: np.ndarray) -> np.ndarray:
             left, sv, vh = scipy.linalg.svd(faces)
             rank = len(faces)
         Zf = vh[rank:].T
-        if rank > 1 and sv[rank - 1] < np.cbrt(np.finfo(float).eps) * sv[0]:
+        if rank > 1 and sv[rank - 1] < _FACE_REFINEMENT_RATIO * sv[0]:
             # Form well scaled linear combinations of the original rows
             # with extended accumulation before computing the null space.
             basis = _face_product(left[:, :rank].T, faces) / sv[:rank, None]
@@ -1211,7 +1213,7 @@ def active_faces(
         if units is not None:
             normals = np.ldexp(normals, -units)
             mu, _, rank, sv = np.linalg.lstsq(normals, g[F], rcond=None)
-        if rank == len(active) and sv[-1] < np.sqrt(np.finfo(float).eps) * sv[0]:
+        if rank == len(active) and sv[-1] < _FACE_REFINEMENT_RATIO * sv[0]:
             # The gradient may have a component along the faces. Solving
             # again in the original ill-conditioned basis can turn a small
             # part of that component into a large spurious multiplier.

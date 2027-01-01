@@ -450,3 +450,34 @@ def test_release_of_scaled_linear_combination():
                                lower=np.zeros(3), upper=np.zeros(3))
     assert [v["release_dnll"] for v in fit["active"]] == [0., 0., 0.]
     assert fit["release_dnll_joint"] > 0.
+
+
+@pytest.mark.parametrize("precision", ["native", "float64"])
+@pytest.mark.parametrize("orientation", [1., -1.])
+def test_weak_bound_with_unit_tangent_step(orientation, precision, monkeypatch):
+    from rabbit_jax.constraints import active_faces
+
+    if precision == "float64":
+        monkeypatch.setattr("rabbit_jax.constraints._FACE_DTYPE", np.float64)
+    # The binary rows annihilate tangent exactly. With unit curvature
+    # this adds 0.5 to the EDM without changing either multiplier.
+    a = np.array([1., 1., 2., 0.])
+    tangent = np.array([-.5, -.5, .5, .5])
+    lo, hi = np.zeros(2), np.full(2, np.inf)
+    if orientation < 0:
+        lo[1], hi[1] = -np.inf, 0.
+    for power in (20, 22, 24):
+        b = a + 2.**-power * np.array([-1., 1., 0., 0.])
+        rows = np.stack([a, orientation*b])
+        np.testing.assert_array_equal(rows @ tangent, np.zeros(2))
+        for sign in (-1., 1.):
+            for weak in (1., 2.**-6, -2.**-6):
+                mu = np.array([1., orientation*weak])
+                score = rows.T @ mu + sign*tangent
+                live, weights, _ = active_faces(score, np.zeros(2), rows, lo, hi,
+                                                np.arange(4), 1.e-5)
+                if weak > 0.:
+                    np.testing.assert_array_equal(live, [0, 1])
+                    np.testing.assert_allclose(weights, mu, rtol=0., atol=1.e-7)
+                else:
+                    np.testing.assert_array_equal(live, [0])

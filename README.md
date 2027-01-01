@@ -378,18 +378,18 @@ and to covariance recovery from saved parameters.
 
 For nearly parallel bounds, the fitter solves for the multipliers
 in a rescaled basis and refines them before testing their signs.
-This reduces the sensitivity of the active set to small displacements
-along the bounds. If different units make independent bounds appear
+The same singular value threshold controls both this refinement and
+the tangent basis. This reduces errors in the active set when the
+gradient has a component along the bounds. If different units make independent bounds appear
 dependent, the fitter retries the rank check after rescaling each row by
 a power of two. It uses the new basis only if the rows then have full
 rank and reports multipliers in the original units. Genuinely dependent
-bounds retain the minimum-norm convention. A bound has no individual
-release gain if removing it leaves the same rank. Each `release_dnll`
+bounds retain the minimum-norm convention. Each `release_dnll`
 estimates how much the local quadratic loss can fall when one bound
 is removed while the others remain held. The fitter rescales independent
 combinations of nearly parallel rows to evaluate the covariance along
-their intersection. A redundant bound has zero
-individual gain even when releasing all the bounds has a large effect.
+their intersection. A bound has zero individual gain if removing it
+leaves the same rank, even when releasing all bounds has a large effect.
 
 For expensive external callbacks under constrained `trust-constr` fits, you can skip the final dense Hessian and post-fit covariance during minimization with `--noHessian --noEDM` (checking convergence directly from `minimizer_status` / `minimizer_result` in `fitresults.hdf5`), then run a second pass with `--externalPostfit <pass1.hdf5> --noFit` to compute post-fit uncertainties.
 
