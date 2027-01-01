@@ -471,7 +471,13 @@ def test_priority2a_grouped_traditional_impacts_match_upstream(
     # 1) Exact labels and values for `slope_signal`
     vals_ss, lbls_ss = io_tools.read_impacts_poi(res, "slope_signal", grouped=True, add_total=False)
     lbl_list = lbls_ss.tolist()
-    assert lbl_list == ["slopes", "slopes_background", "slopes_signal", "stat", "binByBinStat"], lbl_list
+    # The reference writer also creates a group for each nuisance booked
+    # without explicit groups, including the unconstrained slope.
+    groups = [
+        "bkg_2_norm", "bkg_norm", "norm", "slope_signal",
+        "slopes", "slopes_background", "slopes_signal",
+    ]
+    assert lbl_list == [*groups, "stat", "binByBinStat"], lbl_list
     assert "Total" not in lbl_list
 
     ss_map = dict(zip(lbl_list, vals_ss.tolist()))
@@ -535,7 +541,7 @@ def test_priority2a_grouped_traditional_impacts_match_upstream(
     assert p_nobb.returncode == 0, p_nobb.stderr
     res_nobb = io_tools.get_fitresult(out_nobb)
     _, lbls_nobb = io_tools.read_impacts_poi(res_nobb, "slope_signal", grouped=True, add_total=False)
-    assert lbls_nobb.tolist() == ["slopes", "slopes_background", "slopes_signal", "stat"]
+    assert lbls_nobb.tolist() == [*groups, "stat"]
 
     # 6) Check metadata & wums fallback WARNING on the same run
     assert "meta_info" in meta and isinstance(meta["meta_info"], dict)
