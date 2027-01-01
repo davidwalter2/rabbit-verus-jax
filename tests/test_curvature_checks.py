@@ -542,3 +542,62 @@ def test_builtin_composite_keeps_batched_stationarity():
     data = _card(2)
     assert _can_batch_stationarity(
         CompositeParamModel([CompositeParamModel([Mu(data)]), Ones(data)]))
+
+
+@pytest.mark.parametrize("n", [1025, 6920])
+@pytest.mark.parametrize("fraction", [.99, 1.01])
+def test_weak_coordinate_stationarity(n, fraction):
+    """A tiny raw score can still move the distance across the EDM cutoff."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    weights = np.ones(n)
+    weights[[0, -1]] = [1.e8, 1.e-8]
+    score = np.zeros(n)
+    score[[0, -1]] = np.sqrt(2.e-5 * fraction * weights[[0, -1]] * [.94, .06])
+    edm = .5 * score @ (score / weights)
+    assert .5 * score[0]**2 / weights[0] < 1.e-5
+    assert abs(score[-1]) < 1.e-7 * abs(score[0])
+    calls = []
+
+    def product(v):
+        calls.append(1)
+        return weights * v
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product)
+    assert _stationary(fit, None) == (edm < 1.e-5)
+    assert len(calls) <= 1586
+
+
+def test_weak_coordinate_retry_checks_scaled_residual(monkeypatch):
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    weights = np.ones(n)
+    weights[[0, -1]] = [1.e8, 1.e-8]
+    score = np.zeros(n)
+    score[[0, -1]] = [40., 3.e-7]
+    calls = []
+
+    def solve(op, rhs, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            x = np.zeros_like(rhs)
+            x[0] = rhs[0] / weights[0]
+            return x, 0
+        # A solver reporting success without resolving the weak
+        # component still passes the original norm test.
+        assert kwargs["maxiter"] == 1024
+        assert rhs[-1] == score[-1] and rhs[0] == 0.
+        assert 0. < kwargs["atol"] < abs(score[-1])
+        return np.zeros_like(rhs), 0
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=lambda v: weights*v)
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    assert not _stationary(fit, None)
+    assert len(calls) == 2

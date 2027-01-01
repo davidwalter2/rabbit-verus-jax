@@ -245,12 +245,15 @@ inside composite models, so callbacks need no batching rule for the
 check. The temporary block occupies
 at most 8 MiB, plus work space for the products and eigensolver. This
 check does not compute a covariance. Above 1,024 floating parameters it
-tries up to 512 conjugate-gradient iterations. If that limit is reached
-with a finite step, a single retry uses 48 products to estimate row
-scales and up to 1,024 preconditioned iterations. The probes use
-a fixed sequence independent of toy generation. The retry starts at
-the last iterate and uses the same tolerance. The final check uses the
-residual and distance in the original coordinates. If the iterative
+tries up to 512 conjugate-gradient iterations. It retries once on
+reaching that limit with a finite step, or if a small residual still
+contains at least half of any nonzero score component. Such a component
+can contribute appreciably to the distance in a weakly measured direction.
+The retry uses 48 products to estimate row scales and up to 1,024
+preconditioned iterations to correct the last step. The probes use a
+fixed sequence independent of toy generation. After a retry the relative
+residual must be at most 0.000001 in both original and scaled coordinates.
+The distance always uses the original coordinates. If the iterative
 solve is inconclusive and a dense Hessian fits
 in memory, retry with `--minimizerMethod trust-exact` and omit
 `--precondition`. On a GPU, also set `RABBIT_SCIPY_TRUST_EXACT=1` in the
