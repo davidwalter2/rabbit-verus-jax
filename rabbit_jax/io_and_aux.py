@@ -2365,8 +2365,13 @@ class SimpleTensorWriter:
             unc_list = unc_list * len(process_list)
 
         kind = "normal" if add_to_data_covariance else self.systematic_type
+        # Keep the scalar and paired processes correlated even if the
+        # paired member is not first. Scalars have no SymDiff component.
+        split = symmetrize in ("linear", "quadratic") and any(
+            isinstance(u, (list, tuple, np.ndarray)) for u in unc_list
+        )
         for p, u in zip(process_list, unc_list):
-            var_name_out = name
+            var_name_out = name + "SymAvg" if split else name
             layout, norm = _sp.support(self.dict_norm[channel][p])
             if isinstance(u, (list, tuple, np.ndarray)):
                 if len(u) != 2:
@@ -2440,8 +2445,7 @@ class SimpleTensorWriter:
                 bins = (np.union1d(columns[0].indices, columns[1].indices)
                         if pair else columns[0].indices)
             else:
-                bins = (np.union1d(np.flatnonzero(norm), np.concatenate([_sp._entries(c)[0] for c in columns]))
-                        if add_to_data_covariance else np.flatnonzero(norm))
+                bins = np.flatnonzero(norm)
             layout, norm = (bins, len(norm)), norm[bins]
 
         def shift(column):

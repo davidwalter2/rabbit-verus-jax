@@ -6,7 +6,7 @@ import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 
 from . import _verified_kernels as vk
-from .writer_sparse import support
+from .writer_sparse import support, take
 
 
 def precision(writer, channels, data_var):
@@ -29,8 +29,21 @@ def precision(writer, channels, data_var):
         cov = np.array(writer.data_covariance, dtype=np.float64, copy=True)
     if cov.shape != (n, n) or not np.isfinite(cov).all():
         raise ValueError(f"Expected a finite data covariance of shape {(n, n)}")
-    if not np.allclose(cov, cov.T, atol=1e-12, rtol=1e-10):
-        raise ValueError("Data covariance must be symmetric")
+    # Test symmetry on the correlation scale. A nearly independent pair
+    # can accumulate roundoff larger than its tiny off-diagonal entry.
+    if np.any(cov.diagonal() < 0):
+        raise ValueError("Data covariance has a negative diagonal")
+    sigma = np.sqrt(cov.diagonal())
+    for i in range(0, n, 1024):
+        a = slice(i, i + 1024)
+        for j in range(0, i + 1, 1024):
+            b = slice(j, j + 1024)
+            delta = cov[a, b] - cov[b, a].T
+            if np.any(np.abs(delta) > 1.e-10 * sigma[a, None] * sigma[None, b]):
+                raise ValueError("Data covariance must be symmetric")
+            cov[a, b] -= 0.5 * delta
+            if i != j:
+                cov[b, a] = cov[a, b].T
 
     spans = []
     i = 0
@@ -51,12 +64,20 @@ def precision(writer, channels, data_var):
         chunk = names[start:start + width]
         shifts = np.zeros((n, len(chunk)), dtype=np.float64)
         for key, rows in spans:
-            for process in writer.dict_logkavg[key].values():
+            for proc, process in writer.dict_logkavg[key].items():
+                nominal = writer.dict_norm[key][proc]
                 for col, name in enumerate(chunk):
-                    if name in process:
-                        layout, values = support(process[name])
-                        idx = rows if layout is None else layout[0].astype(np.int64) + rows.start
-                        shifts[idx, col] += values
+                    if name not in process:
+                        continue
+                    # Match book_logk on each process before summing. This
+                    # also drops a negative yield clipped to zero at booking.
+                    layout, values = support(process[name])
+                    if layout is None:
+                        shifts[rows, col] += np.where(nominal != 0., values, 0.)
+                    else:
+                        bins = layout[0]
+                        idx = bins.astype(np.int64) + rows.start
+                        shifts[idx, col] += np.where(take(nominal, bins) != 0., values, 0.)
         for i in range(0, n, 1024):
             left = slice(i, i + 1024)
             for j in range(0, i + 1, 1024):

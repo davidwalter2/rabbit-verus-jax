@@ -66,3 +66,74 @@ def test_invalid_covariance_fails_before_output(tmp_path, bad):
     with pytest.raises(ValueError, match="covariance"):
         w.write(tmp_path)
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("sparse,csr", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("signed", [True, False])
+def test_absorption_uses_each_nominal_support(tmp_path, sparse, csr, signed):
+    from scipy.sparse import csr_array
+    w = TensorWriter(sparse=sparse, allow_negative_expectation=signed)
+    w.add_channel([SimpleAxis(name="x", size=4)])
+    w.add_data(np.ones(4), "ch0")
+
+    def col(x):
+        return csr_array([x]) if csr else np.asarray(x)
+
+    y = np.array([-6., 0., 3., 0.])
+    w.add_process(col(y), "A", variances=np.ones(4))
+    w.add_process(col([0., 1., 4., 2.]), "B")
+    for i in range(20):
+        w.add_systematic(col(y), f"same{i}", "A", "ch0", add_to_data_covariance=True)
+    w.add_systematic(col([1., 1., 2., 3.]), "shape", "A", "ch0",
+                     as_difference=True, add_to_data_covariance=True)
+    w.add_systematic(col([1., 1., -.5, 0.]), "shape", "B", "ch0",
+                     as_difference=True, add_to_data_covariance=True)
+    w.add_norm_systematic("explicit", "B", "ch0", 1.02)
+    data = FitInputData(w.write(tmp_path))
+    shift = [float(signed), 1., 1.5, 0.]
+    expected = np.eye(4) + np.outer(shift, shift)
+    np.testing.assert_allclose(data.data_cov_inv, np.linalg.inv(expected), atol=2.e-14)
+
+
+@pytest.mark.parametrize("symmetrize", ["linear", "quadratic"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("absorbed", [False, True])
+def test_mixed_normalizations(tmp_path, symmetrize, reverse, absorbed):
+    w = TensorWriter(systematic_type="normal")
+    w.add_channel([SimpleAxis(name="x", size=2)])
+    w.add_data(np.array([10., 20.]), "ch0")
+    w.add_process(np.array([4., 8.]), "A")
+    w.add_process(np.array([8., 4.]), "B")
+    names, factors = ["A", "B"], [[1.5, .75], 1.25]
+    if reverse:
+        names.reverse()
+        factors.reverse()
+    w.add_norm_systematic("rate", names, "ch0", factors, symmetrize=symmetrize,
+                          add_to_data_covariance=absorbed)
+    terms = w.systscovariance if absorbed else w.get_systs()
+    assert set(terms) == {"rateSymAvg", "rateSymDiff"}
+    assert set(w.dict_logkavg["ch0"]["B"]) == {"rateSymAvg"}
+    np.testing.assert_array_equal(w.dict_logkavg["ch0"]["B"]["rateSymAvg"], [2., 1.])
+    if absorbed:
+        w.add_norm_systematic("other", "B", "ch0", 1.02)
+        data = FitInputData(w.write(tmp_path))
+        avg = np.array([3.5, 4.])
+        diff = np.array([.5, 1.])
+        k = 3 if symmetrize == "quadratic" else 1
+        expected = np.diag([10., 20.]) + np.outer(avg, avg) + k * np.outer(diff, diff)
+        np.testing.assert_allclose(data.data_cov_inv, np.linalg.inv(expected), atol=2.e-14)
+
+
+def test_covariance_symmetry_on_correlation_scale(tmp_path):
+    w = TensorWriter()
+    w.add_channel([SimpleAxis(name="x", size=2)])
+    w.add_process(np.array([1., 2.]), "A")
+    w.add_norm_systematic("other", "A", "ch0", 1.02)
+    matrix = np.array([[1.e6, 5.e-8], [0., 400.]])
+    w.add_data_covariance(matrix)
+    data = FitInputData(w.write(tmp_path))
+    np.testing.assert_allclose(data.data_cov_inv, np.linalg.inv((matrix + matrix.T) / 2),
+                               atol=1.e-22, rtol=1.e-13)
+    w.add_data_covariance([[1.e-15, 5.e-14], [0., 1.e-10]])
+    with pytest.raises(ValueError, match="symmetric"):
+        w.write(tmp_path, "bad")
