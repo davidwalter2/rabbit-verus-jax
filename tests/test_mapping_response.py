@@ -575,7 +575,7 @@ def test_saved_gaussian_impact_cli_reuses_response(tmp_path, monkeypatch):
     np.testing.assert_allclose(result["mappings"]["bins"]["chi2"], 392.0837655732777, rtol=1.e-10)
 
 
-@pytest.mark.parametrize("case", ["partial_scan", "partial_significance", "snapshot_no_hessian",
+@pytest.mark.parametrize("case", ["partial_scan", "partial_significance", "partial_fixed", "snapshot_no_hessian",
                                   "snapshot_no_edm", "refit_no_hessian", "refit", "frozen"])
 def test_profiled_chi2_needs_a_postfit_response(case, tmp_path, monkeypatch, caplog):
     import h5py
@@ -597,6 +597,7 @@ def test_profiled_chi2_needs_a_postfit_response(case, tmp_path, monkeypatch, cap
     extras = {
         "partial_scan": ["--noFit", "--scan", "sig", "--scanPoints", "1"],
         "partial_significance": ["--noFit", "--significance", "sig"],
+        "partial_fixed": ["--noFit", "--noPostfitProfileBB"],
         "snapshot_no_hessian": ["--noFit", "--noHessian"],
         "snapshot_no_edm": ["--noFit", "--noEDM"],
         "refit_no_hessian": ["--noHessian"], "refit": [],
@@ -636,6 +637,7 @@ def test_profiled_chi2_needs_a_postfit_response(case, tmp_path, monkeypatch, cap
         assert "Failed to compute chi2" in caplog.text
         if case == "refit_no_hessian":
             assert not fit.external_cov_loaded and fit.external_cov_mask is None
+            assert np.isnan(result["variances"]).all()
         if case.startswith("partial"):
             assert fit.external_cov_loaded
             np.testing.assert_array_equal(fit.external_cov_mask, [True, False])
@@ -647,6 +649,8 @@ def test_profiled_chi2_needs_a_postfit_response(case, tmp_path, monkeypatch, cap
         with h5py.File(exported) as saved:
             reread = io_tools.get_fitresult(saved)
             assert "cov" not in reread
+            if case == "refit_no_hessian":
+                assert np.isnan(reread["parms"].get().variances()).all()
             if case.startswith("partial"):
                 widths = reread["parms"].get().variances()
                 assert np.isfinite(widths[0]) and np.isnan(widths[1])
@@ -870,3 +874,31 @@ def test_sandwich_impact_response(tmp_path, debias):
         manual = f.gaussian_global_impacts_parms(cov=c)[0]
         np.testing.assert_allclose(manual[0, 1], c[0, 1], rtol=1.e-10)
     assert restored.cov_curv is None
+
+
+@pytest.mark.parametrize("no_hessian", [False, True])
+def test_prefit_only_omits_parameter_impacts(no_hessian, monkeypatch):
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    cli = _load_rabbit_fit_module()
+    fit = _debiased(4, "lite", batch=None)
+    args = cli.make_parser().parse_args([
+        "input.h5", "--prefitOnly", "--mcStatDebias", "kfold", "--saveHists",
+        "--doImpacts", "--globalImpacts", "--gaussianGlobalImpacts",
+        "--computeHistErrors", "--computeHistGaussianImpacts",
+        *(["--noHessian"] if no_hessian else []),
+    ])
+    cli._check_hessian_options(args, cli.make_parser())
+    hists = []
+    class Bins(_Identity):
+        has_data = False
+
+    monkeypatch.setattr(cli, "_save_observed_hists", lambda *a: None)
+    monkeypatch.setattr(cli, "_add_expected_hists_to_bucket", lambda *a, **kw: hists.append(kw))
+    result = cli._run_single_jax_dataset(
+        fit, fit.indata, args, dataset_kind="data", nobs=fit.indata.data_obs,
+        varnobs=None, do_blinding=False, mappings=[Bins()],
+    )
+    assert len(hists) == 1 and hists[0]["prefit"]
+    assert np.isfinite(hists[0]["gaussian_impacts"]).all()
+    assert np.isfinite(hists[0]["var"]).all()
+    assert not any("impacts" in key for key in result)

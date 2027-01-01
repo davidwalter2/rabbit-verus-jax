@@ -283,3 +283,12 @@ def test_no_hessian_permitted_outputs(options):
     parser = cli.make_parser()
     args = parser.parse_args(["input.h5", "--noHessian", *options])
     cli._check_hessian_options(args, parser)
+
+
+def test_prefit_only_rejects_significance_before_loading_card(capsys):
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    cli = _load_rabbit_fit_module()
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["missing.h5", "--prefitOnly", "--significance"])
+    assert exc.value.code == 2
+    assert "--significance requires a postfit point" in capsys.readouterr().err

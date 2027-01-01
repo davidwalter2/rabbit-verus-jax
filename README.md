@@ -107,7 +107,14 @@ For a new fit, `--noHessian` disables postfit uncertainties and
 covariance-dependent impacts. Use `--saveHists --noChi2` for central
 histograms alone. In a second pass with `--externalPostfit FILE --noFit`,
 a complete stored covariance can supply error bars. Leave Hessian
-evaluation enabled for the full set of diagnostics.
+evaluation enabled for the full set of diagnostics. When the fit skips
+the covariance, the saved parameter variances are NaN. Histograms can
+still be written, with postfit χ² omitted if no complete covariance is
+available.
+
+With `--prefitOnly`, the fitter omits parameter impacts and keeps
+requested prefit histogram impacts. Scans and significances need a
+postfit point.
 
 The one-dimensional `--scan` output includes `nll_scan_<parameter>` for
 `rabbit_plot_likelihood_scan.py`. Its `scan` axis stores the grid coordinates

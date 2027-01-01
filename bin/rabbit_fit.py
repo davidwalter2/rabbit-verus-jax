@@ -161,7 +161,9 @@ def _check_hessian_options(args: argparse.Namespace, parser: argparse.ArgumentPa
     """Reject unavailable uncertainties before opening the card or minimizing."""
     if not args.noHessian:
         return
-    needs = ["computeVariations", "globalImpacts", "gaussianGlobalImpacts"]
+    needs = ["computeVariations"]
+    if not args.prefitOnly:
+        needs.extend(("globalImpacts", "gaussianGlobalImpacts"))
     if args.globalAsymImpacts:
         needs.append("globalAsymImpactsLinearWarmstart")
     reuse = args.noFit and args.externalPostfit
@@ -738,6 +740,7 @@ def _save_hists(
     prefit: bool,
     profile: bool,
     gaussian_response: Optional[np.ndarray] = None,
+    covariance_available: bool = True,
 ) -> None:
     # All mappings here refer to this one fit. Never cache across fits or toys.
     @functools.cache
@@ -747,6 +750,8 @@ def _save_hists(
         return fitter._residual_response_modes(None)
 
     has_mcstat_extra = (not prefit) and fitter._has_mcstat_impact_groups()
+    if not args.noChi2 and not covariance_available:
+        logger.warning("Failed to compute chi2 for postfit histograms without a complete covariance")
     for mapping in mappings:
         if prefit and getattr(mapping, "skip_prefit", False):
             continue
@@ -757,7 +762,7 @@ def _save_hists(
                 inclusive=True,
                 compute_variance=bool(args.computeHistErrors),
                 compute_cov=bool(args.computeHistCov),
-                compute_chi2=(not bool(args.noChi2)) and bool(getattr(mapping, "has_data", True)),
+                compute_chi2=covariance_available and not args.noChi2 and bool(getattr(mapping, "has_data", True)),
                 _residual_modes=residual_modes,
                 compute_global_impacts=bool(args.computeHistImpacts),
                 compute_gaussian_global_impacts=bool(args.computeHistGaussianImpacts),
@@ -996,7 +1001,7 @@ def _run_single_jax_dataset(
         debias_cov_mode=_vd.DebiasCovMode(str(args.mcStatDebiasCov)),
         has_folds=bool(getattr(fitter, "_fold_debias_active", lambda: False)()),
         has_mcstat_m=bool(getattr(fitter, "mcstat_M", None) is not None),
-        want_global_impacts=bool(args.globalImpacts),
+        want_global_impacts=bool(args.globalImpacts and not args.prefitOnly),
         global_impacts_ok=True,
         has_external_postfit=(args.externalPostfit is not None),
         external_has_cov=bool(getattr(fitter, "external_cov_loaded", False)),
@@ -1115,6 +1120,10 @@ def _run_single_jax_dataset(
         systgroupidxs = [list(map(int, idxs)) for idxs in indata.systgroupidxs]
 
         write_cov = (not bool(args.noHessian)) or bool(getattr(fitter, "external_cov_loaded", False))
+        if plan.run_minimize and not write_cov:
+            # A missing uncertainty must not look like an exact measurement.
+            variances_rep.fill(np.nan)
+            covstatus = 0
         if args.noFit and not args.prefitOnly and not plan.recompute_cov:
             # Never turn prefit entries left over from a partial or parameter-only
             # snapshot into a complete covariance on a subsequent reload.
@@ -1124,6 +1133,8 @@ def _run_single_jax_dataset(
             else:
                 missing = ~fitter.external_cov_mask
                 changed = fitter._external_covariance_conflicts()
+                if np.any(changed & ~missing):
+                    logger.warning("Saved variances are invalid or incompatible with the current frozen parameters")
                 if np.any(missing | changed):
                     write_cov = False
                     variances_rep[missing | changed] = np.nan
@@ -1186,7 +1197,7 @@ def _run_single_jax_dataset(
                 (args.saveHists and mappings and args.computeHistGaussianImpacts))):
             gaussian_response = fitter._global_impact_response()
 
-        if args.doImpacts or args.globalImpacts or args.gaussianGlobalImpacts:
+        if not args.prefitOnly and (args.doImpacts or args.globalImpacts or args.gaussianGlobalImpacts):
             noi_indices = [npoi + npou + int(i) for i in indata.noiidxs if 0 <= int(i) < nsyst]
             target_indices = list(range(npoi)) + noi_indices
             target_names = [all_names[i] for i in target_indices]
@@ -1347,7 +1358,7 @@ def _run_single_jax_dataset(
                 _save_hists(
                     args, mappings, fitter, mappings_out,
                     prefit=False, profile=not bool(args.noPostfitProfileBB),
-                    gaussian_response=gaussian_response,
+                    gaussian_response=gaussian_response, covariance_available=write_cov,
                 )
 
         if args.computeSaturatedProjectionTests:
@@ -1437,6 +1448,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             and (args.scan is not None or args.significance is not None)):
         parser.error("Adjusted MC-stat profiles require curvature. Remove --noHessian "
                      "when requesting --scan or --significance.")
+    if args.prefitOnly and args.significance is not None:
+        parser.error("--significance requires a postfit point. Remove --prefitOnly.")
     if args.scan is not None:
         if args.prefitOnly:
             parser.error("--scan requires a postfit point. Remove --prefitOnly.")
