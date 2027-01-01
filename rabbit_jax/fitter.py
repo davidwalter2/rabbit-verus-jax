@@ -1927,7 +1927,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         # Lazy-compiled split-meat, linearized HVP/Fisher/split-meat, GPU Cholesky, no-bbb Hessian, and global-impact kernels
         self._jit_split_meat_chunk: Optional[Callable[..., Any]] = None
-        self._jit_residual_scores = wrap(self._residual_score_rows)
+        # A fresh callable keeps a retained JIT trace from supplying old
+        # blinding offsets after the fitter is re-armed.
+        self._jit_residual_scores = wrap(lambda *args: self._residual_score_rows(*args))
         self._jit_hessp_no_bbb_chunk: Optional[Callable[..., Any]] = None
         self._jit_beta_jvp_single: Optional[Callable[..., Any]] = None
         self._jit_beta_jvp_batch: Optional[Callable[..., Any]] = None

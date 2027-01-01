@@ -122,3 +122,35 @@ def test_frame_and_selective_unblinding():
     assert f is fit._jit_val_grad
     fit.blinding.arm(True)
     assert f is not fit._jit_val_grad
+
+
+def test_rearming_with_retained_residual_trace():
+    """A reference to an earlier compiled function must not keep its offsets live."""
+    import jax.numpy as jnp
+    from tests.test_loo_parity import _card
+    data = _card(4)
+    data.noiidxs = np.array([0])
+    options = _default_options(
+        allowNegativeParam=True, mcStatDebias="kfold", mcStatDebiasCov="sandwich",
+        binByBinStatMode="lite", binByBinStatType="normal-multiplicative",
+    )
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), options, do_blinding=True)
+    fit.defaultassign()
+    point = jnp.asarray([.99, -.03], dtype=fit.dtype)
+    rows = jnp.eye(fit.npar, dtype=fit.dtype)
+    retained = []
+    previous = None
+    for armed, shift in [(False, 0.), (True, .12), (True, .07), (False, 0.)]:
+        # Only synthetic translations on the artificial two-parameter card.
+        fit.blinding.values_poi_add = np.array([shift])
+        fit.blinding.values_theta = np.array([-.18])
+        fit.blinding.arm(armed)
+        retained.append(fit._jit_residual_scores)
+        inputs = (point, rows, *fit._current_args())
+        current = np.asarray(retained[-1](*inputs))
+        reference = np.asarray(fit._residual_score_rows(*inputs))
+        if previous is not None:
+            assert retained[-1] is not retained[-2]
+            assert not np.allclose(reference, previous)
+        np.testing.assert_allclose(current, reference, rtol=1.e-11, atol=1.e-11)
+        previous = reference
