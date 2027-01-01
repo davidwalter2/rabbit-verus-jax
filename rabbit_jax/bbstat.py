@@ -1002,28 +1002,19 @@ class JaxBinByBinStat:
             if self.binByBinStatMode == "full":
                 assert norm_j is not None
                 if getattr(self.indata, "betavar", None) is not None and full:
-                    n0 = (
-                        self.indata.norm.to_dense()
-                        if getattr(self.indata, "sparse", False)
-                        else self.indata.norm
-                    )
-                    n0 = jnp.asarray(n0, dtype=self.dtype)
+                    n0 = jnp.asarray(self.indata.norm, dtype=self.dtype)
                     dbeta = _vk.bb_betavar_dbeta(
                         betasel[:nbins], self.kstat[:nbins], self.betamask[:nbins]
                     )
                     responses = jnp.asarray(self.indata.betavar, dtype=self.dtype)
-                    procs = getattr(self.indata, "betavar_procs", None)
-                    if procs is None:
-                        var = jnp.einsum("ijk,jk->ik", responses, dbeta)
-                        norm_j = _vk.bb_betavar_apply_norm(norm_j, n0, var)
-                    else:
-                        # The reader validates index bounds and uniqueness. Contract
-                        # only the mapped columns and keep the response tensor compact.
-                        var = jnp.einsum("ijk,jk->ik", responses, dbeta[:, procs])
-                        updated = _vk.bb_betavar_apply_norm(
-                            norm_j[nbins:, procs], n0[nbins:, procs], var
-                        )
-                        norm_j = norm_j.at[nbins:, procs].set(updated, unique_indices=True)
+                    # The reader validates and normalizes both legacy and compact
+                    # cards. Only the masked bins are response destinations.
+                    procs = self.indata.betavar_procs
+                    var = jnp.einsum("ijk,jk->ik", responses, dbeta[:, procs])
+                    updated = _vk.bb_betavar_apply_norm(
+                        norm_j[nbins:, procs], n0[nbins:, procs], var
+                    )
+                    norm_j = norm_j.at[nbins:, procs].set(updated, unique_indices=True)
                 norm_j = jnp.where(betamask_sel, norm_j, betasel * norm_j)
                 nexp = jnp.sum(norm_j, axis=-1)
             elif self.proc_zero_var_mask is not None:

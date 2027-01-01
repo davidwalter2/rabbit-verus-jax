@@ -58,8 +58,8 @@ def test_compact_and_legacy_cards_match_for_yields_and_derivatives(tmp_path, sta
     legacy = FitInputData(_card(tmp_path / "old.hdf5", FULL, None))
     np.testing.assert_array_equal(compact.betavar_procs, PROCS)
     np.testing.assert_array_equal(compact.betavar, COMPACT)
-    assert legacy.betavar_procs is None
-    np.testing.assert_array_equal(legacy.betavar, FULL)
+    np.testing.assert_array_equal(legacy.betavar_procs, np.arange(NORM.shape[1]))
+    np.testing.assert_array_equal(legacy.betavar, FULL[2:])
     beta = jnp.array([[1.2, 0.8, 0.9], [0.7, 1., 1.3], [1., 1., 1.], [1., 1., 1.]])
     # sqrt(kstat) = 2. The zero-nominal destination stays zero.
     expected = np.array([[12., 16., 4.5], [5.6, 10., 15.6], [5.92, 15., 9.16], [7.06, 13., 0.]])
@@ -101,3 +101,43 @@ def test_corrupt_flat_size(tmp_path):
         f["hbetavariations"].attrs["original_shape"] = COMPACT.shape
     with pytest.raises(ValueError, match="hbetavariations"):
         FitInputData(path)
+
+
+@pytest.mark.parametrize("source", ["flat", "array", "shaped"])
+def test_legacy_observed_rows_never_feed_back(tmp_path, source):
+    legacy = FULL.copy()
+    legacy[:2] = 12345.
+    if source == "array":
+        card = FitInputData.from_arrays(
+            procs=["sig", "other", "bkg"], signals=["sig"], norm=NORM,
+            sumw2=NORM**2/4, data_obs=NORM[:2].sum(axis=1), betavar=legacy,
+        )
+    else:
+        path = _card(tmp_path / "legacy.h5", legacy, None)
+        if source == "shaped":
+            with h5py.File(path, "a") as f:
+                del f["hbetavariations"]
+                f["hbetavariations"] = legacy
+        card = FitInputData(path)
+    compact = FitInputData(_card(tmp_path / "compact.h5"))
+    np.testing.assert_array_equal(card.betavar, FULL[2:])
+    beta = jnp.ones_like(card.norm).at[0, 0].set(1.2)
+    old, new = (_prediction(c, "gamma") for c in (card, compact))
+    np.testing.assert_allclose(old(beta), new(beta), rtol=1e-13)
+    np.testing.assert_allclose(jax.jacfwd(old)(beta), jax.jacrev(new)(beta), atol=1e-13)
+
+
+@pytest.mark.parametrize("responses,indices", [(FULL, None), (COMPACT, PROCS)])
+def test_sparse_beta_rejected_before_densifying(monkeypatch, responses, indices):
+    from rabbit_jax.io_and_aux import SparseTensorData
+
+    norm = SparseTensorData(np.argwhere(NORM != 0.), NORM[NORM != 0.], NORM.shape)
+    def forbid(*_args, **_kw):
+        raise AssertionError("sparse norm densified")
+    monkeypatch.setattr(SparseTensorData, "to_dense", forbid)
+    with pytest.raises(NotImplementedError, match="Sparse inputs"):
+        FitInputData.from_arrays(
+            procs=["sig", "other", "bkg"], signals=["sig"], norm=norm,
+            sumw2=NORM**2/4, data_obs=NORM[:2].sum(axis=1),
+            betavar=responses, betavar_procs=indices,
+        )

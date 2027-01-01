@@ -1302,20 +1302,20 @@ class JaxFitInputData:
     ) -> tuple[Optional[jax.Array], Optional[np.ndarray]]:
         """Validate the process map and logical shape before loading the response tensor.
 
-        Cards without a map retain the legacy full-bin layout. A process map
-        identifies compact masked-only rows, even if it names every process.
+        Cards without a map store a legacy full-bin layout. Normalize both
+        formats to masked-only rows and an explicit process map on input.
         """
         if responses is None:
             if indices is not None:
                 raise ValueError("hbetavariationsprocs requires hbetavariations")
             return None, None
 
-        procs = None
+        if self.sparse:
+            raise NotImplementedError("Sparse inputs do not support beta variations")
         if indices is None:
+            procs = np.arange(self.nproc, dtype=np.int64)
             expected = (self.nbinsfull, self.nbins, self.nproc)
         else:
-            if self.sparse:
-                raise NotImplementedError("Compact beta variations require dense input")
             if (
                 indices.ndim != 1
                 or not 0 < indices.size <= self.nproc
@@ -1333,7 +1333,18 @@ class JaxFitInputData:
             raise ValueError(
                 f"hbetavariations has shape {shape} and {responses.size} entries, expected {expected}"
             )
-        values = read_h5_array(responses) if from_file else responses
+        if indices is None:
+            # Legacy rows for the observed bins are placeholders. Do not let
+            # them feed back into the likelihood, or stage them on the device.
+            if from_file and responses.ndim == 1:
+                offset = self.nbins * self.nbins * self.nproc
+                values = responses[offset:].reshape(self.nbinsmasked, self.nbins, self.nproc)
+            elif tuple(responses.shape) == expected:
+                values = responses[self.nbins:]
+            else:
+                values = read_h5_array(responses)[self.nbins:]
+        else:
+            values = read_h5_array(responses) if from_file else responses
         return jnp.asarray(values, dtype=self.dtype), procs
 
     def _load_mcstat_folds(self, f: h5py.File) -> None:
