@@ -4086,19 +4086,42 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
     def nll_scan(
         self, param: str, scan_range: float = 2.0, n_points: int = 7
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return the requested number of grid points, nonnegative 2ΔNLL and EDM."""
+        scan = self.nll_scan_result(param, scan_range, n_points, centered=False)
+        return scan["grid"], scan["delta_2nll"], scan["edms"]
+
+    def nll_scan_result(
+        self, param: str, scan_range: float, n_points: int, *, centered: bool = True
+    ) -> dict[str, np.ndarray]:
+        """Retain signed ΔNLL for Rabbit's histograms and the existing test statistic."""
         idx = self._parm_to_idx[param]
         if self.frozen_mask[idx]:
             raise ValueError(f"nll_scan: {param} is frozen in this fit")
         x_hat = float(self.x[idx])
         best = self.reduced_nll()
-        sigma = math.sqrt(max(float(self.cov[idx, idx]), 1e-12))
-        grid = np.linspace(x_hat - scan_range * sigma, x_hat + scan_range * sigma, int(n_points))
+        variance = float(self.cov[idx, idx])
+        if centered:
+            # The CLI, like Rabbit, includes the original minimum even for even counts.
+            if n_points < 1 or not math.isfinite(scan_range) or scan_range <= 0.:
+                raise ValueError("A scan requires positive scanPoints and finite positive scanRange")
+            if not math.isfinite(variance) or variance <= 0.:
+                raise ValueError(f"Expected a positive finite postfit variance for the scan of {param}")
+            offsets = np.linspace(0., scan_range, n_points // 2 + 1) * math.sqrt(variance)
+            grid = x_hat + np.concatenate((-offsets[:0:-1], offsets))
+        else:
+            sigma = math.sqrt(max(variance, 1e-12))
+            grid = np.linspace(x_hat - scan_range * sigma, x_hat + scan_range * sigma, int(n_points))
         factors = self._profile_adjustments(idx, grid - x_hat)
         nlls = np.empty(grid.size, dtype=np.float64)
         edms = np.empty(grid.size, dtype=np.float64)
         saved_x = self.x.copy()
+        best_edm = self.edmval
         with self._profile_state(param):
             for k, gv in enumerate(grid):
+                if centered and k == grid.size // 2:
+                    nlls[k] = best
+                    edms[k] = best_edm
+                    continue
                 self.x = saved_x.copy()
                 self.x[idx] = float(gv)
                 try:
@@ -4123,7 +4146,14 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             ),
             dtype=np.float64,
         )
-        return grid, d2nll, edms
+        # A lower minimum on a refit is diagnostic. Preserve its sign for the
+        # stock plotter even though profile_q_stat clips the test statistic.
+        raw = nlls - best
+        result = dict(grid=grid, delta_2nll=d2nll, edms=edms, delta_nll=raw)
+        if self.mcstat_debias_active and self.mcStatDebiasCov != "curvature":
+            result["delta_nll_unadjusted"] = raw
+            result["delta_nll"] = 0.5 * np.asarray(_vk.mcstat_adjusted_d2nll(raw, factors))
+        return result
 
     def traditional_impact_group_labels(self, *, has_mcstat_extra: bool = False) -> list[str]:
         """Exact upstream `getGroupedImpactsAxes` column ordering for traditional impacts (no extra Total)."""

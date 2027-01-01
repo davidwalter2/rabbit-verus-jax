@@ -536,6 +536,32 @@ def _convert_tree_for_wums(obj: Any) -> Any:
     return obj
 
 
+def _scan_histograms(scans):
+    """Rabbit's plotter reads a categorical scan axis and multiplies ΔNLL by two."""
+    seen = set()
+    for param, scan in scans.items():
+        grid = np.asarray(scan["grid"], dtype=np.float64)
+        if grid.ndim != 1 or not np.isfinite(grid).all() or np.unique(grid).size != grid.size:
+            raise ValueError(f"Expected distinct finite scan coordinates for {param}")
+        axis = dict(kind="str", name="scan", labels=grid.astype(str))
+        for key, prefix in (("delta_nll", "nll_scan"), ("delta_nll_unadjusted", "nll_scan_unadjusted")):
+            if key in scan:
+                values = np.asarray(scan[key], dtype=np.float64)
+            elif key == "delta_nll":
+                # Older callers supply only the nonnegative likelihood ratio.
+                values = 0.5 * np.asarray(scan["delta_2nll"], dtype=np.float64)
+            else:
+                continue
+            name = f"{prefix}_{param}"
+            if name in seen:
+                raise ValueError(f"Duplicate scan histogram {name}")
+            if values.shape != grid.shape:
+                raise ValueError(f"Expected one value per scan coordinate for {param}")
+            seen.add(name)
+            yield name, dict(__hist_spec__=True, name=name, axes=[axis], values=values,
+                             label=f"Likelihood scan for parameter {param}")
+
+
 def write_fitresults_hdf5(
     out_path: str | Path,
     results_by_key: Mapping[str, Mapping[str, Any]],
@@ -631,6 +657,9 @@ def write_fitresults_hdf5(
 
                 if r.get("mappings"):
                     res_obj["mappings"] = _convert_tree_for_wums(r["mappings"])
+                if r.get("scans"):
+                    for name, spec in _scan_histograms(r["scans"]):
+                        res_obj[name] = _build_wums_hist_proxy(spec)
 
                 for hspec_key in ("step_tau", "step_lcurve", "best_tau", "best_lcurve",
                                   "global_impacts_asym", "global_impacts_asym_grouped"):
@@ -809,11 +838,16 @@ def write_fitresults_hdf5(
                     z_val = sv.get("Z", sv.get("z_value", 0.0)) if isinstance(sv, dict) else sv
                     gs.attrs[str(pk)] = float(z_val)
             if r.get("scans"):
+                for name, spec in _scan_histograms(r["scans"]):
+                    _write_hist_spec_group(g, name, spec)
                 gsc = g.create_group("scans")
                 for pk, sd in r["scans"].items():
                     sub = gsc.create_group(str(pk))
                     sub.create_dataset("grid", data=np.asarray(sd["grid"], dtype=np.float64))
                     sub.create_dataset("delta_2nll", data=np.asarray(sd["delta_2nll"], dtype=np.float64))
+                    for field in ("delta_nll", "delta_nll_unadjusted", "edms"):
+                        if field in sd:
+                            sub.create_dataset(field, data=np.asarray(sd[field], dtype=np.float64))
             for min_key in ("minimizer_status", "minimizer_result"):
                 mv = r.get(min_key)
                 if isinstance(mv, Mapping):

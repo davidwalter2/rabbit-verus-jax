@@ -51,6 +51,15 @@ weights, no finite profile exists. The profile returns NaN. On a non-finite
 postfit curvature failure the fitter reports the first affected full-sample
 bin indices in the flattened observed array, starting at zero.
 
+The one-dimensional `--scan` output includes `nll_scan_<parameter>` for
+`rabbit_plot_likelihood_scan.py`. Its `scan` axis stores the grid coordinates
+as strings and its values are signed differences in negative log likelihood.
+The CLI includes the fitted minimum and rounds even point counts up to the
+next odd number. For MC-stat corrections with a non-curvature covariance,
+`nll_scan_unadjusted_<parameter>` also keeps the original profile. The JAX
+`scans` dictionary and `JaxFitter.nll_scan` retain the nonnegative twice-NLL
+statistic. The Python method returns the exact point count requested.
+
 With `--mcStatDebias kfold` the reader stores dense fold responses and
 sparse fold differences of
 4 GiB or more in lossless host blocks by default. It reads the HDF5 dataset

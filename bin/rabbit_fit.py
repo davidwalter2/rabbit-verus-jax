@@ -1254,10 +1254,9 @@ def _run_single_jax_dataset(
         if args.scan is not None:
             scans_out = {}
             for t in scan_targets:
-                grid, d2nll, edms = fitter.nll_scan(
+                scans_out[t] = fitter.nll_scan_result(
                     t, n_points=int(args.scanPoints), scan_range=float(args.scanRange)
                 )
-                scans_out[t] = {"grid": grid, "delta_2nll": d2nll, "edms": edms}
             out["scans"] = scans_out
 
         return out

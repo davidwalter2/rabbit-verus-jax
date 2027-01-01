@@ -136,6 +136,14 @@ lumi  lnN    1.05  1.05  1.05  1.05
 from rabbit import io_tools
 res_data, meta = io_tools.get_fitresult({str(fit_h5)!r}, meta=True)
 res_asimov = io_tools.get_fitresult({str(fit_h5)!r}, result="asimov")
+import numpy as np
+for result in (res_data, res_asimov):
+    scan = result["scans"]["sig"]
+    plotted = result["nll_scan_sig"].get()
+    np.testing.assert_array_equal(np.asarray(plotted.axes["scan"], dtype=float), scan["grid"])
+    np.testing.assert_allclose(2 * plotted.values(), scan["delta_2nll"], atol=1.e-8)
+    assert plotted.values().shape == (5,) and plotted.values()[2] == 0.
+    assert "nll_scan_unadjusted_sig" not in result
 labels, pulls, errs = io_tools.get_pulls_and_constraints(res_data)
 imp, imp_labels = io_tools.read_impacts_poi(res_data, "sig")
 gimp, gimp_labels = io_tools.read_impacts_poi(res_data, "sig", grouped=True, add_total=False)
