@@ -159,6 +159,53 @@ def _projection_check(fit, psi):
     return bool(worst <= 1.e-6 * np.max(np.abs(np.linalg.eigvalsh(a))))
 
 
+def _stationary(fit, block):
+    """Check a precision-limited optimizer stop without publishing a covariance.
+
+    Use the final trust-region curvature if available. For a matrix-free
+    optimizer a few HVPs suffice to check the Newton decrement. A flat
+    direction is acceptable only if it also carries no score.
+    """
+    result = fit.minimizer_result
+    if result is None or not np.isfinite(getattr(result, "fun", np.nan)):
+        return False
+    active = np.flatnonzero(~fit.frozen_mask)
+    gradient = fit.loss_val_grad()[1][active]
+    if not np.isfinite(gradient).all():
+        return False
+    if block is None:
+        block = getattr(result, "hess", None)
+    if block is None:
+        from scipy.sparse.linalg import LinearOperator, cg
+
+        def apply(v):
+            direction = np.zeros(fit.npar)
+            direction[active] = v
+            return fit.loss_hessp(direction)[active]
+
+        operator = LinearOperator((len(active), len(active)), matvec=apply, dtype=np.float64)
+        step, failed = cg(operator, gradient, maxiter=64, atol=0., rtol=1.e-7)
+        if failed or not np.isfinite(step).all():
+            return False
+    else:
+        block = np.asarray(block)
+        if block.shape != (len(active), len(active)) or not np.isfinite(block).all():
+            return False
+        eig, vectors = np.linalg.eigh(.5 * (block + block.T))
+        eps = len(eig) * np.finfo(float).eps
+        scale = np.max(np.abs(eig))
+        if eig[0] < -eps * scale:
+            return False
+        pos = eig > eps * scale
+        score = vectors.T @ gradient
+        if np.linalg.norm(score[~pos]) > np.sqrt(eps * max(1., scale)):
+            return False
+        gradient = score[pos]
+        step = gradient / eig[pos]
+    edm = float(vk.edm_dot_half(jnp.asarray(gradient), jnp.asarray(step)))
+    return 0. <= edm < 1.e-5
+
+
 def run(parent, output_indices, n_groups=None, *, mapping_tag="projected",
         parent_snapshot_path=None, channel_info=None, no_hessian=False):
     """Fit a nested alternative and return the likelihood ratio and diagnostics."""
@@ -195,6 +242,7 @@ def run(parent, output_indices, n_groups=None, *, mapping_tag="projected",
         logger.warning("Skipping %s, saturated minimization failed to improve the parent", mapping_tag)
         return result
     optimizer_status = fit.status
+    block = None
     if not no_hessian:
         try:
             edm, cov = fit._compute_cov_and_edm()
@@ -217,7 +265,8 @@ def run(parent, output_indices, n_groups=None, *, mapping_tag="projected",
             if exc.failed_block is None:
                 logger.warning("Invalid projected curvature for %s (%s)", mapping_tag, exc)
                 return result
-            eig = np.linalg.eigvalsh(exc.failed_block)
+            block = exc.failed_block
+            eig = np.linalg.eigvalsh(block)
             if abs(eig[0]) > len(eig) * np.finfo(float).eps * np.max(np.abs(eig)):
                 logger.warning("Indefinite projected curvature for %s", mapping_tag)
                 return result
@@ -225,7 +274,10 @@ def run(parent, output_indices, n_groups=None, *, mapping_tag="projected",
             fit.cov = fit.cov_curv = None
             fit.edmval = np.nan
             logger.warning("Covariance unavailable for %s (%s)", mapping_tag, exc)
-    converged = optimizer_status == 0 if result["edm"] is None else 0. <= result["edm"] < 1.e-5
+    if result["edm"] is None:
+        converged = optimizer_status == 0 or _stationary(fit, block)
+    else:
+        converged = 0. <= result["edm"] < 1.e-5
     if not converged:
         logger.warning("Skipping %s, saturated optimizer has not converged", mapping_tag)
         return result

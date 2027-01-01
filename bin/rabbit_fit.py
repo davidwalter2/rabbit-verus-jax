@@ -761,16 +761,40 @@ def _save_hists(
 def _save_saturated_projection(args, mapping, fitter, mappings_out):
     if not mapping.has_data:
         return False
-    indices = mapping.output_indices()
-    if indices is None:
-        return False
+    import gc
+    bucket = _ensure_mapping_bucket(mappings_out, mapping.key)
+    try:
+        indices = mapping.output_indices()
+        if indices is None:
+            return False
+        data = _saturated_projection_result(args, mapping, fitter, indices)
+    except Exception as exc:
+        # Keep other mappings and the completed nominal fit. Do not log
+        # exception arguments that could contain blinded coordinates.
+        logger.warning("Saturated projection %s failed (%s). Saving the nominal fit.",
+                       mapping.key, type(exc).__name__)
+        data = {"chi2_saturated": np.nan, "ndf_saturated": np.nan}
+        if fitter.mcstat_debias_active:
+            data["mcstat_pvalue_saturated"] = np.nan
+    finally:
+        # Child fitters own JIT closures that close over the fitter. Collect
+        # them before constructing the next child on the same device.
+        gc.collect()
+    bucket.update(data)
+    logger.info("Saturated projection %s, q=%g, ndf=%g%s", mapping.key,
+                data["chi2_saturated"], data["ndf_saturated"],
+                f', MC-stat p={data["mcstat_pvalue_saturated"]:.8g}'
+                if "mcstat_pvalue_saturated" in data else "")
+    return True
+
+
+def _saturated_projection_result(args, mapping, fitter, indices):
     test = fitter.run_projected_saturated_fit(
         indices, mapping_tag=f"saturated_{mapping.key}",
         parent_snapshot_path=fitter.snapshot_file, channel_info=mapping.channel_info,
         no_hessian=args.noHessian,
     )
-    bucket = _ensure_mapping_bucket(mappings_out, mapping.key)
-    bucket.update(chi2_saturated=test["deviance"], ndf_saturated=test["ndf"])
+    bucket = dict(chi2_saturated=test["deviance"], ndf_saturated=test["ndf"])
     if "mcstat_pvalue" in test:
         bucket["mcstat_pvalue_saturated"] = test["mcstat_pvalue"]
     child = test["fitter"]
@@ -794,7 +818,7 @@ def _save_saturated_projection(args, mapping, fitter, mappings_out):
             snap["cov"] = _make_hist_spec("cov", [axis("parms_x"), axis("parms_y")], cov)
     if snap:
         bucket["saturated_fit"] = snap
-    return True
+    return bucket
 
 
 def _run_single_jax_dataset(

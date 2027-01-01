@@ -1182,21 +1182,68 @@ def adjusted_profile_scan(
     )
 
 
+def _tilted_chi2_sf(x, w):
+    """Invert the same characteristic function on an exponential tilt.
+
+    Write M(a) = E exp(a Q) for Q = sum(w_i Z_i²). Under exponential
+    tilting by a, the new weights are w/(1-2aw). Choose a so the tilted
+    mean is x. Integrating the tilted density from x to infinity gives
+
+        M(a) exp(-ax) / pi * integral_0^inf Re[
+            exp(-iu) prod_i (1-2iu v_i)^(-1/2) / (ax + iu)] du,
+
+    where v_i = w_i / ((1-2aw_i) x). This also puts the oscillation at
+    unit frequency. No subtraction from 1/2 is needed in the upper tail.
+    The caller normalizes max(w) to one before computing this integral.
+    """
+    root = scipy.optimize.brentq(lambda z: np.sum(w / (1. - z*w)) - x,
+                                 0., np.nextafter(1., 0.))
+    scaled = .5 * root * x
+    v = w / ((1. - root*w) * x)
+    log_amplitude = -.5 * np.sum(np.log1p(-root*w)) - scaled
+
+    def integrand(u):
+        return np.exp(-.5 * np.sum(np.log1p(-2j * u * v))) / (scaled + 1j*u)
+
+    def integrate(component, weight):
+        return scipy.integrate.quad(
+            lambda u: component(integrand(u)), 0., np.inf,
+            weight=weight, wvar=1., epsabs=1.e-13, limlst=160)[0]
+
+    area = integrate(np.real, "cos") + integrate(np.imag, "sin")
+    if not (np.isfinite(area) and area > 0.):
+        raise FloatingPointError("Weighted chi-square tail quadrature failed")
+    return float(np.exp(log_amplitude + np.log(area / np.pi)))
+
+
 def weighted_chi2_sf(x: float, weights: Sequence[float] | np.ndarray) -> float:
     """``P(sum_j w_j Z_j^2 > x)`` for independent standard normal ``Z_j`` and ``w_j > 0``.
 
-    Exact 1:1 port of Imhof's (1961) characteristic-function inversion from
-    ``rabbit/fitter.py:116-163``. Equal weights reduce to ``scipy.stats.chi2.sf``.
+    Imhof inversion for the central region, exponential tilting in the
+    upper tail. Equal weights reduce to ``scipy.stats.chi2.sf``.
     """
     w = np.asarray(weights, dtype=np.float64).reshape(-1)
+    if not np.isfinite(w).all() or np.isnan(x):
+        return float("nan")
     w = w[w > 1e-12 * max(float(np.max(w, initial=0.0)), 1e-300)]
     if len(w) == 0:
         return float(x < 0)
-    if np.allclose(w, w[0], rtol=1e-12):
+    if x <= 0.:
+        return 1.
+    maximum = float(np.max(w))
+    w = w / maximum
+    x = float(x) / maximum
+    if np.allclose(w, w[0], rtol=1e-12, atol=0.):
         return float(scipy.stats.chi2.sf(x / w[0], len(w)))
+    if x > np.sum(w) + 2. * np.sqrt(2. * np.dot(w, w)):
+        # Q <= sum(Z_i²) after normalization. Use a Chernoff bound on
+        # that larger variable to short-circuit only below float64 range.
+        if not np.isfinite(x) or .5 * len(w) * np.log(2.) - .25 * x < -746.:
+            return 0.
+        return _tilted_chi2_sf(x, w)
 
     def amp(u: float) -> float:
-        return 1.0 / (u * np.prod((1.0 + (w * u) ** 2) ** 0.25))
+        return np.exp(-.25 * np.sum(np.log1p((w * u)**2))) / u
 
     def half_atan(u: float) -> float:
         return 0.5 * np.sum(np.arctan(w * u))

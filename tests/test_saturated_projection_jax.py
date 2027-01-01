@@ -275,3 +275,90 @@ def test_failed_fit_without_curvature(monkeypatch, failure):
     monkeypatch.setattr(child, "_compute_cov_and_edm", fail)
     result = parent.run_projected_saturated_fit(GROUPS)
     assert np.isnan(result["deviance"]) and result["covariance"] is None
+
+
+@pytest.mark.parametrize("factor", [1.e3, 1.e5])
+def test_precision_limited_no_hessian(factor, monkeypatch):
+    # The trust solver can stop with ||grad|| > 1e-6 even at EDM 2e-13.
+    card = FitInputData.from_arrays(
+        procs=["signal"], signals=["signal"], data_obs=DATA*factor,
+        norm=YIELD[:, None]*factor, sumw2=YIELD[:, None]*factor,
+        logk=np.zeros((4, 1, 0)))
+    fit = JaxFitter(card, Mu(card), _default_options(noHessian=True, noBinByBinStat=True))
+    fit.freeze_params("signal")
+    def forbidden(*a, **kw):
+        pytest.fail("Projection requested an extra postfit covariance with --noHessian")
+    monkeypatch.setattr(JaxFitter, "_compute_cov_and_edm", forbidden)
+    r = fit.run_projected_saturated_fit(GROUPS, no_hessian=True)
+    assert r["edm"] is None and r["covariance"] is None
+    assert r["deviance"] == pytest.approx(expected()[1]*factor, rel=1.e-11)
+    child = r["fitter"]
+    child.minimizer_result.hess = None
+    assert sat._stationary(child, None)
+    child.x[1] += .01
+    assert not sat._stationary(child, None)
+
+
+@pytest.mark.parametrize("debiased", [True, False])
+@pytest.mark.parametrize("scale", [1., 1.e5])
+def test_empty_projected_bin(debiased, scale):
+    norm = scale*np.array([[20.], [31.], [11.], [0.]])
+    card = FitInputData.from_arrays(
+        procs=["sig"], signals=["sig"], data_obs=scale*np.array([19., 35., 11., 0.]),
+        norm=norm, sumw2=norm, logk=np.zeros((4, 1, 0)))
+    if debiased:
+        card.norm_folds = np.repeat(norm[None]/4, 4, axis=0)
+        card.sumw2_folds = card.norm_folds.copy()
+        card.mcstat_fold_k = 4
+        card.mcstat_fold_logk = "leave_one_out"
+        card.mcstat_fold_variation_policy = "shared_per_bin"
+    fit = JaxFitter(card, Mu(card), _default_options(
+        noBinByBinStat=True, mcStatDebias="kfold" if debiased else "none"))
+    fit.freeze_params("sig")
+    r = fit.run_projected_saturated_fit(np.array([0,0,1,2]))
+    assert r["edm"] is None and r["covariance"] is None
+    assert r["deviance"] == pytest.approx(2.*scale*(54.*np.log(54./51.) - 3.), rel=1.e-9)
+    if debiased:
+        assert np.isfinite(r["mcstat_pvalue"])
+        if scale > 1.:
+            assert r["mcstat_pvalue"] == 0.
+
+
+def test_projection_cli_exception_isolated(tmp_path):
+    w = TensorWriter()
+    w.add_channel([SimpleAxis.integer(0, 2, name=name) for name in ("a", "b")])
+    w.add_data(DATA.reshape(2, 2), "ch0")
+    w.add_process(YIELD.reshape(2, 2), "testsignal", signal=True,
+                  variances=YIELD.reshape(2, 2))
+    path = w.write(tmp_path)
+    # Exercise the real CLI, including the serializer. Fail one child only.
+    # Its sibling should be released after the summary arrays have been saved.
+    code = """
+import runpy, sys, weakref
+from rabbit_jax.fitter import JaxFitter
+call = JaxFitter.run_projected_saturated_fit
+refs = []
+def invoke(self, *a, **kw):
+    if kw['mapping_tag'].endswith(' a'):
+        raise RuntimeError('sensitive detail')
+    r = call(self, *a, **kw)
+    refs.append(weakref.ref(r['fitter']))
+    return r
+JaxFitter.run_projected_saturated_fit = invoke
+main = runpy.run_path(sys.argv[1])['main']
+assert main(sys.argv[2:]) == 0
+assert len(refs) == 1 and refs[0]() is None
+"""
+    cmd = [sys.executable, "-B", "-c", code,
+           str(Path(__file__).parents[1] / "bin/rabbit_fit.py"), str(path), "-o", str(tmp_path),
+           "-t", "0", "--unblind", ".*", "--noBinByBinStat", "--freezeParameters", "testsignal",
+           "-m", "Project", "ch0", "b", "-m", "Project", "ch0", "a",
+           "--computeSaturatedProjectionTests"]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    log = proc.stdout + proc.stderr
+    assert "sensitive detail" not in log and "Saving the nominal fit" in log
+    result = io_tools.get_fitresult(tmp_path / "fitresults.hdf5")
+    assert np.isfinite(result["nllvalreduced"])
+    assert np.isnan(result["mappings"]["Project ch0 a"]["chi2_saturated"])
+    assert np.isfinite(result["mappings"]["Project ch0 b"]["chi2_saturated"])
