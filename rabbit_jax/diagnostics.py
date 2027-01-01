@@ -917,6 +917,8 @@ class JaxBlinding(_JaxOffsetApplication):
         self.param_model = param_model
         self.enabled = bool(enabled)
         self.frame_overrides_card = False
+        self.armed = False
+        self._on_arm_change: Callable[[], None] | None = None
 
         self.offsets_poi_add: jnp.ndarray | None = None
         self.offsets_theta: jnp.ndarray | None = None
@@ -1006,6 +1008,14 @@ class JaxBlinding(_JaxOffsetApplication):
             self.offsets_theta = jnp.zeros_like(
                 jnp.asarray(self.values_theta, dtype=jnp.float64)
             )
+
+        # A fitter's compiled graphs close over these values. A transition
+        # must retire the graphs built for the previous coordinate system.
+        # On explicit re-arming the user may also have changed the draws.
+        refresh = self.armed or blind
+        self.armed = bool(blind)
+        if refresh and self._on_arm_change is not None:
+            self._on_arm_change()
 
     arm = _arm
 

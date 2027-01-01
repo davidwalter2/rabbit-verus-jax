@@ -821,7 +821,7 @@ def _run_single_jax_dataset(
             fitter.x[idx] = val
 
     # Disarm blinding before Asimov generation (1:1 with upstream defaultassign()),
-    # then arm after nobs setup only when fitting real data (or forced blindingFrame).
+    # The frame selects offsets for blinded fits only. Keep Asimov fits disarmed.
     if do_blinding:
         fitter.blinding.arm(False)
 
@@ -850,7 +850,7 @@ def _run_single_jax_dataset(
         _save_observed_hists(mappings, fitter, mappings_out)
         _save_hists(args, mappings, fitter, mappings_out, prefit=True, profile=False)
 
-    if do_blinding and (dataset_kind != "asimov" or args.blindingFrame != "auto"):
+    if do_blinding and dataset_kind == "data":
         fitter.blinding.arm(True)
 
     # Save the actual starting values before loading an external seed.
@@ -1301,8 +1301,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.minimizerBarrierTol is None:
             args.minimizerBarrierTol = 1e-12
 
-    # Determine blinding: upstream blinds data unless --unblind .* or Asimov-only
-    do_blinding = not (len(args.unblind) == 1 and args.unblind[0] == ".*")
+    # Generate offsets only when a data fit is requested.
+    do_blinding = 0 in args.toys and not (len(args.unblind) == 1 and args.unblind[0] == ".*")
 
     fitter = rfitter.make_fitter(
         indata,

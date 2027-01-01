@@ -334,9 +334,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             enabled=bool(do_blinding),
             unblind=getattr(self.options, "unblind", ()),
             blinding_group=getattr(self.options, "blindingGroup", ()),
+            frame=getattr(self.options, "blindingFrame", "auto"),
         )
-        if do_blinding:
-            self.blinding.arm()
 
         # Observations & variances
         self.nbins = int(indata.nbins)
@@ -746,7 +745,20 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             )
         )
 
-        # Compile JAX JIT kernels (passing large model tensors as explicit args!)
+        # Nominal expectations and BB reference variances are evaluated
+        # without prediction offsets, even for a blinded data job.
+        if do_blinding:
+            self.blinding.arm()
+        self.blinding._on_arm_change = self._refresh_blinding
+        self._build_jit_kernels()
+
+    def _refresh_blinding(self):
+        """Retire all per-fitter traces on a blinding transition.
+
+        Includes linearized HVPs, split meat, projected Hessians, batched
+        objectives and postfit impact kernels. Other fitters are unaffected.
+        """
+        self._invalidate_lin_cache()
         self._build_jit_kernels()
 
     def _fold_debias_active(self) -> bool:
@@ -916,6 +928,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self._mcstat_asimov_g0_j = None
         self.covMode = self._covMode_requested
         self._mcstat_asimov_on = False
+        self._invalidate_lin_cache()
         if not asimov:
             return
         _, g = self.loss_val_grad()
