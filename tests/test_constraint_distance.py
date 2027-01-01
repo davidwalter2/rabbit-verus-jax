@@ -331,13 +331,15 @@ def test_parallel_bounds_with_a_tangent_score(sign, powers, precision, monkeypat
     np.testing.assert_array_equal(active, [0])
 
 
-def test_normal_basis_cancellation(monkeypatch):
+@pytest.mark.parametrize("precision", ["native", "float64"])
+def test_normal_basis_cancellation(precision, monkeypatch):
     from rabbit_jax import constraints
 
-    monkeypatch.setattr(constraints, "_FACE_DTYPE", np.float64)
+    if precision == "float64":
+        monkeypatch.setattr(constraints, "_FACE_DTYPE", np.float64)
     # Whichever pair is summed first, one of the combinations loses
     # the middle term with a plain binary64 dot product.
-    small = 2.**-60
+    small = 2.**-72
     rotation = np.array([[1., small, -1.], [1., -1., small], [small, 1., -1.]])
     rows = np.tile([1., -2., 4., -8.], (3, 1))
     np.testing.assert_array_equal(constraints._face_product(rotation, rows), small * rows)
@@ -364,3 +366,87 @@ def test_three_nearly_parallel_bounds(precision, monkeypatch):
             g, np.zeros(3), rows, lo, hi, np.arange(4), 1.e-5)
         np.testing.assert_array_equal(active, np.arange(3))
         np.testing.assert_allclose(measured, mu, rtol=0., atol=1.e-4)
+
+
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("separation, power", [(0, 55), (26, 25), (30, 22), (36, 16)])
+def test_independent_bound_units(which, separation, power):
+    from rabbit_jax.constraints import active_faces, held_directions_in_group
+
+    # Changing the units of one inequality does not enlarge the tangent.
+    a, v, t = np.array([[1., 2., 3.], [-1., 1., 0.], [-1., -1., 1.]])
+    rows = np.stack((a, a + 2.**-separation * v))
+    scale = np.ones(2)
+    scale[which] = 2.**-power
+    scaled = rows * scale[:, None]
+    lo, hi = np.zeros(2), np.full(2, np.inf)
+    assert np.linalg.matrix_rank(scaled) == 1
+    tangent = 2.**-11 * t
+    mu = np.array([2., 1.])
+    grad = rows.T @ mu + tangent
+    recorded = []
+
+    def constraint_hessian(weights):
+        recorded.append(weights * scale)
+        return np.diag([0., 0., (weights * scale)[1]])
+
+    fit = face_held_covariance(grad, np.diag([1., 3., 8.]), lo, scaled,
+                               lower=lo, upper=hi, constraint_hessian=constraint_hessian)
+    np.testing.assert_array_equal(fit["jacobian_active"], scaled)
+    np.testing.assert_allclose(recorded[0], mu, rtol=1.e-6)
+    np.testing.assert_allclose([x["multiplier"] for x in fit["active"]], mu / scale, rtol=1.e-6)
+    np.testing.assert_allclose(fit["cov_held"], np.outer(t, t) / 11., atol=1.e-8)
+    assert fit["edm_tangent"] == pytest.approx(.5 * (t @ tangent)**2 / 11., rel=1.e-6)
+    basis = held_directions_in_group(scaled, np.arange(3), np.arange(3))
+    assert basis.shape == (3, 2)
+    # A negative multiplier still removes the corresponding lower bound.
+    active, *_ = active_faces(rows.T @ [3., -1.] + tangent, lo, scaled, lo, hi,
+                              np.arange(3), 1.e-5)
+    np.testing.assert_array_equal(active, [0])
+
+
+def test_three_bound_release_in_different_units():
+    from rabbit_jax.constraints import held_directions_in_group
+
+    rows = np.array([[1., 1., 0., 0.], [0., 1., 1., 0.], [0., 0., 1., 1.]])
+    mu = np.array([1., 2., 3.])
+    g = rows.T @ mu
+    d = np.diag([2., 1., 3., 4.])
+
+    def calculate(a):
+        return face_held_covariance(g, d, np.zeros(3), a, lower=np.zeros(3),
+                                    upper=np.full(3, np.inf))
+
+    reference = calculate(rows)
+    scaled = rows * np.array([2.**-60, 1., 2.**40])[:, None]
+    changed = calculate(scaled)
+    held = held_directions_in_group(scaled, np.arange(4), [0, 1])
+    np.testing.assert_allclose(held @ held.T, np.full((2, 2), .5), atol=1.e-12)
+    for field in ("cov_held", "release_dnll_joint"):
+        np.testing.assert_allclose(changed[field], reference[field], atol=1.e-12)
+    np.testing.assert_allclose([x["release_dnll"] for x in changed["active"]],
+                               [x["release_dnll"] for x in reference["active"]], rtol=1.e-11)
+
+
+def test_dependent_rows_keep_minimum_norm_multipliers():
+    from rabbit_jax.constraints import active_faces
+
+    row = np.array([1., -1., 2.])
+    factors = np.array([1., 2.**-12, 8.])
+    a = factors[:, None] * row
+    zeros = np.zeros(3)
+    active, mu, _ = active_faces(row, zeros, a, zeros, zeros, np.arange(3), 1.e-5)
+    np.testing.assert_array_equal(active, np.arange(3))
+    np.testing.assert_allclose(mu, factors / (factors @ factors), atol=1.e-14)
+
+
+def test_release_of_scaled_linear_combination():
+    # Every pair spans the same plane. Dropping the last row should
+    # free no direction even though the other two are nearly parallel.
+    a = np.array([1., 2., 3.])
+    v = np.array([-1., 1., 0.])
+    rows = np.stack((a, a + 2.**-30 * v, v)) * np.array([2.**-8, 2.**8, 1.])[:, None]
+    fit = face_held_covariance(np.array([1., -2., .75]), np.eye(3), np.zeros(3), rows,
+                               lower=np.zeros(3), upper=np.zeros(3))
+    assert [v["release_dnll"] for v in fit["active"]] == [0., 0., 0.]
+    assert fit["release_dnll_joint"] > 0.

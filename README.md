@@ -377,7 +377,12 @@ and to covariance recovery from saved parameters.
 For nearly parallel bounds, the fitter solves for the multipliers
 in a rescaled basis and refines them before testing their signs.
 This reduces the sensitivity of the active set to small displacements
-along the bounds. Each `release_dnll`
+along the bounds. If different units make independent bounds appear
+dependent, the fitter retries the rank check after rescaling each row by
+a power of two. It uses the new basis only if the rows then have full
+rank and reports multipliers in the original units. Genuinely dependent
+bounds retain the minimum-norm convention. A bound has no individual
+release gain if removing it leaves the same rank. Each `release_dnll`
 estimates how much the local quadratic loss can fall when one bound
 is removed while the others remain held. The fitter rescales independent
 combinations of nearly parallel rows to evaluate the covariance along

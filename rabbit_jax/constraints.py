@@ -998,14 +998,14 @@ def _face_product(weights, faces, offset=None):
         return np.ldexp(np.trunc(frac * 2.**24), power - 24)
 
     w, a = high(weights), high(faces)
-    binary64 = np.finfo(_FACE_DTYPE).eps == np.finfo(float).eps
-    if binary64 and (offset is not None or len(a) > 2):
+    if (offset is None and len(a) > 2) or (
+            offset is not None and np.finfo(_FACE_DTYPE).eps == np.finfo(float).eps):
         from math import fsum
-        # Without extended precision the leading products can lose a
-        # small term before the other terms cancel. Sum them accurately
-        # both for a new basis of normals and for a score residual.
+        # The leading products can lose a small term before the other
+        # terms cancel. Even extended precision can miss it if the
+        # rotation has very different weights along different normals.
         if offset is None:
-            rows = np.array([[fsum(row * col) for col in a.T] for row in w])
+            rows = np.array([[fsum(row * col) for col in a.T] for row in w], dtype=_FACE_DTYPE)
         else:
             rows = np.array([fsum([g, *(row * a)]) for g, row in zip(offset, w, strict=True)])
     else:
@@ -1022,6 +1022,30 @@ def _normal_residual(gradient, normals, multipliers):
         return _face_product(normals, -multipliers, gradient)
     force = np.matmul(normals, multipliers, dtype=_FACE_DTYPE)
     return np.asarray(gradient - force, dtype=float)
+
+
+def _face_units(rows: np.ndarray, rank: int | None = None) -> np.ndarray | None:
+    """Recover independent normals hidden by different constraint units.
+
+    Return the binary exponents to remove, or None to keep the original
+    units. Scale only when the new rows have full rank, preserving the
+    minimum-norm convention for dependent normals.
+    """
+    m, n = rows.shape
+    if m < 2 or m > n or rank == m:
+        return None
+    sizes = np.max(np.abs(rows), axis=1)
+    if not np.all(sizes > 0):
+        return None
+    exponents = np.frexp(sizes)[1]
+    if np.ptp(exponents) == 0:
+        return None
+    if rank is None and np.linalg.matrix_rank(rows) == m:
+        return None
+    scaled = np.ldexp(rows, -exponents[:, None])
+    if np.linalg.matrix_rank(scaled) != m:
+        return None
+    return exponents
 
 
 def face_tangent_basis(A: np.ndarray) -> np.ndarray:
@@ -1050,6 +1074,11 @@ def face_tangent_basis(A: np.ndarray) -> np.ndarray:
         faces = A[np.ix_(rows, idx)]
         left, sv, vh = scipy.linalg.svd(faces)
         rank = int(np.sum(sv > np.finfo(float).eps * max(faces.shape) * sv[0]))
+        units = _face_units(faces, rank)
+        if units is not None:
+            faces = np.ldexp(faces, -units[:, None])
+            left, sv, vh = scipy.linalg.svd(faces)
+            rank = len(faces)
         Zf = vh[rank:].T
         if rank > 1 and sv[rank - 1] < np.cbrt(np.finfo(float).eps) * sv[0]:
             # Form well scaled linear combinations of the original rows
@@ -1109,7 +1138,15 @@ def held_directions_in_group(
     )
     if Nw.shape[1] == 0:
         return np.zeros((len(group_arr), 0), dtype=np.float64)
-    U = A[:, group_arr].T @ Nw
+    # A direction confined to this group can also be hidden by the
+    # row units. Check only if the complement has a null space.
+    units = _face_units(A[:, np.union1d(others, group_arr)])
+    block = A[:, group_arr]
+    if units is not None:
+        block = np.ldexp(block, -units[:, None])
+        if len(others):
+            Nw = scipy.linalg.null_space(np.ldexp(A[:, others], -units[:, None]).T)
+    U = block.T @ Nw
     if not np.any(U):
         return np.zeros((len(group_arr), 0), dtype=np.float64)
     return scipy.linalg.orth(U)
@@ -1170,6 +1207,10 @@ def active_faces(
     while len(active):
         normals = J[np.ix_(active, F)].T
         mu, _, rank, sv = np.linalg.lstsq(normals, g[F], rcond=None)
+        units = _face_units(normals.T, rank)
+        if units is not None:
+            normals = np.ldexp(normals, -units)
+            mu, _, rank, sv = np.linalg.lstsq(normals, g[F], rcond=None)
         if rank == len(active) and sv[-1] < np.sqrt(np.finfo(float).eps) * sv[0]:
             # The gradient may have a component along the faces. Solving
             # again in the original ill-conditioned basis can turn a small
@@ -1187,6 +1228,10 @@ def active_faces(
             mu = solve(g[F])
             residual = _face_product(normals, -mu, g[F])
             mu += solve(residual)
+        if units is not None:
+            # Convert the KKT multipliers back before computing the
+            # Lagrangian Hessian or reporting them.
+            mu = np.ldexp(mu, -units)
         wrong = ((side[active] == 1) & (mu < 0)) | ((side[active] == -1) & (mu > 0))
         if not wrong.any():
             break
@@ -1357,6 +1402,16 @@ def face_held_covariance(
             # in the original coordinates before projecting the score.
             Q, sv, Vh = scipy.linalg.svd(others.T, full_matrices=False)
             rank = int(np.sum(sv > np.finfo(float).eps * max(others.shape) * sv[0]))
+            units = _face_units(others, rank)
+            if units is not None:
+                others = np.ldexp(others, -units[:, None])
+                Q, sv, Vh = scipy.linalg.svd(others.T, full_matrices=False)
+                rank = len(others)
+            # A redundant row frees no direction. Projection alone may
+            # leave a small residual and give an unbounded Schur gain.
+            if rank >= len(F) - Z.shape[1]:
+                gains.append(0.)
+                continue
             Q = Q[:, :rank]
             a -= Q @ (Q.T @ a)
             a -= Q @ (Q.T @ a)
