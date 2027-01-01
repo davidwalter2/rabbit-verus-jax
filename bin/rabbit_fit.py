@@ -156,6 +156,38 @@ def _validate_supported_options(args: argparse.Namespace, parser: argparse.Argum
         raise SystemExit(2)
 
 
+def _check_hessian_options(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    """Reject unavailable uncertainties before opening the card or minimizing."""
+    if not args.noHessian:
+        return
+    needs = ["computeVariations", "globalImpacts", "gaussianGlobalImpacts"]
+    if args.globalAsymImpacts:
+        needs.append("globalAsymImpactsLinearWarmstart")
+    reuse = args.noFit and args.externalPostfit
+    debias = args.mcStatDebias != "none"
+    sandwich = args.covMode == "sandwich" or (debias and args.mcStatDebiasCov == "sandwich")
+    if not args.prefitOnly:
+        if not reuse:
+            needs.extend(("doImpacts", "computeHistErrors", "computeHistErrorsPerProcess",
+                          "computeHistCov", "computeHistImpacts", "computeHistGaussianImpacts"))
+        else:
+            # A loaded covariance can supply errors, but a sandwich matrix
+            # alone does not give the derivative of the fitted point.
+            if debias:
+                needs.append("doImpacts")
+            if sandwich:
+                needs.append("computeHistGaussianImpacts")
+                if debias:
+                    needs.append("computeHistImpacts")
+    incompatible = ["--" + key for key in needs if getattr(args, key)]
+    if not args.prefitOnly and args.saveHists and not args.noChi2 and (not reuse or (debias and sandwich)):
+        incompatible.append("--saveHists without --noChi2")
+    if debias and args.mcStatDebiasCov == "dataPropagated":
+        incompatible.append("--mcStatDebiasCov dataPropagated")
+    if incompatible:
+        parser.error("Remove --noHessian to request " + ", ".join(incompatible) + ".")
+
+
 def _resolve_outpath(outpath: str, outname: str, postfix: Optional[str]) -> Path:
     out_dir = Path(outpath)
     p = Path(outname)
@@ -1417,6 +1449,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             parser.error("--scanPoints must be positive.")
         if not np.isfinite(args.scanRange) or args.scanRange <= 0.:
             parser.error("--scanRange must be finite and positive.")
+    _check_hessian_options(args, parser)
     _configure_logging(int(args.verbose))
     from rabbit_jax.response_shards import placement
     try:
@@ -1478,21 +1511,11 @@ def _run(args, parser, argv):
         raise ValueError(
             "--lCurveScan and --lCurveOptimize require at least one regularizer (-r/--regularization)."
         )
-    if args.computeVariations and args.noHessian:
-        raise RuntimeError(
-            "--computeVariations requires the parameter covariance matrix and is incompatible with --noHessian."
-        )
     if args.globalAsymImpacts:
         if args.prefitOnly or (args.noFit and not args.externalPostfit):
             parser.error("--globalAsymImpacts requires a nominal fit or an external postfit.")
         if not np.isfinite(args.globalAsymImpactsSigma) or args.globalAsymImpactsSigma <= 0.:
             parser.error("--globalAsymImpactsSigma must be positive and finite.")
-        if args.globalAsymImpactsLinearWarmstart and args.noHessian:
-            parser.error("--globalAsymImpactsLinearWarmstart requires a covariance, remove --noHessian.")
-    if (args.globalImpacts or args.gaussianGlobalImpacts) and args.noHessian:
-        raise RuntimeError(
-            "--globalImpacts / --gaussianGlobalImpacts require the parameter covariance matrix and are incompatible with --noHessian."
-        )
 
     # Match upstream jitCompile semantics: "auto"/"on" => True, "off" => False
     args.jitCompile = args.jitCompile != "off" and not bool(args.eager)

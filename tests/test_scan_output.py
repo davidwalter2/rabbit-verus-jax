@@ -235,3 +235,49 @@ def test_no_edm_skips_scan_point_solve(monkeypatch):
     np.testing.assert_array_equal(scan["edms"], np.zeros(3))
     assert np.all(np.isfinite(scan["delta_nll"]))
     np.testing.assert_array_equal(saved, fit.cov)
+
+
+@pytest.mark.parametrize("options,flag", [
+    (["--doImpacts"], "--doImpacts"),
+    (["--globalImpacts"], "--globalImpacts"),
+    (["--gaussianGlobalImpacts"], "--gaussianGlobalImpacts"),
+    (["--computeVariations"], "--computeVariations"),
+    (["--saveHists"], "--noChi2"),
+    (["--saveHists", "--noChi2", "--computeHistErrors"], "--computeHistErrors"),
+    (["--computeHistErrorsPerProcess"], "--computeHistErrorsPerProcess"),
+    (["--computeHistCov"], "--computeHistCov"),
+    (["--computeHistImpacts"], "--computeHistImpacts"),
+    (["--mcStatDebias", "kfold", "--saveHists", "--noChi2", "--computeHistGaussianImpacts"],
+     "--computeHistGaussianImpacts"),
+    (["--mcStatDebias", "continuousM", "--mcStatDebiasCov", "dataPropagated"], "dataPropagated"),
+    (["--globalAsymImpacts", "--globalAsymImpactsLinearWarmstart"], "--globalAsymImpactsLinearWarmstart"),
+    (["--noFit", "--externalPostfit", "fit.h5", "--covMode", "sandwich",
+      "--computeHistGaussianImpacts"], "--computeHistGaussianImpacts"),
+    (["--noFit", "--externalPostfit", "fit.h5", "--mcStatDebias", "kfold", "--computeHistImpacts"],
+     "--computeHistImpacts"),
+])
+def test_missing_postfit_uncertainty_rejected_early(options, flag, capsys):
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    cli = _load_rabbit_fit_module()
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["missing.hdf5", "--noHessian", *options])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert flag in err and "Remove --noHessian" in err
+
+
+@pytest.mark.parametrize("options", [
+    ["--saveHists", "--noChi2"],
+    ["--saveHists", "--computeHistErrors", "--prefitOnly"],
+    ["--globalAsymImpacts"],
+    ["--computeSaturatedProjectionTests"],
+    ["--noFit", "--externalPostfit", "fit.h5", "--scan", "sig"],
+    ["--noFit", "--externalPostfit", "fit.h5", "--saveHists", "--computeHistCov",
+     "--computeHistErrors", "--computeHistGaussianImpacts"],
+])
+def test_no_hessian_permitted_outputs(options):
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    cli = _load_rabbit_fit_module()
+    parser = cli.make_parser()
+    args = parser.parse_args(["input.h5", "--noHessian", *options])
+    cli._check_hessian_options(args, parser)

@@ -98,6 +98,12 @@ sources and need not add in quadrature to that total. A saved sandwich
 fit needs curvature information for these impacts. Use the original
 curvature mode and leave Hessian calculations enabled.
 
+For a new fit, `--noHessian` disables postfit uncertainties and
+covariance-dependent impacts. Use `--saveHists --noChi2` for central
+histograms alone. In a second pass with `--externalPostfit FILE --noFit`,
+a complete stored covariance can supply error bars. Leave Hessian
+evaluation enabled for the full set of diagnostics.
+
 The one-dimensional `--scan` output includes `nll_scan_<parameter>` for
 `rabbit_plot_likelihood_scan.py`. Its `scan` axis stores the grid coordinates
 as strings and its values are signed differences in negative log likelihood.
