@@ -68,7 +68,10 @@ def test_unbinned_cli(tmp_path):
            str(path), "-o", str(tmp_path), "-t", "0", "--unblind", ".*",
            "--noBinByBinStat", "--paramModel", "UnbinnedParams", "--unbinnedChunk", "5"]
     subprocess.run(cmd, check=True)
-    values = io_tools.get_fitresult(tmp_path / "fitresults.hdf5")["parms"].get().values()
+    result = io_tools.get_fitresult(tmp_path / "fitresults.hdf5")
+    values = result["parms"].get().values()
+    np.testing.assert_allclose(result["chi2"], ((values[0] - 1.03) / .1)**2, atol=1.e-10)
+    np.testing.assert_allclose(result["nllvalreduced"], reference(values), atol=2.e-10)
     np.testing.assert_allclose(jax.grad(reference)(values), 0., atol=1.e-5)
 
 
@@ -114,3 +117,39 @@ def test_shared_binned_parameters(tmp_path, signed):
     b, gb = base.loss_val_grad(x)
     np.testing.assert_allclose(f - b, candidate(x), atol=2.e-10)
     np.testing.assert_allclose(g-gb, jax.grad(candidate)(x), atol=2.e-10)
+    fit.x = x.copy()
+    np.testing.assert_allclose(fit.saturated_test(f)["chi2"], 2*b, atol=2.e-10)
+    from rabbit_jax.direct_hessian import (
+        can_use_direct_hessian, direct_hessian_ineligibility_reason, direct_hessian, direct_fisher,
+    )
+    assert not can_use_direct_hessian(fit)
+    assert direct_hessian_ineligibility_reason(fit) == "unbinned_terms"
+    base.use_direct_hessian = False
+    for obj, reason in ((fit, "unbinned_terms"), (base, "disabled")):
+        for fn in (direct_hessian, direct_fisher):
+            with pytest.raises(ValueError, match=reason):
+                fn(obj)
+
+
+def test_folded_joint_gof(tmp_path):
+    from rabbit_jax.param_models import Mu
+    from tests.test_loo_parity import _card
+
+    def make(terms):
+        inp = _card(4)
+        inp.procs = np.asarray([b"width", b"bkg"])
+        inp.signals = np.asarray([b"width"])
+        inp.systs = np.asarray([b"alpha"])
+        inp.unbinned_terms = terms
+        return JaxFitter(inp, Mu(inp, allowNegativeParam=True),
+                         _default_options(mcStatDebias="kfold", allowNegativeParam=True))
+
+    fit, base = make(FitInputData(card(tmp_path)).unbinned_terms), make([])
+    fit.x = base.x = np.array([1.02, .05])
+    assert abs(fit.reduced_nll() - base.reduced_nll()) > 1.
+    assert base.mcstat_bb_compensator_value() > 0.
+    got = fit.saturated_test(no_hessian=True)
+    ref = base.saturated_test(no_hessian=True)
+    for key in ("chi2", "mcstat_gof_q", "mcstat_gof_pvalue"):
+        assert np.isfinite(ref[key])
+        np.testing.assert_allclose(got[key], ref[key], atol=1.e-10)

@@ -143,6 +143,10 @@ def _classify_param_model(pm: Any, nbins: int) -> tuple[Optional[str], Optional[
 
 def direct_hessian_ineligibility_reason(fitter: Any) -> Optional[str]:
     """Return a short reason string if direct Hessian is unsupported, else ``None``."""
+    if getattr(fitter, "unbinned_terms", None):
+        return "unbinned_terms"
+    if not getattr(fitter, "use_direct_hessian", True):
+        return "disabled"
     if getattr(fitter, "sparse", False) or getattr(fitter, "_logk_is_sparse", False):
         return "sparse_tensor"
     if getattr(fitter, "covarianceFit", False):
@@ -1509,7 +1513,7 @@ def direct_hessian(
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Evaluate exact analytical ``(val, grad, hess)`` via BLAS DGEMM for an eligible ``JaxFitter``."""
     vgh_fn = getattr(fitter, "_jit_direct_val_grad_hess", None)
-    if vgh_fn is None:
+    if vgh_fn is None or not can_use_direct_hessian(fitter):
         vgh_fn, _ = build_direct_hessian_kernels(fitter)
     xv = jnp.asarray(fitter.x if x is None else x, dtype=fitter.dtype)
     b_poi, b_th = _blinding_args(fitter)
@@ -1527,7 +1531,7 @@ def direct_fisher(
 ) -> np.ndarray:
     """Evaluate exact analytical Gauss-Newton Fisher matrix ``J^T W_F J (+ H_prior)``."""
     fisher_fn = getattr(fitter, "_jit_direct_fisher", None)
-    if fisher_fn is None:
+    if fisher_fn is None or not can_use_direct_hessian(fitter):
         _, fisher_fn = build_direct_hessian_kernels(fitter)
     xv = jnp.asarray(fitter.x if x is None else x, dtype=fitter.dtype)
     b_poi, b_th = _blinding_args(fitter)

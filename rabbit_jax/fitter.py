@@ -1492,6 +1492,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         meat: bool = False,
         fixed_beta: Optional[jax.Array] = None,
         local_norms: Optional[tuple] = None,
+        include_unbinned: bool = True,
     ) -> jax.Array:
         mt = self._model_tensors() if model_tensors is None else model_tensors
         dref_j = mt[5]
@@ -1618,7 +1619,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         # gradient, HVP and curvature methods.
         ext = compute_external_nll(ext_terms, x, dtype=self.dtype, full_nll=full_nll)
         total = data_and_bb + lc + (ext if ext is not None else 0.0)
-        if self.unbinned_terms:
+        if include_unbinned and self.unbinned_terms:
             total = total + _cf.compute_unbinned_nll(self.unbinned_terms, x_phys, mt[-1])
         if self.regularizer is not None:
             total = total + self.regularizer(x_phys)
@@ -1855,6 +1856,13 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             )
             return hv
 
+        if self.unbinned_terms:
+            self._jit_binned = wrap(lambda x, *args: self._compute_nll_jax(
+                x, *args, include_unbinned=False,
+            ))
+            self._jit_binned_ordinary = wrap(lambda x, *args: self._compute_nll_jax(
+                x, *args, include_unbinned=False, use_kfold=False,
+            ))
         self._jit_val = wrap(_obj)
         self._jit_val_ordinary = wrap(_obj_ordinary)
         self._jit_val_grad = wrap(_val_grad)
@@ -3945,6 +3953,15 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
     def saturated_test(self, reduced_nll=None, *, no_hessian=False):
         """Persist the saturated statistic separately from mapped residual tests."""
         nll = self.reduced_nll() if reduced_nll is None else float(reduced_nll)
+        if self.unbinned_terms:
+            # A log density has no saturated offset. Evaluate just the
+            # binned likelihood plus constraints at the joint solution,
+            # avoiding cancellation against a large candidate sum. Keep
+            # the same free parameter count as for the joint likelihood.
+            value = self._jit_binned_ordinary if self._mcstat_debias_suspended else self._jit_binned
+            binned = float(value(jnp.asarray(self.x, dtype=self.dtype), *self._current_args()))
+            logger.info("Unbinned NLL contribution %.8g excluded from saturated chi2", nll - binned)
+            nll = binned
         out = {"ndfsat": self.ndfsat, "ndf": self.ndfsat, "chi2": 2.0 * nll}
         if self._fold_debias_active():
             trace = None

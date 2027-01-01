@@ -690,6 +690,8 @@ def from_record(record):
     kind = cfg.pop("kind", "MassCF")
     if kind != "MassCF":
         raise NotImplementedError(f"Unsupported unbinned likelihood {kind!r}")
+    if cfg.get("norm_window") is not None:
+        raise NotImplementedError("Unbinned window normalization is not supported")
     families = []
     for f in cfg.pop("families"):
         item = dict(f)
