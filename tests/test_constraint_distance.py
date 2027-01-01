@@ -994,3 +994,19 @@ def test_mixed_units_small_difference_of_large_normals(angle):
                                 np.zeros(4), np.arange(4), 0.)
         error = (mu - expected[order]) * np.array([scale, scale, 1., unit])[order]
         np.testing.assert_allclose(error, 0., atol=1.e-10)
+
+
+@pytest.mark.parametrize("precision", ["native", "float64"])
+def test_wide_product_keeps_first_correction(precision, monkeypatch):
+    """The running total loses the middle row even without a second rounding loss."""
+    from rabbit_jax import constraints
+
+    if precision == "float64":
+        monkeypatch.setattr(constraints, "_FACE_DTYPE", np.float64)
+    small = np.arange(-64., 64.)
+    ones = np.ones_like(small)
+    weights = np.array([[2.**64, 1., -2.**64]])
+    rows = np.stack([ones, small, ones])
+    # Each middle entry fits in the first correction term. The second
+    # correction is exact, so none of the columns needs the fsum fallback.
+    np.testing.assert_array_equal(constraints._face_product(weights, rows)[0], small)
