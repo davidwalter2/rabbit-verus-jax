@@ -345,6 +345,20 @@ def _draw_gamma(rng: Any, alpha: jax.Array, dtype: Any) -> jax.Array:
 # =============================================================================
 
 
+def saturated_offset(count: jax.Array, *, poisson: bool) -> jax.Array:
+    """Additive full-minus-reduced constant for Poisson or gamma counts.
+
+    The small-count branch uses log Gamma(n+1) or log Gamma(n). For
+    large n avoid subtracting two quantities of order n log n. Do not
+    evaluate log Gamma at zero, even in the unused branch.
+    """
+    n = jnp.asarray(count, dtype=jnp.float64)
+    safe = jnp.where((n > 0.) & (n <= 256.), n, 1.)
+    log_gamma = jsp_special.gammaln(safe + 1. if poisson else safe)
+    terms = _vk.saturated_count_offset(n, log_gamma, 1. if poisson else -1.)
+    return jnp.sum(terms)
+
+
 class JaxBinByBinStat:
     """Encapsulates bin-by-bin (Barlow-Beeston) statistical treatment in pure JAX.
 
@@ -630,6 +644,17 @@ class JaxBinByBinStat:
 
     # --- constraint NLL term -----------------------------------------------
 
+    def full_nll_offset(self, beta0=None) -> jax.Array:
+        """Beta normalization at the active constraint centers, including toys."""
+        if not self.enabled:
+            return jnp.asarray(0., dtype=self.dtype)
+        b0 = self.beta0 if beta0 is None else beta0
+        if self.binByBinStatType == "gamma":
+            return saturated_offset(self.kstat * b0, poisson=False)
+        if self.binByBinStatType == "normal-multiplicative":
+            return _vk.gaussian_constraint_full_offset(jnp.where(self.betamask, 0., self.kstat))
+        return _vk.bb_lbeta_normal_add_full(b0, b0, self.kstat)
+
     def lbeta(
         self,
         beta: jax.Array,
@@ -645,24 +670,12 @@ class JaxBinByBinStat:
         b0, lb0 = self._constraint_centres(beta0, logbeta0)
 
         if self.binByBinStatType == "gamma":
-            kstat = self.kstat
-            if full_nll:
-                betasafe = jnp.where(b0 == 0.0, jnp.ones_like(beta), beta)
-                logbeta = jnp.log(betasafe)
-                kb0 = kstat * b0
-                kb0_safe = jnp.where(b0 == 0.0, jnp.ones_like(kb0), kb0)
-                lgammaalpha = jnp.where(b0 == 0.0, 0.0, jsp_special.gammaln(kb0_safe))
-                alphalntheta = -kb0 * jnp.log(kstat)
-                return jnp.sum(-kb0 * logbeta + kstat * beta + lgammaalpha + alphalntheta)
-            return _vk.bb_lbeta_gamma_reduced(beta, b0, lb0, kstat)
+            value = _vk.bb_lbeta_gamma_reduced(beta, b0, lb0, self.kstat)
         elif self.binByBinStatType == "normal-multiplicative":
-            if full_nll:
-                raise NotImplementedError()
-            return _vk.bb_lbeta_normal_mult(beta, b0, self.kstat, self.betamask)
-        else:  # normal-additive
-            if not full_nll:
-                return _vk.bb_lbeta_normal_add_reduced(beta, b0)
-            return _vk.bb_lbeta_normal_add_full(beta, b0, self.kstat)
+            value = _vk.bb_lbeta_normal_mult(beta, b0, self.kstat, self.betamask)
+        else:
+            value = _vk.bb_lbeta_normal_add_reduced(beta, b0)
+        return value + self.full_nll_offset(b0) if full_nll else value
 
     # --- dynamic variance helpers (1:1 with --binByBinStatDynamic) ---------
 

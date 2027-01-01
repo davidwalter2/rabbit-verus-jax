@@ -41,7 +41,7 @@ from . import _verified_kernels as _vk
 from . import loo as _loo
 from . import direct_loo as _direct_loo
 from . import bin_dgemm as _bd
-from .bbstat import JaxBinByBinStat
+from .bbstat import JaxBinByBinStat, saturated_offset
 from .bin_dgemm import _is_oom_error
 from .gpu_trust_exact import minimize_trust_exact_jax
 from .hybrid_logk import (
@@ -1646,6 +1646,8 @@ class JaxFitter(ObservableUncertaintyMixin):
         lc = _vk.gaussian_constraint_nll(x_phys, x0, self.cw)
         if full_nll:
             lc = lc + _vk.gaussian_constraint_full_offset(self.cw)
+            if not (self.chisqFit or self.covarianceFit):
+                lc = lc + saturated_offset(nobs, poisson=True)
 
         ext_terms = (
             self.external_terms
@@ -3155,6 +3157,22 @@ class JaxFitter(ObservableUncertaintyMixin):
         xv = jnp.asarray(self.x if x is None else x, dtype=self.dtype)
         fn = self._jit_val_ordinary if self._mcstat_debias_suspended else self._jit_val
         return float(fn(xv, *self._current_args()))
+
+    def full_nll_offset(self) -> float:
+        """Evaluate absolute normalizations once, outside the optimizer.
+
+        Delete-one weights sum to one, so the data and beta constants
+        enter once even for folded fits. Gaussian data objectives retain
+        the framework's chi-square convention.
+        """
+        total = _vk.gaussian_constraint_full_offset(self.cw) + self.bbstat.full_nll_offset()
+        if not (self.chisqFit or self.covarianceFit):
+            total = total + saturated_offset(self._nobs_j, poisson=True)
+        terms = self.external_terms_non_mcstat if self._mcstat_debias_suspended else self.external_terms
+        return float(total) + sum(float(t.get("lognorm", 0.)) for t in terms)
+
+    def full_nll(self, x: Optional[Any] = None) -> float:
+        return self.reduced_nll(x) + self.full_nll_offset()
 
     def loss_val(self, x: Optional[Any] = None) -> float:
         return self.reduced_nll(x)

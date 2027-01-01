@@ -348,7 +348,23 @@ def test_priority1_all_unimplemented_options_fail_closed(capsys: pytest.CaptureF
     parser = rf.make_parser()
     actions_by_dest = {a.dest: a for a in parser._actions if a.option_strings}
 
-    assert len(rf.UNIMPLEMENTED_OPTIONS) >= 39
+    # Pin every unsupported flag by name. --fullNll now has an end-to-end
+    # acceptance test in test_absolute_nll.py.
+    assert "fullNll" not in rf.UNIMPLEMENTED_OPTIONS
+    assert {
+        "asymImpacts", "asymImpactsExclude", "asymImpactsHess", "asymImpactsInclude",
+        "asymImpactsTol", "computeSaturatedProjectionTests", "contourLevels",
+        "contourScan", "contourScan2D", "devices", "diagnostics", "globalAsymImpacts",
+        "globalAsymImpactsExclude", "globalAsymImpactsInclude",
+        "globalAsymImpactsLinearWarmstart", "globalAsymImpactsSigma",
+        "globalImpactsDisableJVP", "globalImpactsEager", "hvpMethod", "minimizerFtol",
+        "minimizerInitialBarrier", "minimizerInitialBarrierTol",
+        "minimizerInitialTrRadius", "minimizerWarmStart", "nDevices",
+        "nonProfiledImpacts", "precondition", "preconditionBlockThreshold",
+        "preconditionBlocks", "preconditionFrom", "preconditionParams",
+        "preconditionRidge", "preconditionTransform", "scan2D", "scanRangeUsePrefit",
+        "scanSaveDetail", "toysDataMode", "toysDataRandomize",
+    } <= set(rf.UNIMPLEMENTED_OPTIONS)
     for dest in sorted(rf.UNIMPLEMENTED_OPTIONS):
         assert dest in actions_by_dest, f"{dest} missing from make_parser()"
         tokens = ["dummy_input.hdf5", *_sample_nondefault_cli_tokens(actions_by_dest[dest])]
@@ -362,7 +378,6 @@ def test_priority1_all_unimplemented_options_fail_closed(capsys: pytest.CaptureF
 @pytest.mark.parametrize(
     "extra_args",
     [
-        ["--fullNll"],
         ["--asymImpacts"],
         ["--contourScan", "sig"],
         ["--precondition"],

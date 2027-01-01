@@ -113,7 +113,6 @@ UNIMPLEMENTED_OPTIONS = {
     "contourScan2D": "2D likelihood contour scans (--contourScan2D) are not yet implemented in rabbit_fit.py",
     "devices": "multi-device selection (--devices) is not yet implemented in rabbit_fit.py",
     "diagnostics": "minimizer/beta diagnostics (--diagnostics) are not yet implemented in rabbit_fit.py",
-    "fullNll": "full-NLL constant offset evaluation (--fullNll) is not yet implemented in rabbit_fit.py",
     "globalAsymImpacts": "asymmetric global impacts (--globalAsymImpacts) are not yet implemented in rabbit_fit.py",
     "globalAsymImpactsExclude": "asymmetric global impacts (--globalAsymImpactsExclude) are not yet implemented in rabbit_fit.py",
     "globalAsymImpactsInclude": "asymmetric global impacts (--globalAsymImpactsInclude) are not yet implemented in rabbit_fit.py",
@@ -973,7 +972,6 @@ def _run_single_jax_dataset(
             )
 
         nll_red = float(fitter.reduced_nll())
-        nll_full = nll_red
         edm = float(getattr(fitter, "edmval", 0.0))
         status = int(getattr(fitter, "status", 0))
         cov_raw = np.asarray(
@@ -1001,12 +999,13 @@ def _run_single_jax_dataset(
             "prefit_params": prefit_x,
             "prefit_variances": prefit_var,
             "cov": cov_rep if write_cov else None,
-            "nllvalfull": nll_full,
             "nllvalreduced": nll_red,
             "edmval": edm,
             "status": status,
             "covstatus": covstatus,
         }
+        if args.fullNll:
+            out["nllvalfull"] = nll_red + fitter.full_nll_offset()
         min_rec = fitter.get_minimizer_record() if hasattr(fitter, "get_minimizer_record") else None
         if min_rec is not None:
             out["minimizer_result"] = min_rec

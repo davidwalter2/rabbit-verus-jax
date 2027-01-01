@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 181 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 182 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2148,6 +2148,38 @@ def writer_covariance_update(covariance, left, right):
     return _v5
 
 
+def saturated_count_offset(count, log_gamma, log_sign):
+    _v3 = 0.0
+    _v4 = 1.0
+    _v5 = (1.0 / 2.0)
+    _v6 = 1.8378770664093453
+    _v7 = 256.0
+    _v8 = (count > _v3)
+    _v9 = (count > _v7)
+    _v10 = jnp.log(jnp.where(_v8, count, 1.0))
+    _v11 = jnp.where(_v9, _v4, count)
+    _v12 = (_v11 * _v10)
+    _v13 = (_v11 - _v12)
+    _v14 = (log_gamma + _v13)
+    _v15 = (_v4 / jnp.where(_v9, count, 1.0))
+    _v16 = jnp.square(_v15)
+    _v17 = (1.0 / 12.0)
+    _v18 = (-1.0 / 360.0)
+    _v19 = (1.0 / 1260.0)
+    _v20 = (_v16 * _v19)
+    _v21 = (_v18 + _v20)
+    _v22 = (_v16 * _v21)
+    _v23 = (_v17 + _v22)
+    _v24 = (_v15 * _v23)
+    _v25 = (log_sign * _v10)
+    _v26 = (_v6 + _v25)
+    _v27 = (_v5 * _v26)
+    _v28 = (_v27 + _v24)
+    _v29 = jnp.where(_v9, _v28, _v14)
+    _v30 = jnp.where(_v8, _v29, _v3)
+    return _v30
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2330,4 +2362,5 @@ __all__ = [
     "tensor_writer_clip_response",
     "tensor_writer_low_neff",
     "writer_covariance_update",
+    "saturated_count_offset",
 ]

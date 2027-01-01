@@ -38,7 +38,7 @@ from rabbit_jax import _verified_kernels as vk  # noqa: E402
 def test_verified_kernels_match_verus_emitter_byte_for_byte():
     gen_py = _PY_ROOT / "rabbit_jax" / "_verified_kernels.py"
     assert gen_py.is_file(), f"Missing generated kernels file: {gen_py}"
-    assert len(vk.__all__) == 181
+    assert len(vk.__all__) == 182
     bin_path = _REPO_ROOT / "verus" / "build" / "emit_rabbit_jax"
     if not bin_path.is_file():
         bin_path = _REPO_ROOT / "verus_jax" / "build" / "emit_rabbit_jax"

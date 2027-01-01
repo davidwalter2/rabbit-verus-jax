@@ -586,12 +586,13 @@ def write_fitresults_hdf5(
                 res_obj: dict[str, Any] = {
                     "parms": ioutils.H5PickleProxy(h_p),
                     "parms_prefit": ioutils.H5PickleProxy(h_pre),
-                    "nllvalfull": float(r["nllvalfull"]),
                     "nllvalreduced": float(r["nllvalreduced"]),
                     "edmval": float(r["edmval"]),
                     "status": int(r["status"]),
                     "covstatus": int(r["covstatus"]),
                 }
+                if "nllvalfull" in r:
+                    res_obj["nllvalfull"] = float(r["nllvalfull"])
                 if r.get("cov") is not None:
                     cov = np.asarray(r["cov"], dtype=np.float64)
                     h_cov = hist.Hist(
@@ -737,7 +738,8 @@ def write_fitresults_hdf5(
         hf.attrs["engine"] = str(out_meta.get("engine", "rabbit_jax"))
         for res_key, r in results_by_key.items():
             g = hf.create_group(str(res_key))
-            g.attrs["nllvalfull"] = float(r["nllvalfull"])
+            if "nllvalfull" in r:
+                g.attrs["nllvalfull"] = float(r["nllvalfull"])
             g.attrs["nllvalreduced"] = float(r["nllvalreduced"])
             g.attrs["edmval"] = float(r["edmval"])
             g.attrs["status"] = int(r["status"])
