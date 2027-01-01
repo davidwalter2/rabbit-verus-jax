@@ -1127,12 +1127,21 @@ def _run_single_jax_dataset(
         if args.noFit and not args.prefitOnly and not plan.recompute_cov:
             # Never turn prefit entries left over from a partial or parameter-only
             # snapshot into a complete covariance on a subsequent reload.
+            partial_for_hists = False
             if not fitter.external_cov_loaded:
                 write_cov = False
                 variances_rep.fill(np.nan)
             else:
                 missing = ~fitter.external_cov_mask
                 changed = fitter._external_covariance_conflicts()
+                # A transfer between different observables can introduce
+                # new nuisance parameters. defaultassign() supplied their
+                # independent prefit variances before load_fitresult().
+                partial_for_hists = bool(
+                    missing.any() and not missing.all()
+                    and not np.any(changed & ~missing)
+                    and not np.any(fitter.frozen_mask & missing)
+                )
                 if np.any(changed & ~missing):
                     logger.warning("Saved variances are invalid or incompatible with the current frozen parameters")
                 if np.any(missing | changed):
@@ -1143,13 +1152,18 @@ def _run_single_jax_dataset(
                 logger.warning("No complete postfit covariance available for this result")
             histograms = bool(args.saveHists and mappings)
             split_impacts = args.doImpacts or args.globalImpacts or (histograms and args.computeHistImpacts)
-            full_cov = (split_impacts or args.gaussianGlobalImpacts
-                        or (args.globalAsymImpacts and args.globalAsymImpactsLinearWarmstart)
-                        or (histograms and (args.computeHistGaussianImpacts or args.computeHistErrors
-                                            or args.computeHistCov or args.computeVariations
-                                            or (args.saveHistsPerProcess and args.computeHistErrorsPerProcess))))
-            if full_cov and not write_cov:
+            need_complete = (split_impacts or args.gaussianGlobalImpacts
+                             or (args.globalAsymImpacts and args.globalAsymImpactsLinearWarmstart)
+                             or (histograms and args.computeHistGaussianImpacts))
+            propagate = histograms and (
+                args.computeHistErrors or args.computeHistCov or args.computeVariations
+                or (args.saveHistsPerProcess and args.computeHistErrorsPerProcess)
+            )
+            if not write_cov and (need_complete or (propagate and not partial_for_hists)):
                 raise ValueError("Requested impacts or histogram uncertainties require a complete postfit covariance")
+            if propagate and partial_for_hists:
+                logger.warning("Using independent prefit variances for %d parameters missing from the "
+                               "saved fit in histogram uncertainties and variations", int(missing.sum()))
             if split_impacts:
                 _prepare_external_impacts(fitter, args, plan)
         out: dict[str, Any] = {

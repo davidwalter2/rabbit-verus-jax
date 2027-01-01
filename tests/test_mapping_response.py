@@ -902,3 +902,106 @@ def test_prefit_only_omits_parameter_impacts(no_hessian, monkeypatch):
     assert np.isfinite(hists[0]["gaussian_impacts"]).all()
     assert np.isfinite(hists[0]["var"]).all()
     assert not any("impacts" in key for key in result)
+
+
+@pytest.mark.parametrize("outputs", [
+    ["--computeHistErrors"], ["--computeHistCov"],
+    ["--saveHistsPerProcess", "--computeHistErrorsPerProcess"],
+    ["--computeVariations"],
+])
+def test_partial_covariance_transfer(outputs, tmp_path, monkeypatch, caplog):
+    """Predict a new observable from a fitted signal and an independent tilt."""
+    import h5py
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_loo_parity import _card
+    cli = _load_rabbit_fit_module()
+    path = tmp_path / "source.h5"
+    with h5py.File(path, "w") as h:
+        h["parms"] = [b"sig"]
+        h["x"] = [1.04]
+        h["cov"] = [[.04]]
+
+    card = _card(4)
+    fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
+        allowNegativeParam=True, noBinByBinStat=True,
+    ))
+    captured = {}
+
+    class Bins(_Identity):
+        def compute_flat_per_process(self, x, y):
+            return y
+
+        def get_data(self, counts, **kwargs):
+            return counts, counts, np.diag(counts)
+
+    def capture(*a, **kw):
+        if not kw["prefit"]:
+            kind = "shifts" if kw.get("variations") else ("process" if kw.get("process_axis") else "total")
+            captured[kind] = (a[3], kw)
+
+    monkeypatch.setattr(cli, "_save_observed_hists", lambda *a: None)
+    monkeypatch.setattr(cli, "_add_expected_hists_to_bucket", capture)
+    args = cli.make_parser().parse_args([
+        "input.h5", "--saveHists", "--noFit", "--noPostfitProfileBB",
+        "--externalPostfit", str(path), *outputs,
+    ])
+    result = cli._run_single_jax_dataset(
+        fit, card, args, dataset_kind="pseudodata", nobs=card.data_obs,
+        varnobs=None, do_blinding=False, mappings=[Bins()],
+    )
+    assert "independent prefit variances for 1" in caplog.text
+    assert result["cov"] is None and result["covstatus"] == 0
+    assert result["variances"][0] == .04 and np.isnan(result["variances"][1])
+    assert "chi2" not in result["mappings"]["bins"]
+    assert np.isfinite(result["mappings"]["bins"]["chi2_prefit"])
+    np.testing.assert_array_equal(fit.cov, np.diag([.04, 1.]))
+    norm = np.asarray(card.norm)
+    yields = norm * [1.04, 1.]
+    shift = yields * np.asarray(card.logk)[..., 0]
+    jac = np.column_stack([.2 * norm[:, 0], shift.sum(axis=1)])
+    central, info = captured["total"]
+    np.testing.assert_allclose(central, yields.sum(axis=1), rtol=1.e-12)
+    if "--computeHistErrors" in outputs:
+        np.testing.assert_allclose(info["var"], (jac ** 2).sum(axis=1), rtol=1.e-12)
+    if "--computeHistCov" in outputs:
+        np.testing.assert_allclose(info["cov"], jac @ jac.T, rtol=1.e-12)
+    if "--computeHistErrorsPerProcess" in outputs:
+        process_variance = shift ** 2
+        process_variance[:, 0] += (.2 * norm[:, 0]) ** 2
+        np.testing.assert_allclose(captured["process"][1]["var"], process_variance, rtol=1.e-12)
+    if "--computeVariations" in outputs:
+        expected = np.stack([central[:, None] - jac, central[:, None] + jac], axis=-1)
+        np.testing.assert_allclose(captured["shifts"][0], expected, rtol=1.e-12)
+
+
+@pytest.mark.parametrize("mode", [
+    "empty", "missing", "frozen", "released", "impact", "gaussian", "hist", "hist_gaussian",
+])
+def test_partial_covariance_transfer_rejects_unusable_matrix_or_impact(mode, monkeypatch, tmp_path):
+    import h5py
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    cli = _load_rabbit_fit_module()
+    fit = _debiased(4, "none", batch=None)
+    path = tmp_path / "previous.h5"
+    with h5py.File(path, "w") as h:
+        h["parms"] = [b"other" if mode == "empty" else b"sig"]
+        h["x"] = [1.]
+        if mode != "missing":
+            h["cov"] = [[0. if mode == "released" else .04]]
+    flags = dict(impact="--globalImpacts", gaussian="--gaussianGlobalImpacts",
+                 hist="--computeHistImpacts", hist_gaussian="--computeHistGaussianImpacts",
+                 missing="--noEDM")
+    args = cli.make_parser().parse_args([
+        "input.h5", "--noFit", "--externalPostfit", str(path), "--saveHists", "--noChi2",
+        "--computeHistErrors", "--mcStatDebias", "kfold", "--mcStatDebiasCov", "sandwich",
+        *([flags[mode]] if mode in flags else []),
+    ])
+    if mode == "frozen":
+        fit.freeze_params("sig")
+    monkeypatch.setattr(cli, "_save_observed_hists", lambda *a: None)
+    monkeypatch.setattr(cli, "_add_expected_hists_to_bucket", lambda *a, **kw: None)
+    with pytest.raises(ValueError, match="complete postfit covariance"):
+        cli._run_single_jax_dataset(
+            fit, fit.indata, args, dataset_kind="data", nobs=fit.indata.data_obs,
+            varnobs=None, do_blinding=False, mappings=[_Identity()],
+        )

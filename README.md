@@ -83,8 +83,19 @@ cover a scan target yet be incomplete for a histogram. If required rows
 or curvature are unavailable, the program warns and omits the affected
 histogram χ². A parameter-only snapshot with `--noFit` needs both Hessian
 and EDM calculations enabled to recover its covariance. An incomplete
-matrix is omitted from the saved output. Impacts and histogram uncertainties
-require a complete covariance. When using `--noFit --externalPostfit`,
+matrix is omitted from the saved output. Covariance-based impacts require
+a complete covariance.
+
+When transferring a saved fit to a different observable with
+`--noFit --externalPostfit`, the cards may have different parameters.
+Histogram errors, covariance and variations use the saved covariance for
+the common parameters and independent prefit variances for new ones.
+The program warns when doing this. Check that the new parameters have
+appropriate priors. This requires some overlap and compatible frozen
+parameters. The mixed matrix is never exported as a complete postfit
+covariance or used for postfit histogram χ².
+
+When using `--noFit --externalPostfit`,
 leave Hessians enabled to recover the split into data and bin-by-bin
 contributions, including the extra MC-stat term for de-biased fits. This works with or without a scan.
 Use `--noChi2` to omit these tests.
