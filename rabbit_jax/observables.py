@@ -365,7 +365,13 @@ class ObservableUncertaintyMixin:
     ) -> jax.Array:
         if not need_observables:
             return jnp.asarray(fun_exp(xv), dtype=self.dtype)
-        norm = self._expected_norm_jax(xv, mt, full=full)
+        # A fixed parameter still sets the prediction. Its prior is retained
+        # in the parameter table but cannot fluctuate in a predicted yield.
+        # Keep the raw coordinates available to explicit parameter mappings.
+        yield_x = xv
+        if self._has_frozen:
+            yield_x = jnp.where(jnp.asarray(self.frozen_mask), jax.lax.stop_gradient(xv), xv)
+        norm = self._expected_norm_jax(yield_x, mt, full=full)
         nexp = jnp.sum(norm, axis=-1)
         if self.bbstat.enabled:
             nexp, norm, _ = self.bbstat.profile_and_apply(

@@ -1458,3 +1458,90 @@ def test_freeze_layout_survives_parameter_snapshots(tmp_path):
         f["frozen_mask"] = np.array([True])
     with pytest.raises(ValueError, match="frozen mask"):
         fit.load_fitresult(path)
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_frozen_prefit_prediction_retains_parameter_prior(tmp_path, fixed):
+    import h5py
+    from rabbit import io_tools
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    sig, bg = np.array([60., 80., 50., 120.]), np.array([160., 140., 220., 180.])
+    alt_s, alt_b = np.array([71., 84., 51., 111.]), np.array([143., 131., 223., 195.])
+    data = np.array([229., 201., 310., 286.])
+    w = TensorWriter()
+    w.add_channel([SimpleAxis(name="x", size=4)])
+    w.add_process(sig, "sig", signal=True)
+    w.add_process(bg, "bkg")
+    w.add_systematic(alt_s, "tilt1", "sig", "ch0", mirror=True)
+    w.add_systematic(alt_b, "slope", "bkg", "ch0", mirror=True)
+    w.add_data(data, "ch0")
+    card = str(w.write(tmp_path))
+    flags = ["--freezeParameters", "^tilt.*"] if fixed else []
+    assert cli.main([
+        card, "-o", str(tmp_path), "-t", "0", "--unblind", ".*", "--prefitOnly",
+        "--noBinByBinStat", "--allowNegativeParam", "--saveHists", "--saveHistsPerProcess",
+        "--computeHistErrors", "--computeHistErrorsPerProcess", "--computeHistCov",
+        "--computeVariations", "--computeHistImpacts", "--computeHistGaussianImpacts", *flags,
+    ]) == 0
+    ds, db = sig * np.log(alt_s / sig), bg * np.log(alt_b / bg)
+    if fixed:
+        ds.fill(0.)
+    expected = np.outer(ds, ds) + np.outer(db, db)
+    delta = sig + bg - data
+    chi2 = delta @ np.linalg.solve(expected + np.diag(data), delta)
+    with h5py.File(tmp_path / "fitresults.hdf5") as f:
+        out = io_tools.get_fitresult(f)
+        pars = out["parms_prefit"].get()
+        assert pars.variances()[pars.axes["parms"].index("tilt1")] == 1.
+        mapping = out["mappings"]["BaseMapping"]
+        ch = mapping["channels"]["ch0"]
+        name = "hist_prefit_inclusive"
+        inc = ch[name].get()
+        np.testing.assert_allclose(inc.values(), sig + bg)
+        np.testing.assert_allclose(inc.variances(), np.diag(expected), rtol=1.e-12)
+        np.testing.assert_allclose(mapping[name + "_cov"].get().values(), expected, rtol=1.e-12)
+        assert mapping["chi2_prefit"] == pytest.approx(chi2, rel=1.e-12)
+        proc = ch["hist_prefit"].get()
+        for label, gradient in (("sig", ds), ("bkg", db)):
+            j = proc.axes["processes"].index(label)
+            np.testing.assert_allclose(proc.variances()[:, j], gradient**2, rtol=1.e-12)
+        for suffix in ("_global_impacts", "_gaussian_global_impacts"):
+            impacts = ch[name + suffix].get()
+            for label, gradient in (("tilt1", ds), ("slope", db)):
+                j = impacts.axes["impacts"].index(label)
+                np.testing.assert_allclose(impacts.values()[:, j], gradient, rtol=1.e-12, atol=1.e-12)
+        variations = ch[name + "_variations"].get()
+        j = variations.axes["vars"].index("tilt1")
+        np.testing.assert_allclose(variations.values()[:, j, :],
+                                   np.stack((sig + bg - ds, sig + bg + ds), axis=-1))
+
+
+def test_unfreeze_restores_the_yield_derivative():
+    from tests.test_loo_parity import _card
+
+    card = _card(4)
+    fit = JaxFitter(card, Mu(card), _default_options(noBinByBinStat=True))
+    fit.x[fit._parm_to_idx["tilt"]] = .75
+    fun = _Identity().compute_flat
+
+    def evaluate():
+        return fit.expected_with_variance(fun, profile=False, full=False, compute_cov=True)[:3]
+
+    original = evaluate()
+    assert np.max(original[1]) > 0.
+    fit.freeze_params("tilt")
+    fixed = evaluate()
+    np.testing.assert_array_equal(fixed[0], original[0])
+    np.testing.assert_array_equal(fixed[1], np.zeros_like(original[1]))
+    np.testing.assert_array_equal(fixed[2], np.zeros_like(original[2]))
+    # A parameter mapping reports the prior directly, independent of whether
+    # the parameter is allowed to vary the histogram.
+    _, widths, *_ = fit.expected_with_variance(lambda x: x, need_observables=False)
+    assert widths[fit._parm_to_idx["tilt"]] == 1.
+    fit.unfreeze_params("tilt")
+    for new, old in zip(evaluate(), original):
+        np.testing.assert_array_equal(new, old)

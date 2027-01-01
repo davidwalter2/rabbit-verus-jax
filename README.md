@@ -116,6 +116,10 @@ settings, reuse the original `--covMode`, `--mcStatDebias` and active
 settings. A transfer of predictions with `--noFit --saveHists --noChi2`
 can still use a saved covariance directly and preserves its settings.
 
+A frozen parameter retains its prior width in the prefit parameter table.
+It sets the central yield but contributes no variation to predicted
+yields, including prefit errors, covariance and impacts.
+
 Keep the same frozen parameters as in the original fit. Refit after
 freezing or releasing a parameter before requesting a scan, significance,
 asymmetric impacts or a saturated projection. New JAX parameter snapshots
