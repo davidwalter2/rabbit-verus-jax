@@ -15,6 +15,7 @@ import functools
 import logging
 import logging.handlers
 import os
+import re
 import sys
 import time
 from contextlib import nullcontext
@@ -934,6 +935,18 @@ def _observation_columns(args, indata):
 def _fit_datasets(args, indata):
     """Apply the same requested fit sequence to every selected column."""
     columns = list(_observation_columns(args, indata))
+    if args.pseudoData is not None and 0 in args.toys:
+        # An observed column may be named like a generated result for
+        # another column. Check the names once, even for large toy sets.
+        names = {name for name, _, _ in columns}
+        for name in names:
+            prefix, _, source = name.partition("_")
+            if source not in names:
+                continue
+            toy = re.fullmatch(r"toy([1-9][0-9]*)", prefix)
+            if ((prefix == "asimov" and -1 in args.toys)
+                    or (toy and int(toy[1]) <= max(args.toys))):
+                raise ValueError(f"Duplicate fit result 'results_{name}' requested")
     rng = np.random.default_rng(int(args.seed)) if any(t > 0 for t in args.toys) else None
     for request in args.toys:
         if request < -1:
@@ -1585,6 +1598,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = make_parser()
     args = parser.parse_args(argv)
     _validate_supported_options(args, parser)
+    if any(t < -1 for t in args.toys):
+        parser.error("-t expects -1 for Asimov, 0 for observations or a positive toy count.")
+    # Every positive count starts at toy 1, so two counts overlap.
+    if len({min(t, 1) for t in args.toys}) != len(args.toys):
+        parser.error("-t accepts each dataset kind and a positive toy count at most once.")
     if args.computeSaturatedProjectionTests:
         if args.mcStatDebias == "continuousM":
             parser.error("Saturated projection tests are unbounded with --mcStatDebias continuousM.")

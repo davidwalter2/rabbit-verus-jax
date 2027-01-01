@@ -50,6 +50,9 @@ writes `results_asimov_uncorr`. Use `-t 0` to fit that column's observations
 and write `results_uncorr`. As in stock Rabbit, the observed fit uses the
 normal blinding settings. Positive counts write `results_toy1_uncorr`,
 `results_toy2_uncorr` and so on. Unnamed toys keep their zero-based JAX keys.
+Request each of `-1`, `0` and a positive count at most once. For example,
+`-t 0 -1 2` runs the observed fit, the Asimov fit and two toys for each
+selected column. The output key contains only that column's name.
 
 For Poisson fits with full gamma bin-by-bin statistics, every observed bin
 needs a nonnegative total rate, even when its count is zero. For example,

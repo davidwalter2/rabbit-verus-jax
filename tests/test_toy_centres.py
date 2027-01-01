@@ -158,3 +158,26 @@ def test_named_data_columns_and_labels():
     data.pseudodatanames = ["a", "a"]
     with pytest.raises(ValueError, match="distinct"):
         list(cli._fit_datasets(args, data))
+
+
+@pytest.mark.parametrize("requests", [["0", "0"], ["-1", "-1"], ["1", "2"], ["0", "-2"]])
+def test_refuse_invalid_fit_list_before_card_io(tmp_path, requests, capsys):
+    cli = _load_rabbit_fit_module()
+    with pytest.raises(SystemExit) as err:
+        cli.main([str(tmp_path / "absent.hdf5"), "-t", *requests])
+    assert err.value.code == 2
+    assert "error: -t" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("collider", ["asimov_a", "toy2_a"])
+def test_result_label_conflict_before_first_fit(collider):
+    from types import SimpleNamespace
+
+    cli = _load_rabbit_fit_module()
+    args = SimpleNamespace(pseudoData=[], toys=[0, -1, 2], seed=317)
+    data = SimpleNamespace(
+        pseudodatanames=["a", collider], data_obs=np.zeros(2),
+        pseudodata_obs=np.ones((2, 2)), pseudodata_var=None,
+    )
+    with pytest.raises(ValueError, match="Duplicate fit result"):
+        next(cli._fit_datasets(args, data))
