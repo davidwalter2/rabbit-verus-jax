@@ -1233,13 +1233,18 @@ def _run_single_jax_dataset(
         nll_red = float(fitter.reduced_nll())
         edm = float(fitter.edmval) if edm_evaluated and not edm_disabled else np.nan
         # A Hessian at a saved point can be positive even after an interrupted
-        # fit. Use the same distance limit as the score test. In the local
-        # quadratic model the squared distance in standard deviations is 2 EDM.
-        displaced = (args.noFit and edm_evaluated and not edm_disabled
-                     and not 0. <= edm <= .5 * POSTFIT_DISTANCE_TOL**2)
+        # fit. In a local quadratic model the squared distance in standard
+        # deviations is 2 EDM.
+        # An inverse residual covariance can magnify a small shift along a
+        # fitted direction. The score projection removes those directions.
+        check_distance = args.noFit and edm_evaluated and not edm_disabled
+        distance_tol = POSTFIT_DISTANCE_TOL
+        if check_distance and not fitter._uses_score_chi2():
+            distance_tol = 1.e-4
+        displaced = check_distance and not 0. <= edm <= .5 * distance_tol**2
         if displaced:
             logger.warning("Recalculated EDM does not establish a minimum within %.2g sigma. "
-                           "Refit this dataset before using postfit results.", POSTFIT_DISTANCE_TOL)
+                           "Refit this dataset before using postfit results.", distance_tol)
         # A copy without an EDM check cannot promote an unfinished fit.
         unfinished = args.noFit and fitter._external_point_failed and (not edm_evaluated or edm_disabled)
         status = 1 if displaced or unfinished else int(getattr(fitter, "status", 0))

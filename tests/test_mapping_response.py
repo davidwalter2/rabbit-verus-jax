@@ -1777,3 +1777,56 @@ def test_snapshot_reason_survives_central_copies(tmp_path, reason):
             result = io_tools.get_fitresult(f)
             assert (result["status"], result["covstatus"]) == (expected, 0)
             assert np.isnan(result["edmval"])
+
+
+@pytest.mark.parametrize("external,distance,accepted,quiet_copy", [
+    (True, 2.e-3, False, False), (True, 2.e-3, False, True),
+    (True, 2.e-5, True, False), (False, 2.e-3, True, False),
+])
+def test_reloaded_mapping_distance(tmp_path, external, distance, accepted, quiet_copy):
+    """Covariance-based residuals can amplify even small parameter errors."""
+    import h5py
+    from rabbit import io_tools
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_writer_external import histogram
+
+    # The signal MLE is exactly 1. The fixed external penalty has its
+    # minimum there too, so the observed curvature is known independently.
+    writer = TensorWriter()
+    writer.add_channel([SimpleAxis(name="a", size=2), SimpleAxis(name="b", size=2)])
+    writer.add_data(np.array([48., 52., 45., 55.]), "ch0")
+    writer.add_process(np.full(4, 50.), "signal", signal=True)
+    if external:
+        writer.add_external_likelihood_term(hess=histogram(np.array([[.25]]), ("signal",)),
+                                            mean=np.ones(1), lognorm=0.)
+    card = str(writer.write(tmp_path))
+    src = tmp_path / "point.hdf5"
+    with h5py.File(src, "w") as f:
+        f["parms"] = np.array(["signal"], dtype="S")
+        f["x"] = [1. + distance / np.sqrt(200. + (.25 if external else 0.))]
+
+    cli = _load_rabbit_fit_module()
+    for label in ("reload", "copy"):
+        dest = tmp_path / label
+        opts = ["--noChi2"] if label == "reload" and quiet_copy else []
+        assert cli.main([card, "-t", "0", "-o", str(dest), "--allowNegativeParam",
+                         "--unblind", ".*", "--noBinByBinStat", "--covMode", "observed",
+                         "--noFit", "--externalPostfit", str(src), "--saveHists",
+                         "-m", "Project", "ch0", "a", *opts]) == 0
+        src = dest / "fitresults.hdf5"
+        with h5py.File(src) as h:
+            out = io_tools.get_fitresult(h)
+            if label == "reload" or not accepted:
+                assert np.sqrt(2. * out["edmval"]) == pytest.approx(distance, rel=1.e-5)
+            projection = out["mappings"]["Project ch0 a"]
+            assert "channels" in projection
+            if not opts:
+                assert np.isfinite(projection["chi2_prefit"])
+            if accepted:
+                assert (out["status"], out["covstatus"]) == (0, 3)
+                assert np.isfinite(projection["chi2"])
+            else:
+                assert (out["status"], out["covstatus"]) == (1, 0)
+                assert "chi2" not in projection and "ndf" not in projection
