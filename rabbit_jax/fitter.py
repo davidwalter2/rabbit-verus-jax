@@ -384,6 +384,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.external_cov_mask: Optional[np.ndarray] = None
         self._external_frozen_mask: Optional[np.ndarray] = None
         self._external_fold_estimator: Optional[str] = None
+        self._external_point_failed = False
         self._external_point_complete = False
         self._external_test = None
         self._external_cov_options = {}
@@ -1006,6 +1007,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.external_cov_mask = None
         self._external_frozen_mask = None
         self._external_fold_estimator = None
+        self._external_point_failed = False
         self._external_point_complete = False
         self._external_test = None
         self._external_cov_options = {}
@@ -1094,6 +1096,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         with h5py.File(str(fitresult_file), "r") as fext:
             if "x" in fext.keys() and "parms" in fext.keys():
+                point_ok = fext.attrs.get("reason") not in ("warm_start", "unchecked", "stopped")
                 x_ext = np.asarray(fext["x"][...], dtype=np.float64).ravel()
                 raw_p = fext["parms"][...]
                 parms_ext = np.array(
@@ -1186,6 +1189,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         # A parameter-only snapshot can support a profiled score test.
         # An incomplete transfer cannot substitute defaults for fitted values.
+        self._external_point_failed = not point_ok
         self._external_point_complete = bool(
             point_ok and idxs.size == parms_cur.size == parms_ext.size
             and np.all(np.isfinite(x_ext))
@@ -4068,6 +4072,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 self.status = 0 if (bool(getattr(res, "success", False)) or grad_norm < 1e-6) else 1
             else:
                 self.status = 0 if np.isfinite(edm) and 0.0 <= edm < 1e-5 else 1
+        self._save_optimizer_snapshot("converged" if self.status == 0 else "stopped")
         reported_edm = np.nan if eff_no_edm or eff_no_hessian or compute_postfit is False else edm
         logger.info(
             f"[minimize] done: method={scipy_method}, nit={getattr(res, 'nit', -1)}, "
@@ -4189,7 +4194,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         keys = ("x", "x0", "frozen_mask", "frozen_params", "_has_frozen", "cov", "cov_curv",
                 "bread", "mcstat_extra_var", "minimizer_result", "status", "edmval",
                 "_last_minimizer_method", "snapshot_file", "external_cov_loaded", "external_cov_mask",
-                "_external_frozen_mask", "_external_point_complete", "_external_test",
+                "_external_frozen_mask", "_external_point_complete", "_external_point_failed", "_external_test",
                 "_external_cov_options", "_external_fold_estimator")
         saved = {k: getattr(self, k) for k in keys}
         beta = self.bbstat.beta if self.bbstat.enabled else None

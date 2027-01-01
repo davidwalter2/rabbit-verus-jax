@@ -1240,7 +1240,9 @@ def _run_single_jax_dataset(
         if displaced:
             logger.warning("Recalculated EDM does not establish a minimum within %.2g sigma. "
                            "Refit this dataset before using postfit results.", POSTFIT_DISTANCE_TOL)
-        status = 1 if displaced else int(getattr(fitter, "status", 0))
+        # A copy without an EDM check cannot promote an unfinished fit.
+        unfinished = args.noFit and fitter._external_point_failed and (not edm_evaluated or edm_disabled)
+        status = 1 if displaced or unfinished else int(getattr(fitter, "status", 0))
         cov_raw = np.asarray(
             getattr(fitter, "cov", np.zeros((npar, npar), dtype=np.float64)),
             dtype=np.float64,
@@ -1530,7 +1532,7 @@ def _run_single_jax_dataset(
                     plan.run_minimize or (args.noFit and not fitter.external_cov_loaded
                                           and fitter._external_point_complete)
                 )
-                chi2_available = not displaced and (write_cov or score_only)
+                chi2_available = not (displaced or unfinished) and (write_cov or score_only)
             with (fitter._profile_state() if fixed_bb else nullcontext()):
                 if fixed_bb:
                     fitter.bbstat.beta_default_assign()

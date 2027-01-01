@@ -1690,3 +1690,54 @@ def test_reloaded_point_must_be_stationary_for_mapping_chi2(tmp_path, capsys, so
         _, _, status, covstatus, edm, test = run(label, "--externalPostfit", str(restore), *extra)
         assert (status, covstatus) == (0, 3)
         assert test == pytest.approx(reference, rel=1.e-6)
+
+
+def test_interrupted_checkpoint_is_not_a_minimum(tmp_path, monkeypatch):
+    """The convergence decision belongs to the fit, including its EDM check."""
+    import h5py
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    path = tmp_path / "trial.h5"
+    fit = _debiased(4, "none")
+    fit.snapshot_file = str(path)
+    fit.x[:] = [1.4, -.6]
+    fit.minimize(method="trust-exact", maxiter=1, no_hessian=True)
+    assert fit.status != 0
+    with h5py.File(path) as f:
+        assert f.attrs["reason"] == "stopped"
+        np.testing.assert_array_equal(f["x"][...], fit.x)
+
+    args = cli.make_parser().parse_args([
+        "model.h5", "--noFit", "--externalPostfit", str(path), "--noHessian",
+        "--mcStatDebias", "kfold", "--noChi2",
+    ])
+    card = fit.indata
+    restored = _debiased(4, "none")
+    out = cli._run_single_jax_dataset(
+        restored, card, args, dataset_kind="data", nobs=card.data_obs,
+        varnobs=None, do_blinding=False, mappings=[],
+    )
+    assert out["status"] == 1 and out["covstatus"] == 0
+    assert not restored._external_point_complete
+    np.testing.assert_array_equal(restored.x, fit.x)
+
+    def reject():
+        raise RuntimeError("interrupted before checking curvature")
+
+    with monkeypatch.context() as m:
+        m.setattr(fit, "_compute_cov_and_edm", reject)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            fit.minimize(method="trust-exact", mcstat_warm_start=False)
+    with h5py.File(path) as f:
+        assert f.attrs["reason"] == "unchecked"
+        np.testing.assert_array_equal(f["x"][...], fit.x)
+    restored.load_fitresult(path)
+    assert not restored._external_point_complete
+    restored.snapshot_file = str(path)
+    restored.minimize(method="trust-exact", mcstat_warm_start=False)
+    assert restored.status == 0
+    with h5py.File(path) as f:
+        assert f.attrs["reason"] == "converged"
+    restored.load_fitresult(path)
+    assert restored._external_point_complete

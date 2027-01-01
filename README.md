@@ -226,6 +226,12 @@ interrupted runs or incomplete snapshots before using their postfit
 statistics. Reloading a complete covariance alone does not check that
 the original fit converged on this dataset.
 
+New optimizer snapshots record `converged` only after the fit passes
+its final convergence check. A `warm_start`, `unchecked` or `stopped`
+checkpoint is suitable for restarting a fit. Copying it with `--noFit`
+without checking the EDM retains a nonzero status. Older snapshots
+could be labeled `converged` after reaching the iteration limit.
+
 With `--prefitOnly`, the fitter omits parameter impacts and keeps
 requested prefit histogram impacts. Scans and significances need a
 postfit point.

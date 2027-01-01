@@ -458,13 +458,18 @@ class UnconstrainedMinimizerMixin:
                 del res.hess
             if hasattr(res, "hess_inv"):
                 del res.hess_inv
+        # Keep a restart point even if computing postfit curvature fails.
+        # Only minimize() can certify convergence, after the last leg and EDM.
+        self._save_optimizer_snapshot("warm_start" if self._mcstat_debias_suspended else "unchecked")
+        return res
+
+    def _save_optimizer_snapshot(self, reason: str) -> None:
         if self.snapshot_file:
             try:
-                _write_snapshot_h5(self.snapshot_file, self.x, self.parms, reason="converged",
+                _write_snapshot_h5(self.snapshot_file, self.x, self.parms, reason=reason,
                                    frozen_mask=self.frozen_mask)
             except Exception as exc:
-                logger.warning(f"Failed to write converged snapshot: {exc}")
-        return res
+                logger.warning(f"Failed to write {reason} snapshot: {exc}")
 
     def get_minimizer_record(self) -> Optional[dict[str, Any]]:
         """Return a normalized, HDF5-serializable summary of `self.minimizer_result`."""
