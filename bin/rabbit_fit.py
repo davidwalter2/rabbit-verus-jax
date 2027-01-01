@@ -962,6 +962,15 @@ def _run_single_jax_dataset(
         return targets
 
     scan_targets = profile_targets(args.scan)
+    if scan_targets and not (plan.run_minimize or plan.recompute_cov):
+        # A missing external row can still have a positive prefit variance.
+        # It cannot set the range of a postfit likelihood scan.
+        if not fitter.external_cov_loaded:
+            raise ValueError("--scan needs a fitted covariance. Supply it or enable its computation.")
+        missing = [name for name in scan_targets
+                   if not fitter.external_cov_mask[fitter._parm_to_idx[name]]]
+        if missing:
+            raise ValueError(f"External covariance missing for scan parameters {missing}")
     sig_targets = profile_targets(args.significance)
     syst_names = all_names[npoi + npou :]
 
@@ -1321,6 +1330,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             and (args.scan is not None or args.significance is not None)):
         parser.error("Adjusted MC-stat profiles require curvature. Remove --noHessian "
                      "when requesting --scan or --significance.")
+    if args.scan is not None:
+        if args.prefitOnly:
+            parser.error("--scan requires a postfit point. Remove --prefitOnly.")
+        if args.noHessian and not (args.noFit and args.externalPostfit):
+            parser.error("--scan requires a postfit covariance. Remove --noHessian or use "
+                         "--noFit with --externalPostfit and a saved covariance.")
+        if args.scanPoints < 1:
+            parser.error("--scanPoints must be positive.")
+        if not np.isfinite(args.scanRange) or args.scanRange <= 0.:
+            parser.error("--scanRange must be finite and positive.")
     _configure_logging(int(args.verbose))
     from rabbit_jax.response_shards import placement
     try:

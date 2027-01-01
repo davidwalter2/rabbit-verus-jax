@@ -59,6 +59,10 @@ next odd number. For MC-stat corrections with a non-curvature covariance,
 `nll_scan_unadjusted_<parameter>` also keeps the original profile. The JAX
 `scans` dictionary and `JaxFitter.nll_scan` retain the nonnegative twice-NLL
 statistic. The Python method returns the exact point count requested.
+Use a positive `--scanPoints` count and a finite positive `--scanRange`.
+The scan needs a postfit variance for each requested parameter. To reuse
+saved variances with `--noHessian`, supply `--noFit --externalPostfit FILE`.
+Adjusted MC-stat scans still require the curvature calculation.
 
 With `--mcStatDebias kfold` the reader stores dense fold responses and
 sparse fold differences of
