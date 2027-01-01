@@ -1005,3 +1005,77 @@ def test_partial_covariance_transfer_rejects_unusable_matrix_or_impact(mode, mon
             fit, fit.indata, args, dataset_kind="data", nobs=fit.indata.data_obs,
             varnobs=None, do_blinding=False, mappings=[_Identity()],
         )
+
+
+def test_ordinary_sandwich_residual_response(tmp_path):
+    """Refitting a prior and data must not depend on the covariance estimator."""
+    import h5py
+    from tests.test_loo_parity import _card
+
+    class FirstTwo:
+        def compute_flat(self, x, y):
+            return y[:2]
+
+    card = _card(4)
+    penalty = .25
+    card.external_terms = [dict(name="aux", params=["tilt"], grad_values=None,
+                                hess_dense=np.array([[penalty]]), hess_sparse=None,
+                                const=0., lognorm=0.)]
+
+    def build(mode):
+        fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
+            covMode=mode, allowNegativeParam=True, noBinByBinStat=True,
+        ))
+        fit.set_nobs(card.data_obs)
+        return fit
+
+    fit = build("sandwich")
+    fit.minimize(method="trust-exact")
+    assert fit.status == 0
+    c = fit.cov.copy()
+    assert np.linalg.norm(c - fit.cov_curv) > 1.e-5
+
+    # Independent response of the Poisson score to the four observations
+    # and a shifted unit prior on tilt. The extra penalty is held fixed.
+    mu, tilt = fit.x
+    k = np.asarray(card.logk).reshape(4, 2)
+    data = np.asarray(card.data_obs)
+    adjusted = np.asarray(card.norm) * np.exp(k * tilt)
+    weights = adjusted * [mu, 1.]
+    pred = weights.sum(axis=1)
+    jac = np.column_stack((adjusted[:, 0], (weights * k).sum(axis=1)))
+    h = (jac.T * (data / pred**2)) @ jac + np.diag([0., 1. + penalty])
+    score = 1. - data / pred
+    h[0, 1] += score @ (adjusted[:, 0] * k[:, 0])
+    h[1, 0] = h[0, 1]
+    h[1, 1] += score @ (weights * k**2).sum(axis=1)
+    rhs = np.column_stack((jac.T / pred, [0., 1.]))
+    dx = np.linalg.solve(h, rhs)
+    diff = jac[:2] @ dx - np.eye(2, 5)
+    total = (diff * np.r_[data, 1.]) @ diff.T
+    residual = (pred - data)[:2]
+    expected = residual @ np.linalg.solve(total, residual)
+    np.testing.assert_allclose(h, fit.bread, rtol=1.e-11, atol=1.e-12)
+
+    control = build("observed")
+    control.x = fit.x.copy()
+    control.compute_postfit_covariances()
+    alternate = build("observed")
+    alternate.x = fit.x.copy()
+    alternate.compute_postfit_covariances("sandwich")
+    saved = tmp_path / "aux.h5"
+    with h5py.File(saved, "w") as f:
+        f["parms"] = np.asarray(fit.parms, dtype="S")
+        f["x"], f["cov"] = fit.x, c
+    restored = build("sandwich")
+    restored.load_fitresult(saved)
+    for model in (control, fit, restored, alternate):
+        value, ndf = model.mapping_chi2(FirstTwo())
+        assert ndf == 2
+        np.testing.assert_allclose(value, expected, rtol=1.e-10, atol=1.e-12)
+    np.testing.assert_array_equal(restored.cov, c)
+    np.testing.assert_array_equal(fit.cov, c)
+    assert restored.cov_curv is None
+    restored.options.noHessian = True
+    with pytest.raises(ValueError, match="needs curvature"):
+        restored.mapping_chi2(FirstTwo())

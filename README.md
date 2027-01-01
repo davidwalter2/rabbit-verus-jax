@@ -78,6 +78,11 @@ when the reduced likelihood includes unbinned terms or the output
 keeps bin-by-bin parameters fixed. For old JAX files without this flag,
 read the stored probability directly or regenerate the file.
 
+With ordinary `--covMode sandwich`, the profiled histogram χ² for a
+regularized fit or an external likelihood term uses the inverse fit
+curvature to propagate changes in the inputs. Reloading a saved sandwich
+covariance for this calculation requires access to the Hessian.
+
 For postfit histogram χ² with MC-stat de-biasing, two matrices have
 different roles. The inverse of the chosen curvature (observed or Fisher)
 propagates fluctuations of the data and auxiliary measurements through the

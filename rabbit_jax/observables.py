@@ -1033,6 +1033,10 @@ class ObservableUncertaintyMixin:
 
         if response is None:
             response = self._parameter_response(cov, "Postfit histogram chi2")
+        # A regularizer or external term changes the stationary point's
+        # response in an ordinary sandwich fit. There is no split MC term.
+        if not self.mcstat_debias_active:
+            return response, np.empty((self.npar, 0), dtype=np.float64)
         cov = np.asarray(self.cov if cov is None else cov, dtype=np.float64)
         if not np.any(cov):
             return response, np.empty((self.npar, 0), dtype=np.float64)
@@ -1132,7 +1136,10 @@ class ObservableUncertaintyMixin:
         cov_use = np.asarray(self.cov if cov is None else cov, dtype=np.float64)
         # Build the shared factor before recording any mapping-specific AD tape.
         response, modes = cov_use, None
-        if self.mcstat_debias_active and not self._mcstat_debias_suspended:
+        ordinary_sandwich = not self.constraints and (
+            self.covMode == "sandwich" or self.mcstat_extra_var is not None
+        )
+        if not self._mcstat_debias_suspended and (self.mcstat_debias_active or ordinary_sandwich):
             response, modes = (
                 self._residual_response_modes(cov) if _residual_modes is None else _residual_modes()
             )
@@ -1188,7 +1195,7 @@ class ObservableUncertaintyMixin:
             drdb0 = (pdndb0 + np.asarray(ch_b0, dtype=np.float64)).reshape((m, -1))
             vb0 = np.asarray(self.bbstat.residuals_beta0_variance(beta0_j), dtype=np.float64)
             res_cov += (drdb0 * vb0.reshape(-1)[None, :]) @ drdb0.T
-        if modes is not None:
+        if modes is not None and modes.shape[1]:
             projected = pdndx @ modes
             res_cov += projected @ projected.T
         c2, ndf = chi2_pseudo_inverse(np.asarray(res_j, dtype=np.float64), res_cov, ndf_reduction=ndf_red)
