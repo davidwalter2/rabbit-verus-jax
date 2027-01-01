@@ -421,3 +421,48 @@ def test_stored_edm_availability(mode, tmp_path):
                 assert np.isnan(edms).all()
             else:
                 assert np.isfinite(edms[[0, 2]]).all()
+
+
+@pytest.mark.parametrize("folded", [False, True])
+def test_recomputed_edm_on_reload(folded, tmp_path):
+    """At a displaced point the scan centre keeps the recalculated distance."""
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_loo_writer import Sample
+
+    cli = _load_rabbit_fit_module()
+    axis = SimpleAxis(name="x", size=2)
+    w = TensorWriter()
+    w.add_channel([axis], "obs")
+    w.add_data(np.array([96., 144.]), "obs")
+    signal = np.array([80., 120.])
+    if folded:
+        # Identical splits give the full rate in every delete-one replica.
+        folds = SimpleAxis(name="fold", size=4)
+        cells = np.repeat(signal[:, None] / 4., 4, axis=1)
+        w.add_process(Sample([axis, folds], cells), "sig", "obs", signal=True, fold_axis=-1)
+    else:
+        w.add_process(signal, "sig", "obs", signal=True)
+    card = w.write(tmp_path, "model")
+    snapshot = tmp_path / "point.hdf5"
+    with h5py.File(snapshot, "w") as f:
+        f["parms"] = [b"sig"]
+        f["x"] = [1.25]
+        if folded:
+            f["cov"] = [[.01]]
+
+    opts = ["--mcStatDebias", "kfold", "--mcStatDebiasCov", "sandwich"] if folded else []
+    out = tmp_path / "out"
+    assert cli.main([str(card), "-o", str(out), "-t", "0", "--unblind", ".*",
+                     "--allowNegativeParam", "--noBinByBinStat", "--noChi2", "--covMode", "fisher",
+                     "--externalPostfit", str(snapshot), "--noFit", "--scan", "sig",
+                     "--scanPoints", "3", "--scanRange", "0.5", *opts]) == 0
+    with h5py.File(out / "fitresults.hdf5") as f:
+        result = io_tools.get_fitresult(f)
+        # Poisson rate mu*s has score sum(s)-sum(y)/mu and Fisher information sum(s)/mu.
+        expected = .5 * (200. - 240. / 1.25)**2 / (200. / 1.25)
+        assert result["edmval"] == pytest.approx(expected, rel=1.e-12)
+        assert result["scans"]["sig"]["edms"][1] == result["edmval"]
+        variance = .01 if folded else 1.25 / 200.
+        assert result["cov"].get().values()[0, 0] == pytest.approx(variance, rel=1.e-12)
