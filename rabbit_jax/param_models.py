@@ -2453,6 +2453,75 @@ class ExtendedABCD(JaxParamModel):
         )
 
 
+def _smooth_region_axes(indata, smoothing_axis, regions, channels):
+    """Map outer cells in region A order and verify each physical bin."""
+    outer_global_indices: dict[str, list[np.ndarray]] = {}
+    outer_axes_by_region: dict[str, list[Any]] = {}
+    smooth_ax_A = None
+    outer_axes_A = None
+
+    for region, ch_dict in zip(regions, channels, strict=True):
+        if len(ch_dict) != 1:
+            raise ValueError(f"Region {region} needs exactly one channel")
+        ch_name, axis_sel = next(iter(ch_dict.items()))
+        axes = indata.channel_info[ch_name]["axes"]
+        if len({a.name for a in axes}) != len(axes):
+            raise ValueError(f"Region {region} has duplicate axis names")
+        remaining = [a for a in axes if a.name not in axis_sel]
+        smooth_ax = next((a for a in remaining if a.name == smoothing_axis), None)
+        if smooth_ax is None:
+            raise ValueError(
+                f"Smoothing axis '{smoothing_axis}' not found among free axes "
+                f"of channel '{ch_name}' for region {region}. "
+                f"Free axes: {[a.name for a in remaining]}"
+            )
+        outer_axes = [a for a in remaining if a.name != smoothing_axis]
+        outer_by_name = {a.name: a for a in outer_axes}
+
+        if region == "A":
+            smooth_ax_A = smooth_ax
+            outer_axes_A = outer_axes
+        else:
+            assert smooth_ax_A is not None and outer_axes_A is not None
+            if not (
+                np.array_equal(smooth_ax.edges, smooth_ax_A.edges)
+                and np.array_equal(smooth_ax.centers, smooth_ax_A.centers)
+            ):
+                raise ValueError(
+                    f"Smoothing axis {smoothing_axis!r} in region {region} "
+                    "has different bin edges or centers from region A"
+                )
+            expected_names = [a.name for a in outer_axes_A]
+            if set(outer_by_name) != set(expected_names):
+                raise ValueError(
+                    f"Region {region} has outer axes {list(outer_by_name)}; "
+                    f"region A has {expected_names}"
+                )
+            outer_axes = [outer_by_name[name] for name in expected_names]
+            for reference, axis in zip(outer_axes_A, outer_axes):
+                if axis.size != reference.size or any(
+                    axis.bin(i) != reference.bin(i) for i in range(reference.size)
+                ):
+                    raise ValueError(
+                        f"Outer axis {axis.name!r} in region {region} "
+                        "has different binning from region A"
+                    )
+        outer_axes_by_region[region] = outer_axes
+
+        region_outer_indices = []
+        for outer_combo in itertools.product(*[range(a.size) for a in outer_axes]):
+            extended_sel = dict(axis_sel)
+            for ax, idx in zip(outer_axes, outer_combo):
+                extended_sel[ax.name] = idx
+            region_outer_indices.append(
+                _get_global_indices(indata, {ch_name: extended_sel})
+            )
+        outer_global_indices[region] = region_outer_indices
+
+    assert smooth_ax_A is not None
+    return smooth_ax_A, outer_axes_by_region, outer_global_indices
+
+
 class SmoothABCD(JaxParamModel):
     """Smooth 4-region ABCD model with exponential Chebyshev polynomial along ``smoothing_axis``."""
 
@@ -2486,68 +2555,9 @@ class SmoothABCD(JaxParamModel):
             )
         proc_idx = int(np.where(np.asarray(indata.procs) == proc_name)[0][0])
 
-        outer_global_indices: dict[str, list[np.ndarray]] = {}
-        outer_axes_by_region: dict[str, list[Any]] = {}
-        smooth_ax_A = None
-        outer_axes_A = None
-
-        for region, ch_dict in zip("ABCD", [channel_A, channel_B, channel_C, channel_D]):
-            ch_name, axis_sel = next(iter(ch_dict.items()))
-            axes = indata.channel_info[ch_name]["axes"]
-            remaining = [a for a in axes if a.name not in axis_sel]
-            smooth_ax = next((a for a in remaining if a.name == smoothing_axis), None)
-            if smooth_ax is None:
-                raise ValueError(
-                    f"Smoothing axis '{smoothing_axis}' not found among free axes "
-                    f"of channel '{ch_name}' for region {region}. "
-                    f"Free axes: {[a.name for a in remaining]}"
-                )
-            outer_axes = [a for a in remaining if a.name != smoothing_axis]
-            outer_by_name = {a.name: a for a in outer_axes}
-            if len(outer_by_name) != len(outer_axes):
-                raise ValueError(f"Region {region} has duplicate outer axis names")
-
-            if region == "A":
-                smooth_ax_A = smooth_ax
-                outer_axes_A = outer_axes
-            else:
-                assert smooth_ax_A is not None and outer_axes_A is not None
-                if not (
-                    np.array_equal(smooth_ax.edges, smooth_ax_A.edges)
-                    and np.array_equal(smooth_ax.centers, smooth_ax_A.centers)
-                ):
-                    raise ValueError(
-                        f"Smoothing axis {smoothing_axis!r} in region {region} "
-                        "has different bin edges or centers from region A"
-                    )
-                expected_names = [a.name for a in outer_axes_A]
-                if set(outer_by_name) != set(expected_names):
-                    raise ValueError(
-                        f"Region {region} has outer axes {list(outer_by_name)}; "
-                        f"region A has {expected_names}"
-                    )
-                outer_axes = [outer_by_name[name] for name in expected_names]
-                for reference, axis in zip(outer_axes_A, outer_axes):
-                    if axis.size != reference.size or any(
-                        axis.bin(i) != reference.bin(i) for i in range(reference.size)
-                    ):
-                        raise ValueError(
-                            f"Outer axis {axis.name!r} in region {region} "
-                            "has different binning from region A"
-                        )
-            outer_axes_by_region[region] = outer_axes
-
-            region_outer_indices = []
-            for outer_combo in itertools.product(*[range(a.size) for a in outer_axes]):
-                extended_sel = dict(axis_sel)
-                for ax, idx in zip(outer_axes, outer_combo):
-                    extended_sel[ax.name] = idx
-                region_outer_indices.append(
-                    _get_global_indices(indata, {ch_name: extended_sel})
-                )
-            outer_global_indices[region] = region_outer_indices
-
-        assert smooth_ax_A is not None
+        smooth_ax_A, outer_axes_by_region, outer_global_indices = _smooth_region_axes(
+            indata, smoothing_axis, "ABCD", [channel_A, channel_B, channel_C, channel_D]
+        )
         n_smooth = smooth_ax_A.size
         n_outer = len(outer_global_indices["A"])
         self.n_outer = n_outer
@@ -2803,45 +2813,10 @@ class SmoothExtendedABCD(JaxParamModel):
             channel_Ax,
             channel_Bx,
         ]
-        outer_global_indices: dict[str, list[np.ndarray]] = {}
-        outer_axes_by_region: dict[str, list[Any]] = {}
-        smooth_size: Optional[int] = None
-
-        for region, ch_dict in zip(all_regions, all_channels):
-            ch_name, axis_sel = next(iter(ch_dict.items()))
-            axes = indata.channel_info[ch_name]["axes"]
-            remaining = [a for a in axes if a.name not in axis_sel]
-            smooth_ax = next((a for a in remaining if a.name == smoothing_axis), None)
-            if smooth_ax is None:
-                raise ValueError(
-                    f"Smoothing axis '{smoothing_axis}' not found among free axes "
-                    f"of channel '{ch_name}' for region {region}. "
-                    f"Free axes: {[a.name for a in remaining]}"
-                )
-            n_smooth = smooth_ax.size
-            if smooth_size is None:
-                smooth_size = n_smooth
-            elif smooth_size != n_smooth:
-                raise ValueError(
-                    f"Smoothing axis '{smoothing_axis}' has inconsistent size: "
-                    f"expected {smooth_size}, got {n_smooth} in region {region}"
-                )
-
-            outer_axes = [a for a in remaining if a.name != smoothing_axis]
-            outer_axes_by_region[region] = outer_axes
-
-            region_outer_indices = []
-            for outer_combo in itertools.product(*[range(a.size) for a in outer_axes]):
-                extended_sel = dict(axis_sel)
-                for ax, idx in zip(outer_axes, outer_combo):
-                    extended_sel[ax.name] = idx
-                region_outer_indices.append(
-                    _get_global_indices(indata, {ch_name: extended_sel})
-                )
-            outer_global_indices[region] = region_outer_indices
-
-        assert smooth_size is not None
-        n_smooth = smooth_size
+        smooth_ax_A, outer_axes_by_region, outer_global_indices = _smooth_region_axes(
+            indata, smoothing_axis, all_regions, all_channels
+        )
+        n_smooth = smooth_ax_A.size
         n_outer = len(outer_global_indices["A"])
         self.n_outer = n_outer
         self.n_smooth = n_smooth
@@ -2853,10 +2828,6 @@ class SmoothExtendedABCD(JaxParamModel):
                     f"expected {n_outer}"
                 )
 
-        ch_name_A, _ = next(iter(channel_A.items()))
-        smooth_ax_A = next(
-            a for a in indata.channel_info[ch_name_A]["axes"] if a.name == smoothing_axis
-        )
         self.basis = _chebyshev_basis(smooth_ax_A, self.order, indata.dtype)
 
         norm_proc = _norm_dense(indata)[:, proc_idx]
