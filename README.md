@@ -365,8 +365,10 @@ Removing the normal force before projection avoids cancellation when
 the constraint multipliers are large. This applies to a one-pass fit
 and to covariance recovery from saved parameters.
 
-For nearly parallel bounds, the fitter refines ill-conditioned
-multiplier estimates before testing their signs. Each `release_dnll`
+For nearly parallel bounds, the fitter solves for the multipliers
+in a rescaled basis and refines them before testing their signs.
+This reduces the sensitivity of the active set to small displacements
+along the bounds. Each `release_dnll`
 estimates how much the local quadratic loss can fall when one bound
 is removed while the others remain held. The fitter rescales independent
 combinations of nearly parallel rows to evaluate the covariance along

@@ -981,6 +981,44 @@ def _chol_inv(M: np.ndarray) -> np.ndarray | None:
     return Li.T @ Li
 
 
+_FACE_DTYPE = np.longdouble
+
+
+def _face_product(weights, faces, offset=None):
+    """Evaluate offset + weights @ faces for nearly parallel constraints.
+
+    A small singular value amplifies roundoff in the row combinations.
+    Split the operands into leading 24-bit significands and remainders.
+    The leading products fit in a double, so the larger terms can cancel
+    before adding the correction. Accumulate both parts in extended
+    precision where available.
+    """
+    def high(x):
+        frac, power = np.frexp(x)
+        return np.ldexp(np.trunc(frac * 2.**24), power - 24)
+
+    w, a = high(weights), high(faces)
+    if offset is not None and np.finfo(_FACE_DTYPE).eps == np.finfo(float).eps:
+        from math import fsum
+        # On platforms without extra precision, include the score in
+        # the accurately summed leading products of each residual.
+        rows = np.array([fsum([g, *(row * a)]) for g, row in zip(offset, w, strict=True)])
+    else:
+        rows = np.matmul(w, a, dtype=_FACE_DTYPE)
+        if offset is not None:
+            rows += offset
+    rows += (np.matmul(weights - w, faces, dtype=_FACE_DTYPE)
+             + np.matmul(w, faces - a, dtype=_FACE_DTYPE))
+    return np.asarray(rows, dtype=float)
+
+
+def _normal_residual(gradient, normals, multipliers):
+    if np.finfo(_FACE_DTYPE).eps == np.finfo(float).eps:
+        return _face_product(normals, -multipliers, gradient)
+    force = np.matmul(normals, multipliers, dtype=_FACE_DTYPE)
+    return np.asarray(gradient - force, dtype=float)
+
+
 def face_tangent_basis(A: np.ndarray) -> np.ndarray:
     """Orthonormal basis ``Z [n, k]`` of the directions along the faces, ``A d = 0``.
 
@@ -1011,8 +1049,8 @@ def face_tangent_basis(A: np.ndarray) -> np.ndarray:
         if rank > 1 and sv[rank - 1] < np.cbrt(np.finfo(float).eps) * sv[0]:
             # Form well scaled linear combinations of the original rows
             # with extended accumulation before computing the null space.
-            basis = np.matmul(left[:, :rank].T, faces, dtype=np.longdouble)
-            Zf = scipy.linalg.null_space(np.asarray(basis / sv[:rank, None], dtype=float))
+            basis = _face_product(left[:, :rank].T, faces) / sv[:rank, None]
+            Zf = scipy.linalg.null_space(basis)
     else:
         Zf = np.eye(len(idx), dtype=np.float64)
     Z = np.zeros((n, Zf.shape[1]), dtype=np.float64)
@@ -1128,11 +1166,22 @@ def active_faces(
         normals = J[np.ix_(active, F)].T
         mu, _, rank, sv = np.linalg.lstsq(normals, g[F], rcond=None)
         if rank == len(active) and sv[-1] < np.sqrt(np.finfo(float).eps) * sv[0]:
-            # A large normal force on an almost parallel neighbour can
-            # corrupt the sign of a small multiplier. Refine the original
-            # least-squares solution before applying the same sign test.
-            residual = g[F] - np.matmul(normals, mu, dtype=np.longdouble)
-            mu += np.linalg.lstsq(normals, residual.astype(float), rcond=None)[0]
+            # The gradient may have a component along the faces. Solving
+            # again in the original ill-conditioned basis can turn a small
+            # part of that component into a large spurious multiplier.
+            # Change coordinates in the full-rank normal space, and reuse
+            # the resulting thin QR to refine the solution once.
+            _, _, rotation = scipy.linalg.svd(normals, full_matrices=False)
+            basis = _face_product(rotation, normals.T) / sv[:, None]
+            Q, R = scipy.linalg.qr(basis.T, mode="economic")
+
+            def solve(rhs):
+                coords = scipy.linalg.solve_triangular(R, Q.T @ rhs)
+                return rotation.T @ (coords / sv)
+
+            mu = solve(g[F])
+            residual = _face_product(normals, -mu, g[F])
+            mu += solve(residual)
         wrong = ((side[active] == 1) & (mu < 0)) | ((side[active] == -1) & (mu > 0))
         if not wrong.any():
             break
@@ -1288,7 +1337,7 @@ def face_held_covariance(
     # At a constrained minimum the normal force can dwarf the tangent
     # score. Subtract the fitted normal force before projecting so the
     # roundoff in Z.T @ A.T is not amplified by the multipliers.
-    r = Z.T @ np.asarray(gF - np.matmul(A.T, mu, dtype=np.longdouble), dtype=float)
+    r = Z.T @ _normal_residual(gF, A.T, mu)
     edm_tangent = _edm_quad(r, T)
 
     # Bordered Schur update for per-face release_dnll
@@ -1307,7 +1356,7 @@ def face_held_covariance(
             a -= Q @ (Q.T @ a)
             a -= Q @ (Q.T @ a)
             coeff = Vh[:rank].T @ ((Q.T @ gF) / sv[:rank])
-            score = np.asarray(gF - np.matmul(others.T, coeff, dtype=np.longdouble), dtype=float)
+            score = _normal_residual(gF, others.T, coeff)
         anorm = np.linalg.norm(a)
         if anorm <= np.finfo(float).eps * max(A.shape) * np.linalg.norm(A[k]):
             gains.append(0.0)

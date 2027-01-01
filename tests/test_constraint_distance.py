@@ -297,3 +297,32 @@ def test_constrained_snapshot_before_curvature(tmp_path, monkeypatch, failure):
     with h5py.File(path) as h:
         assert h.attrs["reason"] == "converged"
         np.testing.assert_array_equal(h["x"][...], fit.x)
+
+
+@pytest.mark.parametrize("sign", [1., -1.])
+@pytest.mark.parametrize("powers", [(30, 15), (32, 10), (36, 10)])
+@pytest.mark.parametrize("precision", ["native", "float64"])
+def test_parallel_bounds_with_a_tangent_score(sign, powers, precision, monkeypatch):
+    # The represented inputs are exact binary numbers. Adding any amount
+    # of t cannot affect the normal multipliers, since both rows annihilate t.
+    from rabbit_jax.constraints import active_faces
+
+    if precision == "float64":
+        monkeypatch.setattr("rabbit_jax.constraints._FACE_DTYPE", np.float64)
+    separation, offset = powers
+    a = np.array([1., 2., 3.])
+    t = np.array([-1., -1., 1.])
+    rows = np.stack((a, a + 2.**(-separation) * np.array([-1., 1., 0.])))
+    tangent = sign * 2.**(-offset) * t
+    lo, hi = np.zeros(2), np.full(2, np.inf)
+    for mu in ([1., 1.], [4096., 1.], [1., 4096.]):
+        g = rows.T @ mu + tangent
+        fit = face_held_covariance(g, np.eye(3), lo, rows, lower=lo, upper=hi)
+        assert len(fit["active"]) == 2
+        np.testing.assert_allclose([face["multiplier"] for face in fit["active"]],
+                                   mu, rtol=0., atol=2.e-4)
+        assert fit["edm_tangent"] == pytest.approx(.5 * (tangent @ tangent), rel=1.e-8)
+        np.testing.assert_allclose(fit["cov_held"], np.outer(t, t) / (t @ t), atol=1.e-10)
+    g = rows.T @ [16., -1.] + tangent
+    active, _, _ = active_faces(g, lo, rows, lo, hi, np.arange(3), 1.e-5)
+    np.testing.assert_array_equal(active, [0])
