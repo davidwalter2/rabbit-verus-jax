@@ -795,6 +795,9 @@ def _run_single_jax_dataset(
                     f"Unknown parameter {pname!r} passed to --expectSignal "
                     f"(available parameters: {list(fitter.parms)})"
                 )
+            # Model constructors own any internal coordinate transforms.
+            if pname in getattr(fitter.param_model, "_expect_signal_names", ()):
+                continue
             val = float(val_s)
             idx = fitter._parm_to_idx[pname]
             if idx < fitter.npoi and not fitter.allowNegativeParam:
@@ -1264,7 +1267,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.paramModel:
         pm_kwargs: dict[str, Any] = {"allowNegativeParam": args.allowNegativeParam}
-        if len(args.paramModel) == 1 and args.expectSignal:
+        if args.expectSignal:
             pm_kwargs["expectSignal"] = args.expectSignal
         pm = rpm_helpers.load_models(args.paramModel, indata, **pm_kwargs)
     else:

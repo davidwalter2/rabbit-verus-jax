@@ -17,6 +17,7 @@ import functools
 import importlib
 import itertools
 import logging
+import os
 from typing import Any, Optional, Sequence
 
 import jax
@@ -3365,11 +3366,32 @@ BASELINE_MODELS: dict[str, type[JaxParamModel]] = {
 }
 
 
+def _model_module(name: str) -> str:
+    """Resolve explicitly configured module names for backend-specific ports.
+
+    A framework can keep its CLI paths across backends by exporting
+    RABBIT_PARAM_MODEL_MODULES=old.module=new.module;other.module=other.port.
+    This only applies to exact module paths in dotted model specifications.
+    """
+    aliases = {}
+    for pair in os.environ.get("RABBIT_PARAM_MODEL_MODULES", "").split(";"):
+        if not pair:
+            continue
+        source, sep, target = pair.partition("=")
+        if (not sep or not all(p.isidentifier() for p in (source + "." + target).split("."))
+                or (source in aliases and aliases[source] != target)):
+            raise ValueError(f"Invalid or conflicting RABBIT_PARAM_MODEL_MODULES entry {pair!r}")
+        aliases[source] = target
+    if name in aliases:
+        logger.info("Loading parameter model module %s from %s", name, aliases[name])
+    return aliases.get(name, name)
+
+
 def load_model(name: str, indata: Any, *args: Any, **kwargs: Any) -> JaxParamModel:
     """Instantiate a baseline or dotted-path param model from CLI tokens."""
     if "." in name:
         parts = name.split(".")
-        module = importlib.import_module(".".join(parts[:-1]))
+        module = importlib.import_module(_model_module(".".join(parts[:-1])))
         cls = getattr(module, parts[-1], None)
         if cls is None:
             raise AttributeError(
@@ -3388,10 +3410,38 @@ def load_models(
     specs: Sequence[Sequence[str]], indata: Any, **kwargs: Any
 ) -> JaxParamModel:
     """Load one or more param model specs, composing them if multiple."""
+    if not specs:
+        raise ValueError("At least one parameter model is required")
+    if len(specs) == 1:
+        return load_model(specs[0][0], indata, *specs[0][1:], **kwargs)
+    # Discover ownership before forwarding overrides. A fake-rate model may
+    # reject all --expectSignal options even when Mu consumes them.
+    expected = kwargs.pop("expectSignal", None)
     models = [load_model(spec[0], indata, *spec[1:], **kwargs) for spec in specs]
-    if len(models) == 1:
-        return models[0]
-    return CompositeParamModel(models)
+    if not expected:
+        return CompositeParamModel(models)
+    owners = {}
+    for i, model in enumerate(models):
+        for p in model.params:
+            owners.setdefault(_decode_name(p), []).append(i)
+    systs = {_decode_name(p) for p in getattr(indata, "systs", ())}
+    requests = {}
+    for name, value in expected:
+        key = _decode_name(name)
+        where = owners.get(key, [])
+        if not where and key in systs:
+            # The dataset initializer owns systematic nuisance defaults.
+            continue
+        if len(where) != 1:
+            why = "Ambiguous" if where else "Unknown"
+            raise ValueError(f"{why} parameter {key!r} passed to --expectSignal")
+        requests.setdefault(where[0], []).append((key, float(value)))
+    for i, requested in requests.items():
+        spec = specs[i]
+        models[i] = load_model(spec[0], indata, *spec[1:], expectSignal=requested, **kwargs)
+    model = CompositeParamModel(models)
+    model._expect_signal_names = frozenset(name for pairs in requests.values() for name, _ in pairs)
+    return model
 
 
 __all__ = [
