@@ -4,12 +4,14 @@ Exploits the bimodal sparsity structure of CMS production systematic tensors:
   - Global systematics (e.g. PDF, QCD scales) are >90% dense on heavy processes ->
     packed per-process into contiguous FP64 blocks for peak cuBLAS DGEMV/DGEMM.
   - Localized systematics (e.g. per-eta/pt/charge calibration, Fake, minor backgrounds)
-    are ~1-2% nonzero -> stored in a single process-major BCSR matrix for cuSPARSE SpMV/SpMM.
+    use process-major CSR. Large residuals use bounded gather/scatter windows
+    for forward and reverse products. Smaller ones use the JAX BCSR kernels.
   - All-zero process-columns are dropped completely.
 
 Column classification, disjointness, completeness, algebraic dot-product exactness,
 and strict memory reduction are formally proved in Verus (`verus/src/sparse_partition.rs`).
-All GPU arrays are passed explicitly inside the `model_tensors` pytree (ZERO closed-over constants).
+Packed values and indices are passed explicitly inside the `model_tensors` pytree.
+The small window schedule is static metadata.
 """
 
 from __future__ import annotations
@@ -45,6 +47,54 @@ class HybridLogkSpec:
     s_nnz: int
     dense_bytes: int
     hybrid_bytes: int
+    sparse_windows: tuple[tuple[int, int, int], ...] = ()
+
+
+# BCSR transpose on JAX generates explicit COO coordinates. For very
+# large residuals, bound scratch using the prepacked process-local rows.
+_WINDOW_NNZ = 1 << 20
+_STREAM_NNZ = 8 << 20
+
+
+def _sparse_windows(indptr, nproc, rows):
+    if int(indptr[-1]) < _STREAM_NNZ:
+        return ()
+    windows = []
+    for p in range(nproc):
+        begin, end = int(indptr[p * rows]), int(indptr[(p + 1) * rows])
+        for first in range(begin, end, _WINDOW_NNZ):
+            windows.append((p, first, min(end, first + _WINDOW_NNZ)))
+    return tuple(windows)
+
+
+def _stream_sparse(arrays, spec, vector, *, transpose=False):
+    """Multiply by the packed residual or its transpose, one tile at a time.
+
+    Recompute tile-local gathers in the reverse pass. Keeping the scan
+    residuals for every window would reintroduce the card-sized scratch.
+    """
+    data, columns, _, rows = arrays[2:6]
+    windows = jnp.asarray(spec.sparse_windows, dtype=jnp.int32)
+    limit = max(stop - start for _, start, stop in spec.sparse_windows)
+    shape = (spec.k_dim,) if transpose else (spec.n_rows, spec.nproc)
+
+    def step(i, acc):
+        proc, start, stop = windows[i]
+        # The final slice may overlap its predecessor. Ignore any padding,
+        # including elements belonging to a different process.
+        base = jnp.minimum(start, jnp.int32(spec.s_nnz - limit))
+        index = base + jnp.arange(limit, dtype=jnp.int32)
+        valid = (index >= start) & (index < stop)
+        val, col, row = (jax.lax.dynamic_slice_in_dim(a, base, limit)
+                         for a in (data, columns, rows))
+        if transpose:
+            return acc.at[col].add(jnp.where(valid, val * vector[row, proc], 0.))
+        return acc.at[row, proc].add(jnp.where(valid, val * vector[col], 0.))
+
+    return jax.lax.fori_loop(
+        0, len(spec.sparse_windows), jax.checkpoint(step, prevent_cse=False),
+        jnp.zeros(shape, dtype=vector.dtype),
+    )
 
 
 def build_hybrid_logk_from_host(
@@ -128,6 +178,7 @@ def build_hybrid_logk_from_host(
         s_nnz=est_sparse_nnz,
         dense_bytes=dense_bytes,
         hybrid_bytes=hybrid_bytes,
+        sparse_windows=_sparse_windows(s_indptr_np, nproc, n_rows) if has_sparse else (),
     )
     logger.info(
         f"[hybrid_logk] compressed ({n_folds}x{nbins}x{nproc}x{k_dim}): "
@@ -150,8 +201,10 @@ def hybrid_logk_matvec(
     """
     dense_blocks, dense_idxs, s_data, s_indices, s_indptr = arrays[:5]
 
-    # Sparse BCSR part (process-major [nproc * n_rows, k_dim] -> [n_rows, nproc])
-    if spec.has_sparse:
+    # Process-major [nproc * n_rows, k_dim] -> [n_rows, nproc].
+    if spec.sparse_windows:
+        out = _stream_sparse(arrays, spec, mta)
+    elif spec.has_sparse:
         bcsr = jsparse.BCSR(
             (s_data, s_indices, s_indptr),
             shape=(spec.nproc * spec.n_rows, spec.k_dim),
@@ -193,13 +246,15 @@ def hybrid_logk_rmatvec(
 ) -> jax.Array:
     """Exact adjoint contraction `L^T @ u_z` returning shape `(k_dim,)`.
 
-    Uses direct per-process `blk.T @ u_p` for dense blocks and JAX's built-in
-    cuSPARSE transpose VJP for the BCSR residual (zero extra GPU memory).
+    Uses per-process dense transposes and the same bounded windows as
+    the forward product for large sparse residuals.
     """
     dense_blocks, dense_idxs, s_data, s_indices, s_indptr = arrays[:5]
     u_2d = u_z.reshape((spec.n_rows, spec.nproc))
 
-    if spec.has_sparse:
+    if spec.sparse_windows:
+        out = _stream_sparse(arrays, spec, u_2d, transpose=True)
+    elif spec.has_sparse:
         bcsr = jsparse.BCSR(
             (s_data, s_indices, s_indptr),
             shape=(spec.nproc * spec.n_rows, spec.k_dim),

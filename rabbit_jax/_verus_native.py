@@ -138,7 +138,7 @@ def _pack_native_blocks(
         raise RuntimeError("Verus classify_and_plan_hybrid failed")
     est_d, est_s = int(td_cols.value), int(ts_nnz.value)
     est_db = n_rows * est_d * 8 + est_d * 4
-    est_sb = est_s * 12 + (nproc * n_rows + 1) * 4 if est_s else 0
+    est_sb = est_s * 16 + (nproc * n_rows + 1) * 4 if est_s else 0
     if not force and not _LIB.rabbit_verus_should_use_hybrid_logk(
         dense_bytes, est_db + est_sb, int(min_dense_bytes), int(savings_num), int(savings_den)
     ):
@@ -241,7 +241,7 @@ def hybrid_count_and_pack(
             dixs.append(da)
             est_db += n_rows * da.size * 8 + da.size * 4
         est_s += int(col_nnz[p, sa].sum())
-    est_sb = est_s * 12 + (nproc * n_rows + 1) * 4 if est_s else 0
+    est_sb = est_s * 16 + (nproc * n_rows + 1) * 4 if est_s else 0
     if not force and not _vd.should_use_hybrid_logk(
         dense_bytes, est_db + est_sb, min_dense_bytes, savings_num, savings_den
     ):
