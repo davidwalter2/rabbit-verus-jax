@@ -98,6 +98,14 @@ def test_streamed_matrix(monkeypatch, hybrid, choice):
     def matrices():
         return fit.loss_hess(), fit.gauss_newton_hess(), fit.fisher_curvature()
     fast = matrices()
+    cb = next(iter(fit._packing_plans))
+    assert ("observed", cb) in fit._direct_loo_kernels
+    assert ("gn", cb) in fit._direct_loo_kernels
+    assert ("fisher", cb) in fit._direct_loo_kernels
+    with monkeypatch.context() as m:
+        m.setattr(fit, "_assemble_hessian_bin_dgemm", lambda *a, **kw: pytest.fail("bypassed packing"))
+        m.setattr(fit, "loss_val_grad", lambda *a: pytest.fail("repeated gradient"))
+        np.testing.assert_allclose(fit.loss_hess(return_jax=True), fast[0], rtol=1.e-12)
     assert len(fit._packing_plans) == 1
     plan = next(iter(fit._packing_plans.values()))
     assert len(plan) == (2 if hybrid else 1)
@@ -107,3 +115,33 @@ def test_streamed_matrix(monkeypatch, hybrid, choice):
     fit.use_direct_hessian = True
     monkeypatch.setattr(direct_loo, "_MAX_LOCAL_BYTES", 0)
     np.testing.assert_allclose(fast[1], fit.gauss_newton_hess(), atol=1.e-8, rtol=1.e-10)
+
+
+@pytest.mark.parametrize("k", [2, 4])
+def test_replica_support_is_never_inferred_from_the_full_sample(monkeypatch, k):
+    data = _card(k)
+    monkeypatch.setattr(packed, "large_enough", lambda *args: True)
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), _default_options(
+        mcStatDebias="kfold", hessianPacking="compact", forceBinDgemm=True))
+    assert fit._packing_support is not None
+    for mode in ("ordinary", "gn", "meat", "fisher_full"):
+        assert direct_loo._packable(fit, mode)
+    for mode in ("observed", "fisher", "split"):
+        assert not direct_loo._packable(fit, mode)
+    # This tiny card would normally be rejected by the cost model.
+    # Supply an all-rows packing plan and exercise the real projection.
+    def full(support, cb):
+        cols = jnp.arange(support.columns.shape[1], dtype=jnp.int32)
+        assert cb >= fit.nbins
+        rows = jnp.arange(support.rows.size, dtype=jnp.int32)[None, :]
+        return ((0, cols, rows, cols),)
+    monkeypatch.setattr(packed, "plan", full)
+    observed = fit.loss_hess()
+    assert not fit._packing_plans
+    with fit._ordinary_likelihood():
+        warm = fit.loss_hess()
+        assert any(mode == "ordinary" for mode, _ in fit._direct_loo_kernels)
+    fit.use_direct_hessian = False
+    np.testing.assert_allclose(observed, fit.loss_hess(), rtol=1.e-10, atol=1.e-10)
+    with fit._ordinary_likelihood():
+        np.testing.assert_allclose(warm, fit.loss_hess(), rtol=1.e-10, atol=1.e-10)

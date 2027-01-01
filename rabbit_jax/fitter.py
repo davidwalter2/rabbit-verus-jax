@@ -3188,10 +3188,25 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             return float(v), g_np, h_np
 
         v, g_np = self.loss_val_grad(x_np)
+        return float(v), g_np, self._assemble_loss_hess(x_np, xv, args, return_jax)
+
+    def loss_hess(
+        self, x: Optional[Any] = None, *, return_jax: bool = False
+    ) -> np.ndarray | jax.Array:
+        """Assemble the exact `[npar, npar]` Hessian at `x` without re-evaluating `loss_val_grad`."""
+        x_np = np.asarray(self.x if x is None else x, dtype=np.float64).ravel()
+        if self.npar <= 32 and not self._mcstat_debias_suspended and not self._force_bin_dgemm:
+            return self.loss_val_grad_hess(x_np, return_jax=return_jax)[2]
+        return self._assemble_loss_hess(
+            x_np, jnp.asarray(x_np, dtype=self.dtype), self._current_args(), return_jax
+        )
+
+    def _assemble_loss_hess(self, x_np, xv, args, return_jax):
+        """Use the same dispatch during minimization, preconditioning and postfit."""
         mode = "ordinary" if self._mcstat_debias_suspended else "observed"
         direct = _direct_loo.assemble(self, xv, mode, return_jax=return_jax)
         if direct is not None:
-            return float(v), g_np, direct
+            return direct
         if self._can_use_linearized_hvp():
             use_kf = not self._mcstat_debias_suspended
             cache = self._get_linearized_cache(x_np, use_kfold=use_kf, meat=False)
@@ -3203,41 +3218,16 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                     meat=False,
                     return_jax=return_jax,
                 )
-                return float(v), g_np, h_out
+                return h_out
             _, _, chunk_j = self._get_linearized_hvp_kernels(use_kfold=use_kf, meat=False)
             h_np = self._assemble_hessian_linearized_chunked(chunk_j, cache, self._model_tensors())
-            return float(v), g_np, (jnp.asarray(h_np, dtype=self.dtype) if return_jax else h_np)
+            return (jnp.asarray(h_np, dtype=self.dtype) if return_jax else h_np)
 
         chunk_fn = self._jit_hessp_chunk
         if self._mcstat_debias_suspended:
             chunk_fn = self._jit_hessp_ordinary_chunk
         h_np = self._assemble_hessian_chunked(chunk_fn, xv, args)
-        return float(v), g_np, (jnp.asarray(h_np, dtype=self.dtype) if return_jax else h_np)
-
-    def loss_hess(
-        self, x: Optional[Any] = None, *, return_jax: bool = False
-    ) -> np.ndarray | jax.Array:
-        """Assemble the exact `[npar, npar]` Hessian at `x` without re-evaluating `loss_val_grad`."""
-        x_np = np.asarray(self.x if x is None else x, dtype=np.float64).ravel()
-        if (
-            self._can_use_linearized_hvp()
-            and not (self.npar <= 32 and not self._mcstat_debias_suspended and not self._force_bin_dgemm)
-        ):
-            use_kf = not self._mcstat_debias_suspended
-            cache = self._get_linearized_cache(x_np, use_kfold=use_kf, meat=False)
-            if self._can_use_bin_dgemm(use_kfold=use_kf, meat=False):
-                return self._assemble_hessian_bin_dgemm(
-                    cache,
-                    self._model_tensors(),
-                    use_kfold=use_kf,
-                    meat=False,
-                    return_jax=return_jax,
-                )
-            _, _, chunk_j = self._get_linearized_hvp_kernels(use_kfold=use_kf, meat=False)
-            h_np = self._assemble_hessian_linearized_chunked(chunk_j, cache, self._model_tensors())
-            return jnp.asarray(h_np, dtype=self.dtype) if return_jax else h_np
-        _, _, h_out = self.loss_val_grad_hess(x_np, return_jax=return_jax)
-        return h_out
+        return (jnp.asarray(h_np, dtype=self.dtype) if return_jax else h_np)
 
     def fisher_curvature(self, x: Optional[Any] = None, *, debiased: bool = True) -> np.ndarray:
         """Exact Gauss-Newton Fisher information curvature (1:1 upstream `fisher_curvature`)."""
