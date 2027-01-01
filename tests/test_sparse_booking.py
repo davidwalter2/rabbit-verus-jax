@@ -108,3 +108,44 @@ def test_sparse_booking_beyond_int32():
     c = w.dict_logkavg["ch0"]["large"]["s"]
     np.testing.assert_array_equal(c.indices, [n - 1])
     np.testing.assert_allclose(c.data, [np.log(2.)])
+
+
+@pytest.mark.parametrize("kind", ["normal", "log_normal"])
+def test_sparse_differences_have_bounded_compilation(kind, monkeypatch):
+    """Vary the number of nonzeros per variation and count actual JIT traces."""
+    from collections import defaultdict
+    import jax
+    from rabbit_jax import writer_sparse as ws
+
+    traces = defaultdict(list)
+    def track(fn):
+        def wrapper(*args):
+            if isinstance(args[0], jax.core.Tracer):
+                traces[fn.__name__].append(args[0].shape)
+            return fn(*args)
+        return wrapper
+
+    # Track each verified program including the paired decomposition.
+    names = ["tensor_writer_logk_" + kind, "asym_syst_avg", "asym_syst_halfdiff"]
+    for name in names:
+        monkeypatch.setattr(ws.vk, name, track(getattr(ws.vk, name)))
+    w = TensorWriter(sparse=True, systematic_type=kind)
+    size = 65541
+    w.add_channel([SimpleAxis(name="x", size=size)])
+    y = np.full(size, 5.)
+    w.add_process(sparse.csr_array([y]), "P")
+    for i in (0, 1, 7, 14, 37, 127, 941, 2048, 2049, 8191, 65541):
+        delta = sparse.csr_array((np.full(i, .125), np.arange(i), np.array([0, i])),
+                                 shape=(1, size))
+        name = f"pair{i}"
+        w.add_systematic([delta, -2. * delta], name, "P", "ch0",
+                         as_difference=True, symmetrize="quadratic")
+        w.add_systematic(delta, f"one{i}", "P", "ch0", as_difference=True)
+        ref = np.log1p(.125 / 5.) if kind == "log_normal" else .125
+        down = -np.log1p(-.25 / 5.) if kind == "log_normal" else .25
+        row = w.dict_logkavg["ch0"]["P"][name + "SymAvg"]
+        assert row.nnz == i
+        np.testing.assert_allclose(row.data, (ref + down) / 2., atol=2.e-15)
+        assert w.dict_logkavg["ch0"]["P"][f"one{i}"].nnz == i
+    if not jax.config.jax_disable_jit:
+        assert traces == {name: [(2048,), (65536,)] for name in names}

@@ -74,3 +74,35 @@ def test_dense_stack_and_validation():
     assert not w.get_systs()
     w.add_systematic(h, "shape", "A", "ch0", as_difference=True)
     assert set(w.get_systs()) == {f"shape_{q}_{j}" for q in ("minus", "plus") for j in range(3)}
+
+
+@pytest.mark.parametrize("pair", [True, False])
+def test_stack_lengths_share_compilation(monkeypatch, pair):
+    import jax
+    from rabbit_jax import writer_sparse as ws
+
+    visits = []
+    def compiled(kernel):
+        def traced(*args):
+            visits.append((kernel.__name__, args[0].shape))
+            return kernel(*args)
+        return jax.jit(traced)
+
+    from functools import lru_cache
+    monkeypatch.setattr(ws, "_compiled", lru_cache(maxsize=8)(compiled))
+    x = hist.axis.Integer(0, 32, name="x")
+    z = hist.axis.Integer(0, 8, name="z")
+    h = hist.Hist(x, z, storage=hist.storage.Double())
+    w = TensorWriter(sparse=True, clip_syst_variations=1.25)
+    w.add_channel([x])
+    w.add_process(np.full(32, 2.), "A")
+    for n in range(1, 32):
+        h.values()[n - 1, :n % 7 + 1] = .75
+        payload = [wrapped(h), wrapped(h * -.25)] if pair else wrapped(h)
+        w.add_systematic(payload, f"set{n}", "A", "ch0", syst_axes=["z"],
+                         as_difference=True)
+    assert len(w.dict_logkavg["ch0"]["A"]) == 8 * 31
+    if not jax.config.jax_disable_jit:
+        assert visits == [("_clipped_log", (2048,))] + (
+            [("asym_syst_avg", (2048,))] if pair else []
+        )

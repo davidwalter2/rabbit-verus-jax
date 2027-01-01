@@ -3,11 +3,48 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
+import jax
 import numpy as np
 from scipy import sparse
 
 from . import _verified_kernels as vk
+
+
+@lru_cache(maxsize=8)
+def _compiled(kernel):
+    return jax.jit(kernel)
+
+
+def _clipped_log(syst, nominal, kfac, epsilon, limit):
+    response = vk.tensor_writer_logk_log_normal(syst, nominal, kfac, epsilon)
+    return vk.tensor_writer_clip_response(response, limit)
+
+
+def pointwise(kernel, a, b, *params, dtype):
+    """Run generated elementwise kernels on fixed-size host buffers.
+
+    The number of nonzeros varies independently for every variation. Keep
+    only two compile shapes per kernel, also for a final partial block.
+    Padding with unit inputs is safe for log-ratios. No reduction here may
+    depend on the padded tail.
+    """
+    a, b = np.broadcast_arrays(np.asarray(a), np.asarray(b))
+    count = a.size
+    result = np.empty(count, dtype=dtype)
+    if count:
+        width = 2048 if count <= 2048 else 65536
+        run = _compiled(kernel)
+        x = np.ones(width, dtype=np.float64)
+        y = np.ones(width, dtype=np.float64)
+        for i in range(0, count, width):
+            n = min(count - i, width)
+            x[:n] = a.flat[i:i+n]
+            y[:n] = b.flat[i:i+n]
+            x[n:] = y[n:] = 1.
+            result[i:i+n] = np.asarray(run(x, y, *params))[:n]
+    return result.reshape(a.shape)
 
 
 def flat_column(h, size, dtype, flow, *, keep):

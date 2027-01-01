@@ -2257,6 +2257,14 @@ class SimpleTensorWriter:
         stype = systematic_type or self.systematic_type
         if not np.all(np.isfinite(syst)):
             raise RuntimeError("NaN or Inf values encountered in systematic!")
+        if self.sparse and stype in ("log_normal", "normal"):
+            if stype == "normal":
+                return _sp.pointwise(_vk.tensor_writer_logk_normal, syst, norm, float(kfac),
+                                     dtype=self.dtype)
+            args = (syst, norm, float(kfac), float(self.logkepsilon))
+            if self.clip is None:
+                return _sp.pointwise(_vk.tensor_writer_logk_log_normal, *args, dtype=self.dtype)
+            return _sp.pointwise(_sp._clipped_log, *args, float(self.clip), dtype=self.dtype)
         if stype == "log_normal":
             response = _vk.tensor_writer_logk_log_normal(
                 jnp.asarray(syst, dtype=jnp.float64),
@@ -2294,18 +2302,21 @@ class SimpleTensorWriter:
         layout=None,
     ) -> tuple[np.ndarray, str]:
         var_name_out = name
-        up_j = jnp.asarray(logkup, dtype=jnp.float64)
-        dn_j = jnp.asarray(logkdown, dtype=jnp.float64)
+        def response(kernel, *params):
+            if self.sparse:
+                return _sp.pointwise(kernel, logkup, logkdown, *params, dtype=self.dtype)
+            up_j = jnp.asarray(logkup, dtype=jnp.float64)
+            dn_j = jnp.asarray(logkdown, dtype=jnp.float64)
+            return np.asarray(kernel(up_j, dn_j, *params), dtype=self.dtype)
+
         if symmetrize == "conservative":
-            logkavg_proc = np.asarray(_vk.asym_syst_conservative(up_j, dn_j), dtype=self.dtype)
+            logkavg_proc = response(_vk.asym_syst_conservative)
         elif symmetrize == "average":
-            logkavg_proc = np.asarray(_vk.asym_syst_avg(up_j, dn_j), dtype=self.dtype)
+            logkavg_proc = response(_vk.asym_syst_avg)
         elif symmetrize in ("linear", "quadratic"):
             diff_fact = math.sqrt(3.0) if symmetrize == "quadratic" else 1.0
-            logkavg_proc = np.asarray(_vk.asym_syst_avg(up_j, dn_j), dtype=self.dtype)
-            logkdiff_proc = np.asarray(
-                _vk.asym_syst_halfdiff(up_j, dn_j, float(diff_fact)), dtype=self.dtype
-            )
+            logkavg_proc = response(_vk.asym_syst_avg)
+            logkdiff_proc = response(_vk.asym_syst_halfdiff, float(diff_fact))
             var_name_out = name + "SymAvg"
             var_name_diff = name + "SymDiff"
             self._check_covariance_booking(var_name_out, add_to_data_covariance, noi)
@@ -2319,10 +2330,8 @@ class SimpleTensorWriter:
                 raise RuntimeError("add_to_data_covariance requires symmetric uncertainties")
             self._check_covariance_booking(name, False, noi)
             self.symmetric_tensor = False
-            logkavg_proc = np.asarray(_vk.asym_syst_avg(up_j, dn_j), dtype=self.dtype)
-            logkhalfdiff_proc = np.asarray(
-                _vk.asym_syst_halfdiff(up_j, dn_j, 1.0), dtype=self.dtype
-            )
+            logkavg_proc = response(_vk.asym_syst_avg)
+            logkhalfdiff_proc = response(_vk.asym_syst_halfdiff, 1.0)
             self.dict_logkhalfdiff[channel][process][name] = _sp.pack(logkhalfdiff_proc, layout)
         return logkavg_proc, var_name_out
 
