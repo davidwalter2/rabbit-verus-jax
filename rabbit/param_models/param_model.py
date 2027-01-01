@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .. import __backend__  # noqa: F401
 from rabbit_jax.param_models import (
+    axes_in_channel_order,
     ABCD,
     ABCDIsoMT,
     AxisBernsteinModel,
@@ -26,6 +27,7 @@ from rabbit_jax.param_models import (
 )
 
 __all__ = [
+    "axes_in_channel_order",
     "ParamModel",
     "Ones",
     "Mu",

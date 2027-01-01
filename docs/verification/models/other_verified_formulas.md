@@ -2,7 +2,7 @@
 
 # Other Verified Formulas — `Rabbit (Profile Likelihood Fits)`
 
-> **101 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **105 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 
 **Symbols:** $\eta$: Rapidity evolution exponent · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
 
@@ -1125,3 +1125,50 @@ $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_mcstat_loo_shared_additive`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `insitu_eff_sf`
+*Shift the efficiency scale factor by the fitted polynomial.*
+
+$$
+f(\mathrm{pol}, \mathrm{offset}, \mathrm{coeff}_{\mathrm{scale}}) = 1 + \mathrm{offset} + \mathrm{coeff}_{\mathrm{scale}} \cdot \mathrm{pol}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_insitu_eff_sf`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `insitu_eff_fail`
+*Complementary fail factor for a validated MC efficiency below unity.*
+
+$$
+f(sf, \mathrm{effmc}, \mathrm{headroom}) = \frac{1 - \mathrm{effmc} \cdot sf}{\mathrm{headroom}}
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{headroom} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_insitu_eff_fail`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `insitu_rational_hinge`
+*Squared shortfall with optional rational smoothing and zero inactive curvature.*
+
+$$
+\begin{aligned}
+t_{1} &= \frac{\mathrm{lower} - \mathrm{factor}}{\mathrm{width}} \\
+t_{2} &= t_{1}^2 \\
+f(\mathrm{factor}, \mathrm{lower}, \mathrm{width}, \mathrm{smoothing}) &= \begin{cases} \frac{t_{2} \cdot t_{1}}{t_{1} + \mathrm{smoothing}}, & \mathrm{smoothing} > 0 \\ t_{2}, & \text{otherwise} \end{cases}
+\end{aligned}
+$$
+
+- **Edge-case / AD guards:** when $t_{1} \le 0$, returns $0$ (AD-safe); when $\mathrm{width} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_insitu_rational_hinge`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `insitu_softplus_hinge`
+*Softplus-smoothed squared shortfall, with a strictly positive scale.*
+
+$$
+f(\mathrm{factor}, \mathrm{lower}, \mathrm{width}, \mathrm{smoothing}) = \left(\mathrm{smoothing} \cdot \mathrm{softplus}\!\left(\frac{\frac{\mathrm{lower} - \mathrm{factor}}{\mathrm{width}}}{\mathrm{smoothing}}\right)\right)^2
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{width} \le 0$, returns $1$ (AD-safe); when $\mathrm{smoothing} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_insitu_softplus_hinge`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`

@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 173 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 177 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2043,6 +2043,53 @@ def poisson_response_nll(nexp, nobs):
     return _v7
 
 
+def insitu_eff_sf(pol, offset, coeff_scale):
+    _v3 = 1.0
+    _v4 = (_v3 + offset)
+    _v5 = (coeff_scale * pol)
+    _v6 = (_v4 + _v5)
+    return _v6
+
+
+def insitu_eff_fail(sf, effmc, headroom):
+    _v3 = 0.0
+    _v4 = 1.0
+    _v5 = (effmc * sf)
+    _v6 = (_v4 - _v5)
+    _v7 = (headroom > _v3)
+    _v8 = (_v6 / jnp.where(_v7, headroom, 1.0))
+    return _v8
+
+
+def insitu_rational_hinge(factor, lower, width, smoothing):
+    _v4 = 0.0
+    _v5 = (width > _v4)
+    _v6 = (lower - factor)
+    _v7 = (_v6 / jnp.where(_v5, width, 1.0))
+    _v8 = (smoothing > _v4)
+    _v9 = (_v7 > _v4)
+    _v10 = jnp.where(_v9, _v7, _v4)
+    _v11 = jnp.square(_v10)
+    _v12 = (_v11 * _v10)
+    _v13 = (_v10 + smoothing)
+    _v14 = (_v12 / jnp.where(_v8, _v13, 1.0))
+    _v15 = jnp.where(_v8, _v14, _v11)
+    return _v15
+
+
+def insitu_softplus_hinge(factor, lower, width, smoothing):
+    _v4 = 0.0
+    _v5 = (width > _v4)
+    _v6 = (lower - factor)
+    _v7 = (_v6 / jnp.where(_v5, width, 1.0))
+    _v8 = (smoothing > _v4)
+    _v9 = (_v7 / jnp.where(_v8, smoothing, 1.0))
+    _v10 = jax.nn.softplus(_v9)
+    _v11 = (smoothing * _v10)
+    _v12 = jnp.square(_v11)
+    return _v12
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2217,4 +2264,8 @@ __all__ = [
     "mcstat_loo_underpopulated",
     "mcstat_loo_shared_additive",
     "poisson_response_nll",
+    "insitu_eff_sf",
+    "insitu_eff_fail",
+    "insitu_rational_hinge",
+    "insitu_softplus_hinge",
 ]
