@@ -1652,7 +1652,11 @@ class JaxFitter(ObservableUncertaintyMixin):
             if (use_kfold and not meat)
             else self.external_terms_non_mcstat
         )
-        ext = compute_external_nll(ext_terms, x_phys, dtype=self.dtype, full_nll=full_nll)
+        # External quadratics are expanded in the stored fit coordinates.
+        # Prediction-only transforms (blinding, positivity) change the
+        # expansion point. Frozen components are projected by the public
+        # gradient, HVP and curvature methods.
+        ext = compute_external_nll(ext_terms, x, dtype=self.dtype, full_nll=full_nll)
         total = data_and_bb + lc + (ext if ext is not None else 0.0)
         if self.regularizer is not None:
             total = total + self.regularizer(x_phys)
@@ -1788,7 +1792,7 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         lc = _vk.gaussian_constraint_nll(x_phys, x0, self.cw)
         ext_terms = self.external_terms if debiased else self.external_terms_non_mcstat
-        ext = compute_external_nll(ext_terms, x_phys, dtype=self.dtype, full_nll=False)
+        ext = compute_external_nll(ext_terms, x, dtype=self.dtype, full_nll=False)
         total = s_gn + lc + (ext if ext is not None else 0.0)
         if self.regularizer is not None:
             total = total + self.regularizer(x_phys)

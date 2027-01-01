@@ -117,3 +117,48 @@ def test_invalid_declarations():
     with pytest.raises(RuntimeError, match="already"):
         w.add_mc_stat_moment(H, ["a", "b"], variance="bb_inflated")
     assert w.mcstat_moment_variance == {"mcstat_M": "bare"}
+
+
+@pytest.mark.parametrize("signed,blind", [(False, False), (True, True), (False, True)])
+def test_external_terms_in_fit_coordinates(tmp_path, signed, blind):
+    from rabbit_jax.param_models import Mu
+
+    def make(with_term):
+        w = TensorWriter()
+        w.add_channel([hist.axis.Integer(0, 2, name="x")])
+        w.add_process(np.array([5., 4.]), "signal", signal=True)
+        w.add_data(np.array([10., 15.]), "ch0")
+        w.add_norm_systematic("s", "signal", "ch0", 1.2)
+        if with_term:
+            w.add_external_likelihood_term(hess=histogram(H, ("signal", "s")), mean=MU)
+        data = FitInputData(w.write(tmp_path, f"raw_{with_term}"))
+        fit = JaxFitter(data, Mu(data, allowNegativeParam=signed), _default_options())
+        np.testing.assert_array_equal(fit.parms.astype(str), ["signal", "s"])
+        fit.set_nobs(data.data_obs)
+        if blind:
+            # Synthetic, deterministic offsets for both coordinate blocks.
+            fit.blinding.enabled = True
+            fit.blinding.offsets_poi_add = jnp.array([.27])
+            fit.blinding.offsets_theta = jnp.array([-.17])
+            fit._build_jit_kernels()
+        fit.x = np.array([1.25, .25])
+        return fit
+
+    with_ext, base = make(True), make(False)
+    d = with_ext.x - MU
+    for freeze in (False, True):
+        if freeze:
+            for fit in (with_ext, base):
+                fit.freeze_params("signal")
+        mask = np.array([float(not freeze), 1.])
+        expected = H * np.outer(mask, mask)
+        value, grad, hess = with_ext.loss_val_grad_hess()
+        v0, g0, h0 = base.loss_val_grad_hess()
+        np.testing.assert_allclose(value - v0, .5 * d @ H @ d, atol=2.e-13)
+        np.testing.assert_allclose(grad - g0, (H @ d) * mask, atol=2.e-13)
+        np.testing.assert_allclose(hess - h0, expected, atol=2.e-12)
+        p = np.array([.8, -.38])
+        np.testing.assert_allclose(with_ext.loss_hessp(p) - base.loss_hessp(p),
+                                   expected @ p, atol=2.e-12)
+        np.testing.assert_allclose(with_ext.fisher_curvature() - base.fisher_curvature(),
+                                   expected, atol=2.e-12)
