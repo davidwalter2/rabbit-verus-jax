@@ -926,3 +926,71 @@ def test_group_projection_with_different_units_and_many_parameters(monkeypatch):
             held = held_directions_in_group(a, idx, [0, 1, 2])
             assert held.shape == (3, 1)
             np.testing.assert_allclose(held @ held.T, expected, atol=1.e-12, rtol=0.)
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+@pytest.mark.parametrize("amplitude", [1., 2.])
+@pytest.mark.parametrize("angle", [1.e-3, 1.e-6, 1.e-8, 2.**-40])
+def test_mixed_units_pivot_by_strength(rotated, amplitude, angle):
+    from rabbit_jax.constraints import active_faces
+
+    q = np.linalg.qr(np.random.default_rng(42).normal(size=(4, 4)))[0] if rotated else np.eye(4)
+    a, b, c, tangent = q.T
+    unit = 2.**-60
+    rows = np.array([amplitude*a, amplitude*(a + angle*b), b, unit*c])
+    score = a + b + c + .25*tangent
+    # With the multiplier v on the second row the others must be
+    # (1/amplitude - v, 1 - amplitude*angle*v, 1/unit). Minimize their
+    # squared norm plus v**2, independently of the fitter's basis.
+    v = (1./amplitude + amplitude*angle)/(2. + (amplitude*angle)**2)
+    expected = np.array([1./amplitude - v, v, 1. - amplitude*angle*v, 1./unit])
+    for order in ([0, 1, 2, 3], [0, 2, 1, 3], [3, 1, 0, 2]):
+        for bound in (0., np.inf):
+            active, mu, _ = active_faces(score, np.zeros(4), rows[order], np.zeros(4),
+                                         np.full(4, bound), np.arange(4), 0.)
+            np.testing.assert_array_equal(active, np.arange(4))
+            np.testing.assert_allclose(mu, expected[order], rtol=1.e-11)
+            np.testing.assert_allclose(rows[order].T @ mu, a+b+c, atol=1.e-12, rtol=0.)
+    post = face_held_covariance(score, np.eye(4), np.zeros(4), rows,
+                                lower=np.zeros(4), upper=np.zeros(4))
+    assert post["edm_tangent"] == pytest.approx(.5*.25**2, abs=1.e-12)
+
+
+def test_mixed_units_retain_collective_singular_direction():
+    from rabbit_jax.constraints import active_faces
+
+    # Each of the two residuals is below the singular-value cutoff.
+    # Together their norm is above it.
+    delta = .85 * np.finfo(float).eps * 3. * np.sqrt(3.)/2.
+    large = 2.**60
+    rows = np.array([[large, 0.], [.5, delta], [.5, -delta]])
+    score = np.array([1., 2.*delta])
+    for order in ([0, 1, 2], [1, 2, 0], [2, 0, 1]):
+        active, mu, _ = active_faces(score, np.zeros(3), rows[order], np.zeros(3),
+                                     np.zeros(3), np.arange(2), 0.)
+        np.testing.assert_array_equal(active, np.arange(3))
+        np.testing.assert_allclose(mu, np.array([1./large, 1., -1.])[order], rtol=1.e-12)
+        np.testing.assert_allclose(rows[order].T @ mu, score, rtol=1.e-12)
+
+
+@pytest.mark.parametrize("angle", [1.e-3, 1.e-6, 2.**-40])
+def test_mixed_units_small_difference_of_large_normals(angle):
+    from rabbit_jax.constraints import active_faces
+
+    # The stored separation of the first two normals is amplified by
+    # their units. Use that difference before projecting, independently
+    # of any direction chosen by the fitter.
+    q = np.linalg.qr(np.random.default_rng(43).normal(size=(4, 4)))[0]
+    a, b, c, tangent = q.T
+    scale, unit = 2.**16, 2.**-100
+    rows = np.array([scale*a, scale*(a+angle*b), b, unit*c])
+    diff = rows[1] - rows[0]
+    alpha, beta = 1. + diff @ a / scale, diff @ b
+    v = (alpha/scale + beta) / (1. + alpha**2 + beta**2)
+    expected = np.array([1./scale - alpha*v, v, 1. - beta*v, 1./unit])
+    score = a+b+c+.25*tangent
+    for order in ([0, 1, 2, 3], [3, 2, 1, 0]):
+        _, mu, _ = active_faces(score, np.zeros(4), rows[order], np.zeros(4),
+                                np.zeros(4), np.arange(4), 0.)
+        error = (mu - expected[order]) * np.array([scale, scale, 1., unit])[order]
+        np.testing.assert_allclose(error, 0., atol=1.e-10)

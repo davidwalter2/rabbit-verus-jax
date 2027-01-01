@@ -418,7 +418,10 @@ gradient has a component along the bounds. If different units make independent b
 dependent, the fitter retries the rank check after rescaling each row by
 a power of two. It uses the new basis if the rank increases, including
 when some of the equations repeat. For dependent bounds it minimizes
-the norm of the multipliers in the original units. It also uses the
+the norm of the multipliers in the original units. It selects independent
+directions within the numerical row space, gives priority to the
+strongest remaining normal in input units and uses a QR solve.
+It also uses the
 recovered rank for parameter groups and for releasing one bound at
 a time. Repeating a constraint leaves the number of fixed directions
 within a parameter group unchanged. For example, two copies of

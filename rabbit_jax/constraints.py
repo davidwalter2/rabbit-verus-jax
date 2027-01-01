@@ -1267,54 +1267,84 @@ def _active_tolerances(jac, released):
     return units * (1.e-5 * widths)
 
 
-def _dependent_multipliers(rows, units, rank, sigma_max, score):
+def _dependent_multipliers(rows, units, rank, score):
     """Minimum-norm multipliers in the original units of dependent rows.
 
-    Select independent rows in descending order of their binary units.
-    Express each remaining scaled row in the preceding basis only. This
-    keeps unit ratios at most one and avoids amplifying roundoff by the
-    ratio between a large duplicate and a tiny independent equation.
+    In an orthonormal basis Q of the scaled row space we need to solve
+    (D rows Q).T mu = Q.T score, where D restores the input units. Find
+    Q one direction at a time and normalize each equation by its pivot
+    magnitude. This changes neither the feasible set nor the norm of mu.
     """
     m, n = rows.shape
-    basis = []
-    rest = []
-    q = np.empty((rank, n))
-    tol = np.finfo(float).eps * max(m, n) * sigma_max
-    for i in np.argsort(-units, kind="stable"):
-        if len(basis) < rank:
-            block = q[:len(basis)]
-            d = rows[i] - (block @ rows[i]) @ block
-            d -= (block @ d) @ block
-            norm = np.linalg.norm(d)
-            if norm > tol:
-                q[len(basis)] = d/norm
-                basis.append(i)
-                continue
-        rest.append((i, len(basis)))
-    if len(basis) != rank:
-        raise ValueError("Could not resolve constraint rank across different units")
+    # Stay in the rank already established by the scaled SVD. In the
+    # ambient space roundoff from two nearly parallel rows could otherwise
+    # promote their linear combination to a spurious pivot.
+    left, sv, right = scipy.linalg.svd(rows, full_matrices=False)
+    if rank < n:
+        span = right[:rank].T
+        if sv[rank-1] < _FACE_REFINEMENT_RATIO * sv[0]:
+            basis = _face_product(left[:, :rank].T, rows) / sv[:rank, None]
+            span = scipy.linalg.qr(basis.T, mode="economic")[0]
 
-    # If the dependent scaled rows are L times the basis, their
-    # original-coordinate coefficients are K_ij = L_ij * 2**(e_i-e_j).
-    # Minimum norm requires mu_rest = K @ mu_basis. In normalized
-    # forces y_i = 2**e_i * mu_i the same condition is y_rest = R @
-    # y_basis with R_ij = L_ij * 2**(2*(e_i-e_j)).
-    dependent = [i for i, _ in rest]
-    # The first k basis rows span exactly the first k columns of q.T.
-    # Zero later coordinates explicitly before solving, so a dependent
-    # row never acquires a coefficient on a much smaller later pivot.
-    triangular = np.tril(rows[basis] @ q.T)
-    coordinates = rows[dependent] @ q.T
-    for k, (_, count) in enumerate(rest):
-        coordinates[k, count:] = 0.
-    L = scipy.linalg.solve_triangular(triangular.T, coordinates.T).T
-    delta = units[dependent, None] - units[basis]
-    R = np.ldexp(L, 2*np.minimum(delta, 0))
-    h = scipy.linalg.solve_triangular(triangular.T, q @ score)
-    y = np.empty(m)
-    y[basis] = scipy.linalg.solve(np.eye(rank) + L.T @ R, h)
-    y[dependent] = R @ y[basis]
-    return np.ldexp(y, -units)
+    # Several rows below the usual cutoff can jointly resolve a direction.
+    # Limit the absolute cutoff using the last retained singular value.
+    # At each step keep at least the best resolved remaining row.
+    tol = min(np.finfo(float).eps * max(m, n) * sv[0], .5*sv[rank-1]/np.sqrt(m))
+    # Eliminating a row with a small residual amplifies input errors
+    # when a later row needs a large multiple of it. Track the magnitude
+    # of the row operations so that roundoff cannot become a pivot.
+    growth = np.ones(m)
+    available = np.ones(m, dtype=bool)
+    pivots = []
+    block = np.zeros((m, rank))
+    rhs = np.empty(rank)
+    residual = rows.copy()
+    for j in range(rank):
+        norms = np.linalg.norm(residual, axis=1)
+        quality = np.where(available, norms / growth, 0.)
+        live = quality > min(tol, .5 * quality.max())
+        candidates = np.flatnonzero(live)
+        if not len(candidates):
+            raise ValueError("Could not resolve constraint rank across different units")
+        # Pivot on the original row length times its remaining fraction.
+        # Compare binary exponents before mantissas to avoid overflow.
+        frac, power = np.frexp(norms)
+        power += units
+        i = candidates[np.lexsort((frac[candidates], power[candidates]))[-1]]
+        pivots.append(i)
+        pivot = residual[i].copy()
+        # Project the pivot, leaving the input rows in their original
+        # coordinates for accurate subtraction of nearly equal normals.
+        direction = span @ (span.T @ pivot) if rank < n else pivot
+        length = np.linalg.norm(direction)
+        if not np.isfinite(length) or length == 0.:
+            raise ValueError("Could not project a constraint into the retained row space")
+        direction = direction / length
+        diagonal = pivot @ direction
+        ratio = (residual @ direction) / diagonal
+        # Subtract a common copy of the pivot before projecting. This
+        # preserves small separations of nearly equal or opposite rows.
+        common = np.where(np.abs(ratio) > .5, np.sign(ratio), 0.)
+        residual -= common[:, None] * pivot
+        remaining = residual @ direction
+        residual -= remaining[:, None] * direction
+        correction = residual @ direction
+        residual -= correction[:, None] * direction
+        coeff = common * diagonal + remaining + correction
+        # Express this equation in units of the strongest remaining
+        # normal, keeping the unknown multipliers in their original units.
+        block[live, j] = np.ldexp(coeff[live] / frac[i], units[live] - power[i])
+        rhs[j] = np.ldexp((score @ direction) / frac[i], -power[i])
+        growth += np.abs(coeff) * (growth[i] / norms[i])
+        available[i] = False
+
+    # Solve block.T @ mu = rhs by thin QR, without normal equations.
+    # Keep the pivots first so tiny coefficients remain below the diagonal.
+    order = np.r_[pivots, np.flatnonzero(available)]
+    q, r = scipy.linalg.qr(block[order], mode="economic")
+    result = np.empty(m)
+    result[order] = q @ scipy.linalg.solve_triangular(r.T, rhs, lower=True)
+    return result
 
 
 def active_faces(
@@ -1375,7 +1405,7 @@ def active_faces(
             if rank == len(active):
                 mu = np.ldexp(mu, -units)
             else:
-                mu = _dependent_multipliers(normals.T, units, rank, sv[0], g[F])
+                mu = _dependent_multipliers(normals.T, units, rank, g[F])
         wrong = ((side[active] == 1) & (mu < 0)) | ((side[active] == -1) & (mu > 0))
         if not wrong.any():
             if (units is not None and np.any(side[active] == 0)
