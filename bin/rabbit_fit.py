@@ -1461,7 +1461,6 @@ def _run(args, parser, argv):
     ]
     meta = {
         "engine": "rabbit_verus_jax",
-        "response_devices": fitter.execution_config["response_devices"],
         "meta_info": riotools.make_meta_info_dict(args=args, argv=argv, repo_root=_REPO_ROOT),
         "meta_info_input": dict(getattr(indata, "metadata", {}) or {}),
         "pois": poi_names,
@@ -1474,6 +1473,8 @@ def _run(args, parser, argv):
         "args": {k: str(v) for k, v in vars(args).items()},
     }
 
+    if args.nDevices > 1 or args.devices is not None:
+        meta["response_devices"] = fitter.execution_config["response_devices"]
     info = riotools.write_fitresults_hdf5(out_file, results_by_key, meta)
     dt = time.perf_counter() - t0
     logger.info(

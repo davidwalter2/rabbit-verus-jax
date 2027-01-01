@@ -2911,7 +2911,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         dev0 = devs[0]
         return {
             "framework": "rabbit",
-            "response_devices": [str(d) for d in devs],
+            **({"response_devices": [str(d) for d in devs]}
+               if self._response_mesh is not None or getattr(self.options, "devices", None) is not None
+               else {}),
             "sparse": bool(getattr(self.indata, "sparse", False)),
             "bb_mode": str(getattr(self.options, "binByBinStatMode", "lite")),
             "bb_type": str(getattr(self.options, "binByBinStatType", "automatic")),
