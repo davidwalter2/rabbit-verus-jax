@@ -799,3 +799,57 @@ def test_external_feasibility_in_physical_coordinates():
     fit.x[sig] = np.nan
     with pytest.raises(ValueError, match="non-finite"):
         fit._check_saved_constraint_point()
+
+
+@pytest.mark.parametrize("power", [60, 95])
+@pytest.mark.parametrize("extra", [False, True])
+def test_dependent_rows_do_not_hide_an_independent_bound(power, extra):
+    from rabbit_jax.constraints import held_directions_in_group
+
+    # Repeating a constraint changes how the multiplier is distributed,
+    # but the small independent row must continue to hold a direction.
+    unit = 2.**-power
+    a, b = np.array([[1., 1., 0.], [0., 1., 1.]])
+    rows = np.array([a, 2.*a, unit*b])
+    score = 5.*a+3.*b
+    expected_cov = np.outer([1., -1., 1.], [1., -1., 1.])/3.
+    if extra:
+        rows, score = rows[:, :2], score[:2]
+        expected_cov = np.zeros((2, 2))
+
+    post = face_held_covariance(score, np.eye(len(score)), np.zeros(3), rows,
+                                lower=np.zeros(3), upper=np.zeros(3))
+    np.testing.assert_allclose(post["cov_held"], expected_cov, atol=1.e-14)
+    mu = [row["multiplier"] for row in post["active"]]
+    np.testing.assert_allclose(mu, [1., 2., 3./unit], rtol=1.e-12)
+    gains = [row["release_dnll"] for row in post["active"]]
+    np.testing.assert_allclose(gains, [0., 0., 2.25 if extra else 6.75], rtol=1.e-12)
+    assert post["edm_tangent"] < 1.e-22
+    held = held_directions_in_group(rows, np.arange(len(score)), [0])
+    assert held.shape == (1, int(extra))
+
+
+@pytest.mark.parametrize("order", [[0, 1, 2], [2, 0, 1], [1, 2, 0]])
+def test_mixed_dependent_minimum_norm_in_original_units(order):
+    from rabbit_jax.constraints import active_faces
+
+    unit = 2.**-80
+    # mu_x + unit * mu_xy = 1 and unit * (mu_y + mu_xy) = 1.
+    # The minimum of ||mu||^2 has unit * mu_xy = (1+unit**2)/(2+unit**2).
+    rows = np.array([[1., 0.], [0., unit], [unit, unit]])[order]
+    active, mu, _ = active_faces(np.ones(2), np.zeros(3), rows, np.zeros(3),
+                                 np.full(3, np.inf), np.arange(2), 0.)
+    np.testing.assert_array_equal(active, np.arange(3))
+    np.testing.assert_allclose(mu, np.array([.5, .5/unit, .5/unit])[order], rtol=1.e-12)
+    np.testing.assert_allclose(rows.T @ mu, np.ones(2), atol=1.e-13)
+
+
+@pytest.mark.parametrize("delta, warning", [(0., False), (2.**-38, True), (.25, False)])
+def test_roundoff_in_almost_redundant_equalities(caplog, delta, warning):
+    from rabbit_jax.constraints import active_faces
+
+    rows = np.array([[1., 1.], [1., 1. + delta]])
+    rows[1] *= 2.**-60
+    active_faces(np.ones(2), np.zeros(2), rows, np.zeros(2), np.zeros(2),
+                 np.arange(2), 0.)
+    assert ("Check input precision" in caplog.text) == warning

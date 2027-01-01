@@ -413,9 +413,14 @@ The same singular value threshold controls both this refinement and
 the tangent basis. This reduces errors in the active set when the
 gradient has a component along the bounds. If different units make independent bounds appear
 dependent, the fitter retries the rank check after rescaling each row by
-a power of two. It uses the new basis only if the rows then have full
-rank and reports multipliers in the original units. Genuinely dependent
-bounds retain the minimum-norm convention. Each `release_dnll`
+a power of two. It uses the new basis if the rank increases, including
+when some of the equations repeat. For dependent bounds it minimizes
+the norm of the multipliers in the original units. It also uses the
+recovered rank for parameter groups and for releasing one bound at
+a time. If nearly dependent equalities gain rank after scaling, the
+fitter warns about input precision. Check whether each equality is
+intentional. Remove redundant equations at the source, since rounded
+copies can describe a different feasible set. Each `release_dnll`
 estimates how much the local quadratic loss can fall when one bound
 is removed while the others remain held. The fitter rescales independent
 combinations of nearly parallel rows to evaluate the covariance along

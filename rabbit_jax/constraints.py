@@ -1090,22 +1090,22 @@ def _face_units(rows: np.ndarray, rank: int | None = None) -> np.ndarray | None:
     """Recover independent normals hidden by different constraint units.
 
     Return the binary exponents to remove, or None to keep the original
-    units. Scale only when the new rows have full rank, preserving the
-    minimum-norm convention for dependent normals.
+    units. A redundant equation must not prevent recovering another
+    independent direction.
     """
     m, n = rows.shape
-    if m < 2 or m > n or rank == m:
+    if m < 2 or n == 0 or rank == min(m, n):
         return None
     sizes = np.max(np.abs(rows), axis=1)
-    if not np.all(sizes > 0):
-        return None
     exponents = np.frexp(sizes)[1]
     if np.ptp(exponents) == 0:
         return None
-    if rank is None and np.linalg.matrix_rank(rows) == m:
+    if rank is None:
+        rank = np.linalg.matrix_rank(rows)
+    if rank == min(m, n):
         return None
     scaled = np.ldexp(rows, -exponents[:, None])
-    if np.linalg.matrix_rank(scaled) != m:
+    if np.linalg.matrix_rank(scaled) <= rank:
         return None
     return exponents
 
@@ -1140,7 +1140,7 @@ def face_tangent_basis(A: np.ndarray) -> np.ndarray:
         if units is not None:
             faces = np.ldexp(faces, -units[:, None])
             left, sv, vh = scipy.linalg.svd(faces)
-            rank = len(faces)
+            rank = int(np.sum(sv > np.finfo(float).eps * max(faces.shape) * sv[0]))
         Zf = vh[rank:].T
         if rank > 1 and sv[rank - 1] < _FACE_REFINEMENT_RATIO * sv[0]:
             # Form well scaled linear combinations of the original rows
@@ -1209,6 +1209,15 @@ def held_directions_in_group(
         if len(others):
             Nw = scipy.linalg.null_space(np.ldexp(A[:, others], -units[:, None]).T)
     U = block.T @ Nw
+    if units is not None:
+        # A coefficient vector annihilating every column belongs to the
+        # complement null space but contributes no held direction. Use
+        # the rank difference so cancellation noise cannot count as one.
+        scaled = np.ldexp(A[:, np.union1d(others, group_arr)], -units[:, None])
+        dimension = np.linalg.matrix_rank(scaled) - (len(A) - Nw.shape[1])
+        if dimension <= 0:
+            return np.zeros((len(group_arr), 0), dtype=np.float64)
+        return scipy.linalg.svd(U, full_matrices=False)[0][:, :dimension]
     if not np.any(U):
         return np.zeros((len(group_arr), 0), dtype=np.float64)
     return scipy.linalg.orth(U)
@@ -1256,6 +1265,56 @@ def _active_tolerances(jac, released):
         var = np.einsum("ij,ij->i", rows @ released, rows)
         widths = np.sqrt(np.where(var > 0., var, widths**2))
     return units * (1.e-5 * widths)
+
+
+def _dependent_multipliers(rows, units, rank, sigma_max, score):
+    """Minimum-norm multipliers in the original units of dependent rows.
+
+    Select independent rows in descending order of their binary units.
+    Express each remaining scaled row in the preceding basis only. This
+    keeps unit ratios at most one and avoids amplifying roundoff by the
+    ratio between a large duplicate and a tiny independent equation.
+    """
+    m, n = rows.shape
+    basis = []
+    rest = []
+    q = np.empty((rank, n))
+    tol = np.finfo(float).eps * max(m, n) * sigma_max
+    for i in np.argsort(-units, kind="stable"):
+        if len(basis) < rank:
+            block = q[:len(basis)]
+            d = rows[i] - (block @ rows[i]) @ block
+            d -= (block @ d) @ block
+            norm = np.linalg.norm(d)
+            if norm > tol:
+                q[len(basis)] = d/norm
+                basis.append(i)
+                continue
+        rest.append((i, len(basis)))
+    if len(basis) != rank:
+        raise ValueError("Could not resolve constraint rank across different units")
+
+    # If the dependent scaled rows are L times the basis, their
+    # original-coordinate coefficients are K_ij = L_ij * 2**(e_i-e_j).
+    # Minimum norm requires mu_rest = K @ mu_basis. In normalized
+    # forces y_i = 2**e_i * mu_i the same condition is y_rest = R @
+    # y_basis with R_ij = L_ij * 2**(2*(e_i-e_j)).
+    dependent = [i for i, _ in rest]
+    # The first k basis rows span exactly the first k columns of q.T.
+    # Zero later coordinates explicitly before solving, so a dependent
+    # row never acquires a coefficient on a much smaller later pivot.
+    triangular = np.tril(rows[basis] @ q.T)
+    coordinates = rows[dependent] @ q.T
+    for k, (_, count) in enumerate(rest):
+        coordinates[k, count:] = 0.
+    L = scipy.linalg.solve_triangular(triangular.T, coordinates.T).T
+    delta = units[dependent, None] - units[basis]
+    R = np.ldexp(L, 2*np.minimum(delta, 0))
+    h = scipy.linalg.solve_triangular(triangular.T, q @ score)
+    y = np.empty(m)
+    y[basis] = scipy.linalg.solve(np.eye(rank) + L.T @ R, h)
+    y[dependent] = R @ y[basis]
+    return np.ldexp(y, -units)
 
 
 def active_faces(
@@ -1313,9 +1372,18 @@ def active_faces(
         if units is not None:
             # Convert the KKT multipliers back before computing the
             # Lagrangian Hessian or reporting them.
-            mu = np.ldexp(mu, -units)
+            if rank == len(active):
+                mu = np.ldexp(mu, -units)
+            else:
+                mu = _dependent_multipliers(normals.T, units, rank, sv[0], g[F])
         wrong = ((side[active] == 1) & (mu < 0)) | ((side[active] == -1) & (mu > 0))
         if not wrong.any():
+            if (units is not None and np.any(side[active] == 0)
+                    and sv[rank-1] <= np.sqrt(np.finfo(float).eps)*sv[0]):
+                logger.warning(
+                    "The rank of nearly dependent equality constraints changed after "
+                    "unit scaling. Check input precision and remove redundant equations "
+                    "before using the covariance.")
             break
         active = active[~wrong]
     if not len(active):
@@ -1491,7 +1559,7 @@ def face_held_covariance(
             if units is not None:
                 others = np.ldexp(others, -units[:, None])
                 Q, sv, Vh = scipy.linalg.svd(others.T, full_matrices=False)
-                rank = len(others)
+                rank = int(np.sum(sv > np.finfo(float).eps * max(others.shape) * sv[0]))
             # A redundant row frees no direction. Projection alone may
             # leave a small residual and give an unbounded Schur gain.
             if rank >= len(F) - Z.shape[1]:
