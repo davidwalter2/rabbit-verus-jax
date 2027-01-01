@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import _verified_kernels as vk
-from . import cf_fluctuation, cf_window
+from . import cf_fluctuation, cf_material, cf_window
 
 
 ALPHA_UNIT = FBKG_UNIT = 1.e-3
@@ -564,6 +564,8 @@ class MassCFTerm:
                         re = v if re is None else re + v
                     else:
                         im = v if im is None else im + v
+        if isinstance(self, cf_material.MaterialMixin):
+            re, im, gaussian = self._add_material(values, rows, aux, re, im, gaussian)
         wr, wi = cf_fluctuation.correction(rows, aux, re, im, gaussian)
         if "up" in aux:
             if re is not None:
@@ -705,6 +707,11 @@ class MassCFTerm:
 
 
 
+class MaterialCFTerm(cf_material.MaterialMixin, MassCFTerm):
+    """Mass likelihood with physical material, hit and beam resolution parameters."""
+    kind = "MaterialCF"
+
+
 def from_record(record):
     """Bind HDF5 columns to the evaluator without duplicating candidate tables."""
     from .unbinned_io import TermRecord
@@ -715,7 +722,7 @@ def from_record(record):
     cfg = record.config()
     data = dict(record.datasets)
     kind = cfg.pop("kind", "MassCF")
-    if kind != "MassCF":
+    if kind not in ("MassCF", "MaterialCF"):
         raise NotImplementedError(f"Unsupported unbinned likelihood {kind!r}")
     families = []
     for f in cfg.pop("families"):
@@ -726,6 +733,8 @@ def from_record(record):
                 item[comp] = data.pop(key)
         families.append(item)
     extras = {"norm": cf_window.from_card(cfg, families, data)}
+    if kind == "MaterialCF":
+        extras.update(cf_material.from_card(cfg, data, extras["norm"]))
     for key, fields in (("phik", ("phik_t", "phik_re", "phik_im")),
                         ("phik_grid", ("phik_grid_re", "phik_grid_im")),
                         ("jac", ("jac_indices", "jac_values", "jac_shape"))):
@@ -738,7 +747,8 @@ def from_record(record):
             extras[key] = data.pop(key)
     if data:
         raise ValueError(f"Unexpected unbinned datasets in {record.name}: {sorted(data)}")
-    term = MassCFTerm(
+    term_type = MaterialCFTerm if kind == "MaterialCF" else MassCFTerm
+    term = term_type(
         record.name, families=families, kernel=_make_kernel(cfg.pop("kernel", None)),
         background=_make_background(cfg.pop("background", None)),
         param_defaults=record.param_defaults, param_prior_sigmas=record.param_prior_sigmas,

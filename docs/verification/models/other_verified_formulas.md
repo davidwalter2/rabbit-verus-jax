@@ -2,7 +2,7 @@
 
 # Other Verified Formulas — `Rabbit (Profile Likelihood Fits)`
 
-> **124 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **127 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 
 **Symbols:** $\eta$: Rapidity evolution exponent · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
 
@@ -1401,3 +1401,35 @@ $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_cf_fluct_delta`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `cf_material_scale`
+*Positive material amount or hit variance multiplier in the exponential or linear parametrization.*
+
+$$
+f(\mathrm{offset}, \mathrm{exponential}) = \begin{cases} \exp\!\left(\operatorname{clip}\!\left(\mathrm{offset}, -500, 500\right)\right), & \mathrm{exponential} > 0 \\ 1 + \mathrm{offset}, & \text{otherwise} \end{cases}
+$$
+
+- **Edge-case / AD guards:** when $1 + \mathrm{offset} < 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_material_scale`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `cf_beam_xy`
+*Transverse beam covariance from fractional variance shifts and the correlation coordinate.*
+
+$$
+f(ex, ey, \eta, sx, sy) = \tanh\!\left(\eta\right) \cdot \sqrt{1 + ex} \cdot \sqrt{1 + ey} \cdot sx \cdot sy
+$$
+
+- **Edge-case / AD guards:** when $1 + ex \le 0$, returns $0$ (AD-safe); when $1 + ey \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 5 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_beam_xy`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `cf_beam_longitudinal`
+*Change in xz or yz beam covariance with a shifted tilt and a transverse cross term.*
+
+$$
+f(\mathrm{slope}, \mathrm{tilt}, \mathrm{other}_{\mathrm{slope}}, \mathrm{other}_{\mathrm{tilt}}, \mathrm{cross}, \mathrm{long}_{\mathrm{var}}, \mathrm{ref}_{\mathrm{var}}, \mathrm{var}) = \left(\mathrm{slope} + \mathrm{tilt}\right) \cdot \left(\mathrm{long}_{\mathrm{var}} - \mathrm{var}\right) - \left(\mathrm{other}_{\mathrm{slope}} + \mathrm{other}_{\mathrm{tilt}}\right) \cdot \mathrm{cross} - \mathrm{slope} \cdot \left(\mathrm{long}_{\mathrm{var}} - \mathrm{ref}_{\mathrm{var}}\right)
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 8 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_beam_longitudinal`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`

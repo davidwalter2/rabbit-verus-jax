@@ -203,6 +203,9 @@ pub const KID_CF_CONDITIONAL_DENSITY: usize = 192;
 pub const KID_CF_FLUCT_REAL: usize = 193;
 pub const KID_CF_FLUCT_IMAG: usize = 194;
 pub const KID_CF_FLUCT_DELTA: usize = 195;
+pub const KID_CF_MATERIAL_SCALE: usize = 196;
+pub const KID_CF_BEAM_XY: usize = 197;
+pub const KID_CF_BEAM_LONGITUDINAL: usize = 198;
 
 /// Verified inline helper emitting the NaN-free double-where positive root of
 /// `a * x^2 + bb * x + c = 0`.
@@ -5599,21 +5602,111 @@ pub fn build_cf_fluct_delta() -> (k: Kernel)
     b.finish(out, Rank::Any)
 }
 
+/// Positive material amount or hit variance multiplier in the exponential or linear parametrization.
+pub fn build_cf_material_scale() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 199,
+        k.name_id == KID_CF_MATERIAL_SCALE,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_CF_MATERIAL_SCALE, vec![Rank::Any, Rank::Any],
+    );
+    let offset = b.param(0);
+    let exponential = b.param(1);
+    let one = b.c(ConstVal::Int(1));
+    let zero = b.c(ConstVal::Int(0));
+    let raw = b.add(one, offset);
+    let positive = b.ge(raw, zero);
+    let linear = b.where_(positive, raw, zero);
+    let exp = b.clipped_exp(offset);
+    let use_exp = b.gt(exponential, zero);
+    let out = b.where_(use_exp, exp, linear);
+    b.finish(out, Rank::Any)
+}
+
+/// Transverse beam covariance from fractional variance shifts and the correlation coordinate.
+pub fn build_cf_beam_xy() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 199,
+        k.name_id == KID_CF_BEAM_XY,
+        k.n_params == 5,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_CF_BEAM_XY, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let ex = b.param(0);
+    let ey = b.param(1);
+    let eta = b.param(2);
+    let sx = b.param(3);
+    let sy = b.param(4);
+    let one = b.c(ConstVal::Int(1));
+    let x = b.add(one, ex);
+    let y = b.add(one, ey);
+    let rx = b.sqrt_safe(x);
+    let ry = b.sqrt_safe(y);
+    let corr = b.tanh(eta);
+    let t1 = b.mul(corr, rx);
+    let t2 = b.mul(t1, ry);
+    let t3 = b.mul(t2, sx);
+    let out = b.mul(t3, sy);
+    b.finish(out, Rank::Any)
+}
+
+/// Change in xz or yz beam covariance with a shifted tilt and a transverse cross term.
+pub fn build_cf_beam_longitudinal() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 199,
+        k.name_id == KID_CF_BEAM_LONGITUDINAL,
+        k.n_params == 8,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_CF_BEAM_LONGITUDINAL, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let slope = b.param(0);
+    let tilt = b.param(1);
+    let other_slope = b.param(2);
+    let other_tilt = b.param(3);
+    let cross = b.param(4);
+    let long_var = b.param(5);
+    let ref_var = b.param(6);
+    let var = b.param(7);
+    let u = b.add(slope, tilt);
+    let v = b.add(other_slope, other_tilt);
+    let delta = b.sub(long_var, var);
+    let delta0 = b.sub(long_var, ref_var);
+    let a = b.mul(u, delta);
+    let c = b.mul(v, cross);
+    let b0 = b.mul(slope, delta0);
+    let b1 = b.sub(a, c);
+    let out = b.sub(b1, b0);
+    b.finish(out, Rank::Any)
+}
+
 /// Verified helper pushing one verified kernel while preserving the `forall` invariant in O(1) Z3 work.
 fn push_verified(ks: &mut Vec<Kernel>, k: Kernel)
     requires
         spec_well_scoped_kernel(k),
         spec_ad_safe_kernel(k),
-        k.name_id < 196,
+        k.name_id < 199,
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 196
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 1,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 196
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
         },
 {
     ks.push(k);
@@ -5623,13 +5716,13 @@ fn push_group_core(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 196
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 196
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
         },
 {
     push_verified(ks, build_rabbit_half_mthetaalpha());
@@ -5665,13 +5758,13 @@ fn push_group_param_and_hess(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 196
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 196
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
         },
 {
     push_verified(ks, build_shared_mu_scale());
@@ -5707,13 +5800,13 @@ fn push_group_mcstat_bb_cons(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 196
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 32,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 196
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
         },
 {
     push_verified(ks, build_continuous_m_penalty());
@@ -5754,13 +5847,13 @@ fn push_group_param_and_dh_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 196
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 17,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 196
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
         },
 {
     push_verified(ks, build_gram_schmidt_center());
@@ -5786,13 +5879,13 @@ fn push_group_bb_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 196
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 21,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 196
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
         },
 {
     push_verified(ks, build_bb_gamma_full_log_param_x());
@@ -5822,13 +5915,13 @@ fn push_group_mcstat_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 196
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 11,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 196
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
         },
 {
     push_verified(ks, build_mcstat_jackknife_w_full());
@@ -5848,13 +5941,13 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 196
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
         },
     ensures
-        final(ks)@.len() == old(ks)@.len() + 61,
+        final(ks)@.len() == old(ks)@.len() + 64,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 196
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
         },
 {
     push_verified(ks, build_schur_face_release_curvature());
@@ -5918,15 +6011,18 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     push_verified(ks, build_cf_fluct_real());
     push_verified(ks, build_cf_fluct_imag());
     push_verified(ks, build_cf_fluct_delta());
+    push_verified(ks, build_cf_material_scale());
+    push_verified(ks, build_cf_beam_xy());
+    push_verified(ks, build_cf_beam_longitudinal());
 }
 
 /// Collect all Verus-verified Rabbit kernels in canonical order.
 pub fn build_all_verified_kernels() -> (ks: Vec<Kernel>)
     ensures
-        ks@.len() == 196,
+        ks@.len() == 199,
         forall|i: int| 0 <= i < ks@.len() ==> {
             let k = #[trigger] ks@[i];
-            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 196
+            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 199
         },
 {
     let mut ks: Vec<Kernel> = Vec::new();

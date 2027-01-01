@@ -9,7 +9,48 @@ import sys
 import numpy as np
 
 
+def detector_sample(cf, mode):
+    rng = np.random.default_rng(554)
+    n = 8
+    t = np.linspace(0., 12., 36)
+    sigma = rng.uniform(.48, .75, n)
+    ptr = np.array([0, 1, 3, 3, 3, 5, 6, 6, 6], np.int32)
+    ix = np.array([0, 0, 1, 0, 0, 1], np.int32)
+    real = (-rng.uniform(.008, .019, (6,1)) * t**2).astype(np.float32)
+    imag = rng.uniform(-.01, .01, (6,1)) * t
+    fix = -.015 * np.broadcast_to(t**2, (n, t.size))
+    v = rng.uniform(.01, .05, 6)
+    beam = dict(ref=np.tile([.04,.025,2.,.001,-.003], (n,1)),
+                q=rng.uniform(-.5,.5,(n,6)), v0=np.full(n, .1))
+    extra = {}
+    if mode == "detector_window":
+        window = {"class":np.arange(n)%3, "sigma":[.6,.7,.65],
+                  "hit_v":np.full((3,2), .025), "vg_other":np.ones(3),
+                  "beam3_q":beam["q"][:3], "beam3_ref":beam["ref"][:3],
+                  "beam3_v0":beam["v0"][:3], "group_families":[dict(
+                      name="material", re=real.reshape(3,2,-1), im=imag.reshape(3,2,-1),
+                      fix_re=fix[:3])]}
+        freq = np.linspace(0., 42., 801)
+        extra.update(norm=window, norm_window=(89.,93.), norm_tpoints=227,
+                     phik=(freq,np.exp(-.14*freq),np.zeros_like(freq)),
+                     amount_mode="linear", hit_mode="exp")
+    else:
+        extra.update(corr_form="fluctuation", a_res=rng.uniform(-.01, .02,n),
+                     jensen_s2=rng.uniform(0., 1.e-4, n), upsample=2)
+    term = cf.MaterialCFTerm(
+        "detector", sigma=sigma, mobs=rng.uniform(-.9, .9, n), tgrid=t, families=[],
+        m_ref=91., scale_param="scale", group_params=["a","b"], group_units=[1.,.5],
+        group_families=[dict(name="material", re=real, im=imag, fix_re=fix)],
+        grp_ptr=ptr, grp_id=ix, hit_params=["h","t"], hit_units=[.8,1.],
+        hit_share=(ptr, ix, v, np.ones(n)), chunk=3, beam3=beam,
+        beam3_params=["ex","ey","eta","tx","ty"], beam3_units=[.5,.2,1.,.003,.004],
+        **extra)
+    return term, np.array([.5, .1, -.25, .04, -.13, .03, .06, -.15, .01, .13])
+
+
 def sample(cf, mode):
+    if mode.startswith("detector"):
+        return detector_sample(cf, mode)
     rng = np.random.default_rng(122)
     n = 17
     t = np.linspace(0., 12., 69)
@@ -91,7 +132,7 @@ if __name__ == "__main__":
     fields = ("density", "nll", "gradient", "hessian")
     results = {}
     for mode in ("none", "grid", "shift", "exact", "window", "pull_window",
-                 "fluct", "fluct_v", "fluct_v_off"):
+                 "fluct", "fluct_v", "fluct_v_off", "detector", "detector_window"):
         for key, value in zip(fields, evaluate(backend, mode), strict=True):
             assert np.all(np.isfinite(value))
             results[f"{mode}_{key}"] = value

@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 196 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 199 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2360,6 +2360,45 @@ def cf_fluct_delta(delta, half_scale, variance, mass_factor):
     return _v6
 
 
+def cf_material_scale(offset, exponential):
+    _v2 = 1.0
+    _v3 = 0.0
+    _v4 = (_v2 + offset)
+    _v5 = (_v4 >= _v3)
+    _v6 = jnp.where(_v5, _v4, _v3)
+    _v7 = jnp.exp(jnp.clip(offset, -500.0, 500.0))
+    _v8 = (exponential > _v3)
+    _v9 = jnp.where(_v8, _v7, _v6)
+    return _v9
+
+
+def cf_beam_xy(ex, ey, eta, sx, sy):
+    _v5 = 1.0
+    _v6 = (_v5 + ex)
+    _v7 = (_v5 + ey)
+    _v8 = jnp.where(_v6 > 0.0, jnp.sqrt(jnp.where(_v6 > 0.0, _v6, 1.0)), 0.0)
+    _v9 = jnp.where(_v7 > 0.0, jnp.sqrt(jnp.where(_v7 > 0.0, _v7, 1.0)), 0.0)
+    _v10 = jnp.tanh(eta)
+    _v11 = (_v10 * _v8)
+    _v12 = (_v11 * _v9)
+    _v13 = (_v12 * sx)
+    _v14 = (_v13 * sy)
+    return _v14
+
+
+def cf_beam_longitudinal(slope, tilt, other_slope, other_tilt, cross, long_var, ref_var, var):
+    _v8 = (slope + tilt)
+    _v9 = (other_slope + other_tilt)
+    _v10 = (long_var - var)
+    _v11 = (long_var - ref_var)
+    _v12 = (_v8 * _v10)
+    _v13 = (_v9 * cross)
+    _v14 = (slope * _v11)
+    _v15 = (_v12 - _v13)
+    _v16 = (_v15 - _v14)
+    return _v16
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2557,4 +2596,7 @@ __all__ = [
     "cf_fluct_real",
     "cf_fluct_imag",
     "cf_fluct_delta",
+    "cf_material_scale",
+    "cf_beam_xy",
+    "cf_beam_longitudinal",
 ]

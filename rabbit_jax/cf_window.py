@@ -127,6 +127,8 @@ def integrate(term, values, window):
                 real = real + k * rows[family["re"]]
             if "im" in family:
                 imag = imag + k * rows[family["im"]]
+        if hasattr(term, "_window_material"):
+            real, imag = term._window_material(values, rows, mid, real, imag)
         kr, ki = term.kernel.log_cf(values, t)
         if kr is not None:
             real = real + kr
@@ -142,7 +144,7 @@ def integrate(term, values, window):
                                     rows.get("phire", 1.), rows.get("phiim", 0.))
         return jnp.sum(g, axis=-1) * (term._norm_dt / np.pi)
 
-    if len(arrays["sigma"]) * len(mid) <= _VECTOR_LIMIT:
+    if max(x.size for x in arrays.values()) <= _VECTOR_LIMIT and len(arrays["sigma"]) * len(mid) <= _VECTOR_LIMIT:
         return evaluate(arrays)
 
     @jax.checkpoint
