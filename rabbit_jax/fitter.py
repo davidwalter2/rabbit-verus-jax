@@ -3339,6 +3339,25 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             return hv_np
         return np.asarray(hv, dtype=np.float64)
 
+    def _stationarity_block(self, active: np.ndarray) -> Optional[np.ndarray]:
+        """Batch observed HVPs at the current point without computing a covariance."""
+        # External callbacks can support a single direction but not vmap.
+        if self.external_terms or self.unbinned_terms or self._regularizers:
+            return None
+        xv = jnp.asarray(self.x, dtype=self.dtype)
+        ordinary = self._mcstat_debias_suspended
+        if self._can_use_linearized_hvp():
+            cache = self._get_linearized_cache(self.x, use_kfold=not ordinary, meat=False)
+            _, _, hvp = self._get_linearized_hvp_kernels(use_kfold=not ordinary, meat=False)
+
+            def product(_x, directions, state, tensors):
+                return hvp(directions, state, tensors)
+
+            return self._assemble_hessian_chunked(
+                product, xv, (cache, self._model_tensors()), block=active)
+        kernel = self._jit_hessp_ordinary_chunk if ordinary else self._jit_hessp_chunk
+        return self._assemble_hessian_chunked(kernel, xv, self._current_args(), block=active)
+
     def loss_val_grad_hessp(self, p: Any, x: Optional[Any] = None) -> tuple[float, np.ndarray, np.ndarray]:
         xv = jnp.asarray(self.x if x is None else x, dtype=self.dtype)
         p_np = np.asarray(p, dtype=np.float64).ravel().copy()

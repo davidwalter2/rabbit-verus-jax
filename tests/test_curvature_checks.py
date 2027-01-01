@@ -107,7 +107,7 @@ def test_matrix_free_stationarity(monkeypatch, caplog):
     from rabbit_jax.saturated_projection import _stationary
 
     # One more floating parameter than the budget for the spectral check.
-    n = 513
+    n = 1025
     weights = np.geomspace(1., 1.e3, n)
     mask = np.zeros(n + 1, dtype=bool)
     mask[0] = True
@@ -176,7 +176,7 @@ def test_precision_limited_conditional_refit(monkeypatch):
         fit.profiled_nll_at_poi("sig", 0.)
 
 
-@pytest.mark.parametrize("n", [64, 124, 512])
+@pytest.mark.parametrize("n", [64, 124, 512, 513, 604, 1024])
 def test_stationarity_for_mixed_curvature_scales(n):
     from types import SimpleNamespace
     from rabbit_jax.saturated_projection import _stationary
@@ -225,3 +225,97 @@ def test_stationarity_checks_flat_and_invalid_hvp_directions():
     for bad in (-1., np.nan, np.inf):
         weights[1] = bad
         assert not _stationary(fit, None)
+
+
+def test_stationarity_no_floating_parameters():
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    fit = SimpleNamespace(npar=2, frozen_mask=np.ones(2, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., np.full(2, np.nan)))
+    assert _stationary(fit, None)
+    assert _stationary(fit, np.empty((0, 0)))
+    fit.minimizer_result.fun = np.nan
+    assert not _stationary(fit, None)
+
+
+@pytest.mark.parametrize("folds, direct", [(2, True), (2, False), (4, True)])
+def test_stationarity_block_in_fit_coordinates(folds, direct):
+    data = _card(folds)
+    options = _default_options(mcStatDebias="kfold", noDirectHessian=not direct)
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), options)
+    fit.set_nobs(data.data_obs)
+    fit.x[:] = [.91, .3]
+    assert fit._can_use_linearized_hvp() == (folds == 2 and direct)
+
+    def check():
+        active = np.flatnonzero(~fit.frozen_mask)
+        reference = np.column_stack([fit.loss_hessp(np.eye(fit.npar)[i])[active]
+                                     for i in active])
+        np.testing.assert_allclose(fit._stationarity_block(active), reference,
+                                   rtol=1.e-11, atol=1.e-11)
+
+    check()
+    with fit._ordinary_likelihood():
+        check()
+    with fit._profile_state("sig"):
+        check()
+    fit.x[1] += .22
+    check()
+
+
+def test_stationarity_blocks_exclude_frozen_and_preserve_state(monkeypatch):
+    from types import SimpleNamespace
+    from rabbit.inputdata import FitInputData
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 513
+    rng = np.random.default_rng(478)
+    b = np.full(111, 1.e6)
+    slopes = rng.normal(size=(len(b), n)) * np.geomspace(1.e-4, .05, n)
+    data = FitInputData.from_arrays(
+        procs=["sig", "bkg"], signals=["sig"], systs=[f"w{i:03d}" for i in range(n)],
+        data_obs=b, norm=np.column_stack([.05*b, b]),
+        logk=np.stack([np.zeros_like(slopes), slopes], axis=1),
+        sumw2=np.zeros((len(b), 2)))
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), _default_options(noBinByBinStat=True))
+    fit.set_nobs(b)
+    with fit._profile_state("sig"):
+        fit.x[:] = 0.
+        fit.minimizer_result = SimpleNamespace(fun=1.)
+        old_x, old_cov = fit.x.copy(), fit.cov.copy()
+        active = np.arange(1, n+1)
+        expected = np.eye(n) + slopes.T @ (b[:, None]*slopes)
+        np.testing.assert_allclose(fit._stationarity_block(active), expected, rtol=1.e-10, atol=1.e-8)
+        monkeypatch.setattr(fit, "loss_hessp", lambda *a: pytest.fail("scalar HVP"))
+        monkeypatch.setattr(fit, "compute_postfit_covariances", lambda *a: pytest.fail("postfit"))
+        assert _stationary(fit, None)
+        np.testing.assert_array_equal(fit.x, old_x)
+        np.testing.assert_array_equal(fit.cov, old_cov)
+        fit.x[1] = .1
+        assert not _stationary(fit, None)
+
+def test_stationarity_block_retries_and_callback_fallback(monkeypatch):
+    data = _card(2)
+    fit = JaxFitter(data, Mu(data), _default_options(noDirectHessian=True))
+    fit.set_nobs(data.data_obs)
+    active = np.array([1, 0])
+    block = fit._stationarity_block(active)
+    original = fit._jit_hessp_chunk
+    batches = []
+
+    def limited(x, p, *args):
+        batches.append(len(p))
+        if len(p) > 1:
+            raise RuntimeError("RESOURCE_EXHAUSTED")
+        return original(x, p, *args)
+
+    monkeypatch.setattr(fit, "_jit_hessp_chunk", limited)
+    monkeypatch.setattr(fit, "_choose_hvp_chunk_size", lambda *a, **kw: 2)
+    np.testing.assert_allclose(fit._stationarity_block(active), block, rtol=1.e-12)
+    assert batches == [2, 1, 1]
+    for field in ("external_terms", "unbinned_terms", "_regularizers"):
+        with monkeypatch.context() as m:
+            m.setattr(fit, field, [object()])
+            assert fit._stationarity_block(active) is None

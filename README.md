@@ -237,10 +237,12 @@ iteration limit. Unconstrained asymmetric impact refits under
 stop. A failed refit still gives a warning and a NaN shift.
 
 For a precision stop without optimizer curvature, including a conditional
-significance fit, the check uses one Hessian-vector product per floating
-parameter up to 512 parameters. It examines the eigenvalues and gradient
-in this temporary block (at most 2 MiB) without computing a covariance.
-Larger models use at most 512 conjugate-gradient iterations and a residual
+significance fit, the check evaluates the observed curvature for up to
+1,024 floating parameters. From 256 parameters it batches the
+Hessian-vector products where the model supports it. The temporary block occupies
+at most 8 MiB, plus work space for the products and eigensolver. This
+check does not compute a covariance. Above 1,024 floating parameters it
+uses at most 512 conjugate-gradient iterations and a residual
 check. If the iterative solve is inconclusive and a dense Hessian fits
 in memory, retry with `--minimizerMethod trust-exact` and omit
 `--precondition`. On a GPU, also set `RABBIT_SCIPY_TRUST_EXACT=1` in the

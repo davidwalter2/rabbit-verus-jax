@@ -192,20 +192,28 @@ def _stationary(fit, block, spectral=None):
     gradient = fit.loss_val_grad()[1][active]
     if not np.isfinite(gradient).all():
         return False
+    if not active.size:
+        return True
     if block is None:
         block = getattr(result, "hess", None)
-    # Ill-conditioned problems can take more CG iterations than there
-    # are parameters, even near a good minimum. If the existing product
-    # budget covers every active column, use the rank-aware check below.
-    # This transient block occupies at most 2 MiB and excludes frozen rows.
+    # A complete floating block tests flat and negative directions missed
+    # by CG. Bound it to 8 MiB (1024 doubles per dimension), independently
+    # of the number of frozen parameters. The solver above that limit keeps
+    # its existing matrix-free budget.
     budget = 512
-    if block is None and 0 < len(active) <= budget:
-        block = np.empty((len(active), len(active)))
-        direction = np.zeros(fit.npar)
-        for j, idx in enumerate(active):
-            direction[idx] = 1.
-            block[:, j] = fit.loss_hessp(direction)[active]
-            direction[idx] = 0.
+    if block is None and active.size <= 1024:
+        assemble = getattr(fit, "_stationarity_block", None)
+        # Reuse the compiled single product on small fits. Compiling a
+        # new batched function can take longer than the whole check.
+        if assemble is not None and active.size >= 256:
+            block = assemble(active)
+        if block is None:
+            block = np.empty((active.size, active.size))
+            direction = np.zeros(fit.npar)
+            for j, idx in enumerate(active):
+                direction[idx] = 1.
+                block[:, j] = fit.loss_hessp(direction)[active]
+                direction[idx] = 0.
     if block is None:
         from scipy.sparse.linalg import LinearOperator, cg
 
@@ -226,7 +234,9 @@ def _stationary(fit, block, spectral=None):
             if failed:
                 logger.warning("Matrix-free stationarity check failed (CG status %s). "
                                "If a dense Hessian fits in memory, try SciPy without preconditioning "
-                               "(RABBIT_SCIPY_TRUST_EXACT=1 and --minimizerMethod trust-exact).",
+                               "(RABBIT_SCIPY_TRUST_EXACT=1 and --minimizerMethod trust-exact). "
+                               "If already using that configuration, inspect the optimizer stop "
+                               "and parameter scales before retrying.",
                                failed)
                 return False
             if not np.isfinite(step).all():
