@@ -1095,6 +1095,16 @@ def _run_single_jax_dataset(
             profile=not bool(args.noPostfitProfileBB),
         )
 
+    if args.covMode is None:
+        # A saved Fisher matrix already gives the inverse curvature needed
+        # for an ordinary response. Sandwich fits still need explicit options.
+        saved = fitter._external_cov_options
+        if (fitter.external_cov_loaded and saved.get("covMode") == "fisher"
+                and saved.get("mcStatDebias", "none") == "none"):
+            logger.info("Using the saved Fisher covariance for --noFit")
+            fitter.covMode = fitter._covMode_requested = "fisher"
+        args.covMode = fitter._covMode_requested
+
     # Build Verus-verified fit dispatch plan (enforces zero silent fallbacks across
     # --covMode, --mcStatDebias, --externalPostfit/--snapshot + --noFit, --globalImpacts).
     dispatch_req = _vd.FitDispatchRequest(
@@ -1617,7 +1627,12 @@ def _configure_logging(verbose: int) -> None:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = make_parser()
-    args = parser.parse_args(argv)
+    # Keep an omitted mode distinct from explicit --covMode observed until
+    # an ordinary saved covariance has been read. Fresh fits keep the default.
+    args = parser.parse_args(argv, namespace=argparse.Namespace(covMode=None))
+    if args.covMode is None and not (args.noFit and args.externalPostfit
+                                     and not args.prefitOnly and args.mcStatDebias == "none"):
+        args.covMode = parser.get_default("covMode")
     _validate_supported_options(args, parser)
     if any(t < -1 for t in args.toys):
         parser.error("-t expects -1 for Asimov, 0 for observations or a positive toy count.")

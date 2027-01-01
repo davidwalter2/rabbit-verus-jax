@@ -1598,3 +1598,38 @@ def test_saved_point_covariance_requires_same_freeze(tmp_path, from_frozen, rout
             assert np.isfinite(result["mappings"]["Project ch0 a"]["chi2"])
             variances = result["parms"].get().variances()
             assert (variances[names.index("tilt")] == 0.) == frozen
+
+
+def test_inherit_fisher_only_for_ordinary_saved_fit(tmp_path):
+    """Omitted covariance mode may reuse inverse curvature without a new fit."""
+    import h5py
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    card = _external_term_card(tmp_path)
+
+    def run(label, *opts):
+        dest = tmp_path / label
+        assert cli.main([card, "-t", "0", "-o", str(dest), "--unblind", ".*", "--noBinByBinStat",
+                         "--allowNegativeParam", "--globalImpacts", "--saveHists",
+                         "-m", "Project", "ch0", "a", *opts]) == 0
+        with h5py.File(dest / "fitresults.hdf5") as f:
+            result, meta = io_tools.get_fitresult(f, meta=True)
+            assert result["covstatus"] == 3
+            mode = io_tools.saved_covariance_options(meta)["covMode"]
+            assert mode == meta["args"]["covMode"]
+            return mode, result["mappings"]["Project ch0 a"]["chi2"], result["cov"].get().values().copy()
+
+    mode, chi2, matrix = run("source", "--covMode", "fisher")
+    assert mode == "fisher" and chi2 > 0.
+    source = ["--externalPostfit", str(tmp_path / "source" / "fitresults.hdf5")]
+    for label, request in (("implicit", []), ("explicit", ["--covMode=fisher"])):
+        mode, test, covariance = run(label, "--noFit", *source, *request)
+        assert mode == "fisher" and test == pytest.approx(chi2, rel=1.e-10)
+        np.testing.assert_array_equal(covariance, matrix)
+    for incompatible in ("observed", "sandwich"):
+        with pytest.raises(ValueError, match="--covMode fisher"):
+            run(incompatible, "--noFit", *source, "--covMode", incompatible)
+    # A fit started from a saved result still uses the ordinary CLI default.
+    assert run("refit", *source)[0] == "observed"
