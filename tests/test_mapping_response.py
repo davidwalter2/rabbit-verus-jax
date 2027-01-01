@@ -1140,3 +1140,25 @@ def test_saved_freeze_metadata(tmp_path, layout):
             run(False, load + [flag, "sig"])
     refitted, out = run(False, ["--externalPostfit", str(path)])
     assert refitted._external_frozen_mask is None and out["cov"][1, 1] > 0.
+
+
+def test_no_global_impact_targets(monkeypatch):
+    """An empty result does not need a fitted or recovered curvature."""
+    from rabbit_jax.param_models import Ones
+    from tests.test_loo_parity import _card
+
+    card = _card(4)
+    fit = JaxFitter(card, Ones(card), _default_options(covMode="sandwich"))
+    assert fit.npoi == 0 and fit.npar > 0
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Recovered curvature with no POI or NOI")
+
+    monkeypatch.setattr(fit, "_global_impact_response", unexpected)
+    for compute, groups in [
+        (fit.global_impacts_parms, fit.global_impact_group_labels),
+        (fit.gaussian_global_impacts_parms, fit.gaussian_global_impact_group_labels),
+    ]:
+        matrix, grouped = compute()
+        assert matrix.shape == (0, fit.npar)
+        assert grouped.shape == (0, len(groups()))

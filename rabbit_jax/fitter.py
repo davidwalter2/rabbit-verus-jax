@@ -4441,7 +4441,6 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
           - `impacts_x0`: shape `(n_targets, npar)` over all parameters (unconstrained entries = 0).
           - `impacts_grouped`: shape `(n_targets, len(global_impact_group_labels(...)))`.
         """
-        cov_use = self._global_impact_response(cov, gaussian=False)
         noi_global = [self.nparams + int(i) for i in getattr(self.indata, "noiidxs", [])]
         targets = list(range(self.npoi)) + noi_global
         n_t = len(targets)
@@ -4454,6 +4453,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 np.zeros((0, len(group_labels)), dtype=np.float64),
             )
 
+        cov_use = self._global_impact_response(cov, gaussian=False)
         x_j = jnp.asarray(self.x, dtype=self.dtype)
         nobs_j, lognobs_j, varnobs_j, _, beta0_j, mt = self._current_args()
 
