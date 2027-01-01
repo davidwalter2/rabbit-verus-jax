@@ -356,10 +356,10 @@ def test_priority1_all_unimplemented_options_fail_closed(capsys: pytest.CaptureF
     assert {
         "asymImpacts", "asymImpactsExclude", "asymImpactsHess", "asymImpactsInclude",
         "asymImpactsTol", "contourLevels",
-        "contourScan", "contourScan2D", "devices", "diagnostics",
+        "contourScan", "contourScan2D", "diagnostics",
         "globalImpactsDisableJVP", "globalImpactsEager", "hvpMethod", "minimizerFtol",
         "minimizerInitialBarrier", "minimizerInitialBarrierTol",
-        "minimizerInitialTrRadius", "minimizerWarmStart", "nDevices",
+        "minimizerInitialTrRadius", "minimizerWarmStart",
         "nonProfiledImpacts", "scan2D", "scanRangeUsePrefit",
         "scanSaveDetail", "toysDataMode", "toysDataRandomize",
     } <= set(rf.UNIMPLEMENTED_OPTIONS)
@@ -378,7 +378,7 @@ def test_priority1_all_unimplemented_options_fail_closed(capsys: pytest.CaptureF
     [
         ["--asymImpacts"],
         ["--contourScan", "sig"],
-        ["--nDevices", "2"],
+        ["--scan2D", "sig", "nuis"],
     ],
 )
 def test_priority1_cli_subprocess_fail_closed(

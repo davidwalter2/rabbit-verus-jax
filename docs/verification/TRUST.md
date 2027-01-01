@@ -16,6 +16,7 @@
 | Boundary | What Can Go Wrong | How It Is Checked | Files |
 | :--- | :--- | :--- | :---: |
 | **Model Dispatch, FP Execution & AD** | Wrong model selected, floating-point rounding/TF32 loss, or NaN gradients | `verikon check` (`run` FP64 parity, Taylor `R1`/`R2`, Hessian symmetry, and AD-NaN corner fuzzing) | 10 |
+| **Mutable State, Sharding & Memory** | Partially updated cache/GPU tables on error, silent copies, or thread work blowup | `verikon run` (injected faults + XLA `memory_analysis`) + `verikon bench --mode structural` | 1 |
 | **Cache, I/O & Serialization** | Binary ABI drift, stale cache reuse, or malformed HDF5/TFLite output | `boundary_guard.py` (C++17 ABI & sentinels) + round-trip / schema tests | 17 |
 | **FFI & Native Library Bridge** | C-ABI signature mismatch, missing shared library, or unhandled error code | Fail-closed `MissingArtifactError` / error-code tests + `boundary_guard.py` | 4 |
 | **CLI, Diagnostics & Wrappers** | Wrong CLI default, mislabeled plot/table output, or broken packaging | Unit tests, CLI regression tests, and PR review | 124 |
@@ -38,6 +39,9 @@
 - `rabbit_jax/fitter.py`
 - `rabbit_jax/param_models.py`
 - `tools/verikon/native_bridge.py`
+
+### Mutable State, Sharding & Memory
+- `rabbit_jax/response_shards.py`
 
 ### Cache, I/O & Serialization
 - `bin/rabbit_text2hdf5.py`

@@ -110,7 +110,6 @@ UNIMPLEMENTED_OPTIONS = {
     "contourLevels": "likelihood contour scans (--contourLevels) are not yet implemented in rabbit_fit.py",
     "contourScan": "1D likelihood contour scans (--contourScan) are not yet implemented in rabbit_fit.py",
     "contourScan2D": "2D likelihood contour scans (--contourScan2D) are not yet implemented in rabbit_fit.py",
-    "devices": "multi-device selection (--devices) is not yet implemented in rabbit_fit.py",
     "diagnostics": "minimizer/beta diagnostics (--diagnostics) are not yet implemented in rabbit_fit.py",
     "globalImpactsDisableJVP": "disabling JVP global impacts (--globalImpactsDisableJVP) is not yet implemented in rabbit_fit.py",
     "globalImpactsEager": "eager global impacts mode (--globalImpactsEager) is not yet implemented in rabbit_fit.py",
@@ -120,7 +119,6 @@ UNIMPLEMENTED_OPTIONS = {
     "minimizerInitialBarrierTol": "trust-constr initial barrier tol (--minimizerInitialBarrierTol) is not yet implemented in rabbit_fit.py",
     "minimizerInitialTrRadius": "trust-region initial radius (--minimizerInitialTrRadius) is not yet implemented in rabbit_fit.py",
     "minimizerWarmStart": "minimizer warm-start mode (--minimizerWarmStart) is not yet implemented in rabbit_fit.py",
-    "nDevices": "multi-device sharding (--nDevices != 1) is not yet implemented in rabbit_fit.py",
     "nonProfiledImpacts": "non-profiled impacts (--nonProfiledImpacts) are not yet implemented in rabbit_fit.py",
     "scan2D": "2D likelihood scans (--scan2D) are not yet implemented in rabbit_fit.py",
     "scanRangeUsePrefit": "prefit scan range (--scanRangeUsePrefit) is not yet implemented in rabbit_fit.py",
@@ -1296,7 +1294,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         parser.error("Adjusted MC-stat profiles require curvature. Remove --noHessian "
                      "when requesting --scan or --significance.")
     _configure_logging(int(args.verbose))
+    from rabbit_jax.response_shards import placement
+    try:
+        context = placement(args)
+    except ValueError as exc:
+        parser.error(str(exc))
+    with context:
+        return _run(args, parser, argv)
 
+
+def _run(args, parser, argv):
     t0 = time.perf_counter()
     out_file = _resolve_outpath(args.outpath, args.outname, args.postfix)
     if args.snapshotFile is None and float(getattr(args, "snapshotInterval", 0.0) or 0.0) > 0.0:
@@ -1454,6 +1461,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ]
     meta = {
         "engine": "rabbit_verus_jax",
+        "response_devices": fitter.execution_config["response_devices"],
         "meta_info": riotools.make_meta_info_dict(args=args, argv=argv, repo_root=_REPO_ROOT),
         "meta_info_input": dict(getattr(indata, "metadata", {}) or {}),
         "pois": poi_names,

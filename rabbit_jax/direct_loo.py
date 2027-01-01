@@ -19,6 +19,7 @@ from . import _verified_kernels as vk
 from . import bin_dgemm as bd
 from . import loo
 from . import packed_hessian as packing
+from . import response_shards as shards
 from .direct_hessian import gauss_newton_surrogate
 
 logger = logging.getLogger(__name__)
@@ -160,14 +161,26 @@ def _factory(fit, mode, split, table, cb):
     k = fit._n_folds
     ns = fit.nsyst
     nlin = 0 if table is None else len(table[1])
-    obs, ip, spec = bd.make_bin_chunk_materializer(fit, is_folds=False, cb=cb)
-    ptr = _pointers(ip, spec, cb, n, p, 1)
-    ptr_f = None
-    if split:
-        fold, ifold, fspec = bd.make_bin_chunk_materializer(fit, is_folds=True, cb=cb)
-        ptr_f = _pointers(ifold, fspec, cb, n, p, k)
+    mesh = fit._response_mesh
+    if mesh is not None:
+        n = fit._logk_hybrid_spec.local.nbins
+        obs, ptr = shards.materializer(fit._logk_hybrid_spec, cb)
+        ptr_f = None
+        if split:
+            fold, ptr_f = shards.materializer(fit._logk_folds_hybrid_spec, cb)
+    else:
+        obs, ip, spec = bd.make_bin_chunk_materializer(fit, is_folds=False, cb=cb)
+        ptr = _pointers(ip, spec, cb, n, p, 1)
+        ptr_f = None
+        if split:
+            fold, ifold, fspec = bd.make_bin_chunk_materializer(fit, is_folds=True, cb=cb)
+            ptr_f = _pointers(ifold, fspec, cb, n, p, k)
 
     def project(weights, d1, correction, l0, lf, pidx, coeff, pointers, pointers_f, prior, plan):
+        if mesh is not None:
+            l0, lf, pointers, pointers_f = shards.squeeze((l0, lf, pointers, pointers_f))
+            weights, pidx, coeff = shards.local_factors(mesh, n, weights, pidx, coeff)
+
         def materialize(i):
             start = jnp.int32(i * cb)
             count = jnp.minimum(n - start, jnp.int32(cb))
@@ -210,11 +223,15 @@ def _factory(fit, mode, split, table, cb):
                 0, (n + cb - 1) // cb, step,
                 jnp.zeros((ns + nlin, ns + nlin), dtype=weights.dtype)
             )
+        if mesh is not None:
+            h = jax.lax.psum(h, shards.BINS)
         if mode != "split":
             h = vk.direct_hessian_add_diag_prior(h, prior.at[nlin:].add(correction))
         return h
 
     wrap = jax.jit if getattr(fit.options, "jitCompile", True) else (lambda fn: fn)
+    if mesh is not None:
+        project = shards.project_on_mesh(mesh, project)
     return wrap(project), ptr, ptr_f
 
 
@@ -317,7 +334,7 @@ def assemble(fit, x, mode, *, return_jax=False):
     # fits and two-replica cards without a parameter-only regularizer.
     if not fit.use_direct_hessian:
         return None
-    usual = (mode == "gn" or fit.systematic_type == "normal" or fit._regularizers
+    usual = (fit._response_mesh is not None or mode == "gn" or fit.systematic_type == "normal" or fit._regularizers
              or (fit._use_loo and fit._n_folds > 2))
     if not usual and not _packable(fit, mode):
         return None
@@ -355,6 +372,8 @@ def assemble(fit, x, mode, *, return_jax=False):
         return None
     cb = vd.choose_fold_chunk_size_safe(fit.nbins, max(8, dim * columns * 8 * 4),
                                         _CHUNK_BYTES, 2048)
+    if fit._response_mesh is not None:
+        cb = min(cb, fit._logk_hybrid_spec.local.nbins)
     cb = min(cb, fit._direct_loo_windows.get(mode, cb))
     if not cb:
         return None

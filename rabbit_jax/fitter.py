@@ -41,6 +41,7 @@ from . import loo as _loo
 from . import sparse_loo as _sparse_loo
 from . import direct_loo as _direct_loo
 from . import packed_hessian as _packed_hessian
+from . import response_shards as _shards
 from .direct_hessian import can_use_gauss_newton, gauss_newton_surrogate
 from . import bin_dgemm as _bd
 from .bbstat import JaxBinByBinStat, saturated_offset
@@ -501,7 +502,25 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 )
                 self._logk_k_dim = k_dim
 
-        # K-fold debiasing tensors (host-CPU chunked setup, single GPU upload!)
+        self._response_mesh = _shards.make_mesh(
+            self.options, sparse=self.sparse or self._logk_is_sparse,
+            nbins=self.nbins, response=self._has_logk)
+        if self._response_mesh is not None and self.hessian_packing != "off":
+            logger.warning("Multi-device fits use sharded Hessian products without support packing")
+        self._tail_plan = self._tail_buffers = None
+
+        def pack_response(array, nf, n, width, *, force=False):
+            if self._response_mesh is not None:
+                return _shards.distribute(
+                    self._response_mesh, array, n_folds=nf, nbins=n,
+                    nproc=self.nproc, k_dim=width, dense=self._disable_hybrid_logk)
+            if self._disable_hybrid_logk:
+                return None
+            return build_hybrid_logk_from_host(
+                array, n_folds=nf, nbins=n, nproc=self.nproc, k_dim=width,
+                force=self._force_hybrid_logk or force)
+
+        # K-fold debiasing tensors, packed before upload
         self._norm_folds_j: Optional[jax.Array] = None
         self._sumw2_folds_j: Optional[jax.Array] = None
         self._logk_folds_obs_2d_j: Optional[jax.Array] = None
@@ -617,18 +636,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 k_dim_f = int(self._logk_k_dim) if self._logk_k_dim > 0 else int(
                     lk_f_obs.size // max(1, self._n_folds * self.nbins * self.nproc)
                 )
-                hyb_f = (
-                    None
-                    if self._disable_hybrid_logk
-                    else build_hybrid_logk_from_host(
-                        lk_f_obs,
-                        n_folds=self._n_folds,
-                        nbins=self.nbins,
-                        nproc=self.nproc,
-                        k_dim=k_dim_f,
-                        force=self._force_hybrid_logk,
-                    )
-                )
+                hyb_f = pack_response(lk_f_obs, self._n_folds, self.nbins, k_dim_f)
                 if hyb_f is not None:
                     self._logk_folds_hybrid_j, self._logk_folds_hybrid_spec, self._logk_folds_indptr_h = hyb_f
                     self._logk_folds_j = self._logk_folds_hybrid_j
@@ -644,39 +652,25 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         if self._has_logk and not self._logk_is_sparse and lk_host_raw is not None:
             k_dim = self._logk_k_dim
             lk_obs_view = lk_host_raw[: self.nbins]
-            if (self.hessian_packing != "off" and self.use_direct_hessian
+            if (self.hessian_packing != "off" and self._response_mesh is None
+                    and self.use_direct_hessian
                     and self.symmetric_tensor and self.systematic_type == "log_normal"
                     and _packed_hessian.large_enough(self.nbins, self.nsyst)):
                 self._packing_support = _packed_hessian.scan(
                     lk_obs_view.reshape(self.nbins, self.nproc, self.nsyst),
                     self.hessian_packing, getattr(indata, "channel_info", {}) or {},
                 )
-            hyb_obs = (
-                None
-                if self._disable_hybrid_logk
-                else build_hybrid_logk_from_host(
-                    lk_obs_view,
-                    n_folds=1,
-                    nbins=self.nbins,
-                    nproc=self.nproc,
-                    k_dim=k_dim,
-                    force=self._force_hybrid_logk,
-                )
-            )
+            hyb_obs = pack_response(lk_obs_view, 1, self.nbins, k_dim)
             if hyb_obs is not None:
                 self._logk_obs_hybrid_j, self._logk_hybrid_spec, self._logk_obs_indptr_h = hyb_obs
-                if self.nbins == self.nbinsfull:
+                if self._response_mesh is not None and self.nbins < self.nbinsfull:
+                    self._tail_buffers, self._tail_plan, _ = pack_response(
+                        lk_host_raw[self.nbins:], 1, self.nbinsfull - self.nbins, k_dim)
+                if self.nbins == self.nbinsfull or self._response_mesh is not None:
                     self._logk_full_hybrid_j = self._logk_obs_hybrid_j
                     self._logk_full_hybrid_spec = self._logk_hybrid_spec
                 else:
-                    hyb_full = build_hybrid_logk_from_host(
-                        lk_host_raw,
-                        n_folds=1,
-                        nbins=self.nbinsfull,
-                        nproc=self.nproc,
-                        k_dim=k_dim,
-                        force=True,
-                    )
+                    hyb_full = pack_response(lk_host_raw, 1, self.nbinsfull, k_dim, force=True)
                     assert hyb_full is not None
                     self._logk_full_hybrid_j, self._logk_full_hybrid_spec, _ = hyb_full
             else:
@@ -1127,6 +1121,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self._mcstat_asimov_g0_j,
             jnp.asarray(self._tau, dtype=self.dtype),
         )
+        if self._tail_plan is not None:
+            mt = (*mt, self._tail_buffers)
         self._cached_mt = mt
         return mt
 
@@ -1212,9 +1208,11 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         spec = self._logk_full_hybrid_spec if full else self._logk_hybrid_spec
         if spec is not None:
-            lk_buf = self._logk_full_hybrid_j if full else logk_obs_2d_j
+            lk_buf = self._logk_full_hybrid_j if full and self._response_mesh is None else logk_obs_2d_j
             assert lk_buf is not None
             delta = hybrid_logk_matvec(lk_buf, spec, mta)
+            if full and self._tail_plan is not None:
+                delta = jnp.concatenate([delta, self._tail_plan.forward(mt[10], mta)])
             if self.systematic_type == "normal":
                 return _vk.mcstat_fold_yield_normal(norm_dense_j[:nb], rnorm, delta, self._additive_scale[:nb])
             return norm_dense_j[:nb] * jnp.exp(jnp.clip(delta, -500.0, 500.0)) * rnorm
@@ -2786,7 +2784,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
     # Implementation lives in `rabbit_jax/bin_dgemm.py`; thin delegates preserve API compatibility.
 
     def _can_use_bin_dgemm(self, *, use_kfold: bool = True, meat: bool = False) -> bool:
-        return _bd.can_use_bin_dgemm(self, use_kfold=use_kfold, meat=meat)
+        return self._response_mesh is None and _bd.can_use_bin_dgemm(
+            self, use_kfold=use_kfold, meat=meat)
 
     def _make_bin_chunk_materializer(
         self, *, is_folds: bool, cb: int
@@ -2908,10 +2907,11 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
     @property
     def execution_config(self) -> dict[str, Any]:
         """Frozen audit snapshot of effective backend, precision, and Verus-guard settings."""
-        devs = list(jax.local_devices())
-        dev0 = devs[0] if devs else None
+        devs = _shards.devices(self.options)
+        dev0 = devs[0]
         return {
             "framework": "rabbit",
+            "response_devices": [str(d) for d in devs],
             "sparse": bool(getattr(self.indata, "sparse", False)),
             "bb_mode": str(getattr(self.options, "binByBinStatMode", "lite")),
             "bb_type": str(getattr(self.options, "binByBinStatType", "automatic")),

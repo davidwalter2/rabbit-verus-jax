@@ -199,6 +199,8 @@ def hybrid_logk_matvec(
 
     Composes transparently with `jax.jit`, `jax.grad`, `jax.jvp`, and `jax.vmap`.
     """
+    if hasattr(spec, "forward"):
+        return spec.forward(arrays, mta)
     dense_blocks, dense_idxs, s_data, s_indices, s_indptr = arrays[:5]
 
     # Process-major [nproc * n_rows, k_dim] -> [n_rows, nproc].
@@ -249,6 +251,8 @@ def hybrid_logk_rmatvec(
     Uses per-process dense transposes and the same bounded windows as
     the forward product for large sparse residuals.
     """
+    if hasattr(spec, "transpose"):
+        return spec.transpose(arrays, u_z)
     dense_blocks, dense_idxs, s_data, s_indices, s_indptr = arrays[:5]
     u_2d = u_z.reshape((spec.n_rows, spec.nproc))
 
@@ -294,6 +298,7 @@ def materialize_hybrid_bin_chunk(
     *,
     cb: int,
     caps_per_proc: tuple[int, ...],
+    interleaved: bool = False,
 ) -> jax.Array:
     """Materialize a `(cb, nproc, k_dim)` dense bin chunk from `HybridLogk` on GPU.
 
@@ -348,6 +353,8 @@ def materialize_hybrid_bin_chunk(
                 vals = s_data[g_idx]
                 cols = s_indices[g_idx]
                 rows = s_local_rows[g_idx] - r0
+            if interleaved:
+                rows = (rows + r0) // spec.nproc - r0
 
             valid = (jnp.arange(cap, dtype=jnp.int32) < cnt) & (rows >= 0) & (rows < rc)
             vals_m = jnp.where(valid, vals, 0.0)
