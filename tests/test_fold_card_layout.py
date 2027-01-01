@@ -280,7 +280,7 @@ def test_shared_fold_estimator_roundtrip(tmp_path):
                      "--noFit", "--scan", "sig", "--scanPoints", "1"]) == 0
 
 
-@pytest.mark.parametrize("kind", ["old_jax", "stock", "copy", "tagged", "two", "known", "ordinary"])
+@pytest.mark.parametrize("kind", ["old_jax", "stock", "copy", "stock_copy", "tagged", "two", "known", "ordinary"])
 def test_warn_on_unknown_saved_estimator(tmp_path, kind):
     from rabbit import io_tools
     import logging
@@ -298,13 +298,14 @@ def test_warn_on_unknown_saved_estimator(tmp_path, kind):
     result = dict(param_names=list(fit.parms), params=fit.x, variances=np.ones(n),
                   prefit_params=fit.x, prefit_variances=np.ones(n), nllvalreduced=0.,
                   edmval=0., status=0, covstatus=3, cov=np.eye(n))
-    opts = {"mcStatDebias": "kfold", "noFit": str(kind == "copy")}
+    copied = kind in ("copy", "stock_copy")
+    opts = {"mcStatDebias": "kfold", "noFit": str(copied)}
     meta = {"engine": "rabbit_verus_jax", "args": opts}
     if kind == "ordinary":
         opts["mcStatDebias"] = "none"
-    if kind == "stock":
+    if kind in ("stock", "stock_copy"):
         meta = {"meta_info": {"args": opts}}
-    if kind in ("copy", "tagged", "two"):
+    if copied or kind in ("tagged", "two"):
         meta["input_stamp"] = io_tools.input_stamp(path)
     if kind == "known":
         meta["mcstat_fold_estimator"] = "leave_one_out/4"
@@ -314,7 +315,10 @@ def test_warn_on_unknown_saved_estimator(tmp_path, kind):
     with patch.object(log, "warning", wraps=log.warning) as warning:
         fit.load_fitresult(source)
     messages = [args[0] % args[1:] for args, _ in warning.call_args_list]
-    wanted = kind in ("old_jax", "stock", "copy")
+    if copied:
+        # A copy carrying a covariance retains the saved settings.
+        assert fit.external_cov_loaded and fit._external_cov_options["mcStatDebias"] == "kfold"
+    wanted = copied or kind in ("old_jax", "stock")
     notices = [msg for msg in messages if "no fold estimator" in msg]
     assert len(notices) == int(wanted)
     if wanted:

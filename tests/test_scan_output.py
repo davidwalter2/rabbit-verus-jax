@@ -474,8 +474,12 @@ def test_recomputed_edm_on_reload(folded, tmp_path):
         assert result["cov"].get().values()[0, 0] == pytest.approx(variance, rel=1.e-12)
 
 
-@pytest.mark.parametrize("case", ["converged", "stopped_null", "stopped_main", "periodic"])
-def test_significance_needs_both_minima(tmp_path, case):
+@pytest.mark.parametrize("case, scale", [
+    ("converged", 1), ("stopped_null", 1), ("stopped_main", 1), ("periodic", 1), ("displaced", 1),
+    # At 1.3 million events the default null fit can stop at floating-point precision.
+    ("converged", 10_000), ("stopped_null", 10_000),
+])
+def test_significance_needs_both_minima(tmp_path, case, scale):
     """The two signal strengths have independent bins. Only sig needs a nuisance refit."""
     from scipy.optimize import brentq
     from rabbit.tensorwriter import TensorWriter
@@ -485,22 +489,24 @@ def test_significance_needs_both_minima(tmp_path, case):
     cli = _load_rabbit_fit_module()
     w = TensorWriter()
     w.add_channel([SimpleAxis(name="x", size=2)], "obs")
-    w.add_process(np.array([30., 0.]), "sig", "obs", signal=True)
+    w.add_process(np.array([30. * scale, 0.]), "sig", "obs", signal=True)
     w.add_process(np.array([0., 10.]), "other", "obs", signal=True)
-    w.add_process(np.array([100., 0.]), "bkg", "obs")
+    w.add_process(np.array([100. * scale, 0.]), "bkg", "obs")
     w.add_process(np.array([0., 50.]), "fixed", "obs")
     w.add_norm_systematic("tilt", "bkg", "obs", 1.2)
-    w.add_data(np.array([250. if case == "stopped_main" else 130., 60.]), "obs")
+    w.add_data(np.array([250. if case == "stopped_main" else 130. * scale, 60.]), "obs")
     path = w.write(tmp_path, "model")
     args = [] if case == "converged" else ["--minimizerMaxiter", "1"]
     if case == "stopped_main":
         args.append("--noHessian")
-    if case == "periodic":
+    if case in ("periodic", "displaced"):
         checkpoint = tmp_path / "point.h5"
         with h5py.File(checkpoint, "w") as f:
-            f["x"] = [1., 1., 0.]
+            f["x"] = [1.25 if case == "displaced" else 1., 1., 0.]
             f["parms"] = [b"sig", b"other", b"tilt"]
-            f.attrs["reason"] = "periodic"
+            f.attrs["reason"] = "converged" if case == "displaced" else "periodic"
+        args = ["--noFit", "--externalPostfit", str(checkpoint)]
+    if case == "periodic":
         from rabbit.inputdata import FitInputData
         from rabbit_jax.fitter import JaxFitter, ProfileFitError, _default_options
         from rabbit_jax.param_models import Mu
@@ -510,12 +516,14 @@ def test_significance_needs_both_minima(tmp_path, case):
         fit.load_fitresult(checkpoint)
         with pytest.raises(ProfileFitError, match="nominal fit"):
             fit.significance("sig")
-        args = ["--noFit", "--externalPostfit", str(checkpoint), "--noHessian"]
+        args.append("--noHessian")
     assert cli.main([str(path), "-o", str(tmp_path), "-t", "0", "--unblind", ".*", "--noChi2",
                      "--noBinByBinStat", "--allowNegativeParam", "--significance", "sig", "other", *args]) == 0
     with h5py.File(tmp_path / "fitresults.hdf5") as f:
         result = io_tools.get_fitresult(f)
-        failed = case in ("stopped_main", "periodic")
+        failed = case in ("stopped_main", "periodic", "displaced")
+        if case == "displaced":
+            assert result["edmval"] > 1.e-3 and result["covstatus"] == 0
         assert result["status"] == int(failed)
         estimates = result.get("significance", {})
         if failed:
@@ -532,7 +540,8 @@ def test_significance_needs_both_minima(tmp_path, case):
             assert "sig" not in estimates
             return
         logk = np.log(1.2)
-        t = brentq(lambda a: (100 * np.exp(a * logk) - 130) * logk + a, 0., 10.)
-        b = 100 * np.exp(t * logk)
-        q0 = 2 * (b - 130 + 130 * np.log(130 / b)) + t**2
+        t = brentq(lambda a: scale * (100 * np.exp(a * logk) - 130) * logk + a, 0., 10.)
+        # The remaining fractional difference is tiny at high statistics.
+        residual = (100 * np.exp(t * logk) - 130) / 130
+        q0 = 2 * scale * 130 * (residual - np.log1p(residual)) + t**2
         np.testing.assert_allclose(z("sig")**2, q0, rtol=1.e-9)
