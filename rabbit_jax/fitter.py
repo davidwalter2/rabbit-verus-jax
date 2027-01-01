@@ -122,6 +122,12 @@ class CurvatureError(ValueError):
     failed_block: Optional[np.ndarray] = None
 
 
+@jax.jit
+def _scan_cholesky(matrix, gradient):
+    factor = jax.scipy.linalg.cho_factor(matrix, lower=True)
+    return _vk.edm_dot_half(gradient, jax.scipy.linalg.cho_solve(factor, gradient))
+
+
 def _default_options(**overrides: Any) -> SimpleNamespace:
     defaults = dict(
         earlyStopping=20,
@@ -3718,6 +3724,42 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                             f"{shown}{more} (zero-based). Check signed process yields and MC variances.")
         return message
 
+    def _scan_point_edm(self, active: np.ndarray) -> float:
+        """Use the nominal EDM definition with one RHS at a fixed scan point.
+
+        Only the central fit supplies the covariance for the scan grid and
+        the profile adjustment. Off-centre points need the local curvature
+        and gradient, even when the reported covariance is a sandwich.
+        """
+        _, gradient, bread, _ = self._postfit_bread(self._postfit_plan())
+        g = np.asarray(gradient, dtype=np.float64)[active]
+        block = np.asarray(bread, dtype=np.float64)[np.ix_(active, active)]
+        block = 0.5 * (block + block.T)
+        if not np.isfinite(block).all() or not np.isfinite(g).all():
+            raise CurvatureError(self._nonfinite_postfit_message())
+        if active.size >= 256 and any(d.platform == "gpu" for d in _shards.devices(self.options)):
+            try:
+                value = float(_scan_cholesky(jnp.asarray(block), jnp.asarray(g)))
+                if np.isfinite(value) and value >= 0.:
+                    return value
+            except RuntimeError as exc:
+                if not _is_oom_error(exc):
+                    raise
+                logger.warning("Scan Cholesky ran out of GPU memory, retrying on CPU")
+        # A failed GPU factorization also gets a second check on the host.
+        import scipy.linalg as sl
+        try:
+            factor = sl.cho_factor(block, lower=True, check_finite=False)
+            step = sl.cho_solve(factor, g, check_finite=False)
+        except np.linalg.LinAlgError as exc:
+            raise CurvatureError(
+                f"Postfit curvature is not positive definite on {active.size} floating parameters"
+            ) from exc
+        edm = float(_vk.edm_dot_half(jnp.asarray(g), jnp.asarray(step)))
+        if not np.isfinite(edm) or edm < 0.:
+            raise CurvatureError("Invalid EDM from the postfit curvature")
+        return edm
+
     def _compute_cov_and_edm(self) -> tuple[float, np.ndarray]:
         edm, _, _, cov_rep = self.compute_postfit_covariances()
         return edm, cov_rep
@@ -3758,6 +3800,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         no_hessian: Optional[bool] = None,
         no_edm: Optional[bool] = None,
         compute_postfit: Optional[bool] = None,
+        _scan_edm_only: bool = False,
     ) -> Any:
         if self._regularizers and not self._regularizers_armed:
             self.arm_regularizers()
@@ -3887,7 +3930,10 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self.bread = None
             self.status = 0 if (bool(getattr(res, "success", False)) or grad_norm < 1e-6) else 1
         else:
-            edm, _ = self._compute_cov_and_edm()
+            if _scan_edm_only:
+                edm = self.edmval = self._scan_point_edm(active)
+            else:
+                edm, _ = self._compute_cov_and_edm()
             if eff_no_edm:
                 self.edmval = 0.0
                 self.status = 0 if (bool(getattr(res, "success", False)) or grad_norm < 1e-6) else 1
@@ -4125,7 +4171,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 self.x = saved_x.copy()
                 self.x[idx] = float(gv)
                 try:
-                    self.minimize(mcstat_warm_start=False)
+                    self.minimize(mcstat_warm_start=False, _scan_edm_only=not self.constraints)
                     edms[k] = self.edmval
                 except CurvatureError as exc:
                     # The profiled likelihood remains defined at a flat point.

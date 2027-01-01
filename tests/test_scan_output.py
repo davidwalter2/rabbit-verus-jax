@@ -130,3 +130,82 @@ def test_scan_external_covariance_coverage(monkeypatch, state):
     else:
         with pytest.raises(ValueError, match="covariance"):
             cli.main(argv)
+
+
+@pytest.mark.parametrize("mode", ["observed", "fisher"])
+def test_scan_uses_one_solve_per_refit(monkeypatch, mode):
+    """Compare the isolated scan with full covariance refits on the same model."""
+    fit = _model(covMode=mode)
+    fit.minimize()
+    saved = fit.x.copy(), fit.cov.copy(), fit.cov_curv.copy(), fit.edmval
+    original = fit.minimize
+
+    def slow(**kwargs):
+        kwargs.pop("_scan_edm_only", None)
+        return original(**kwargs)
+
+    options = dict(scan_range=.5, n_points=3, centered=True)
+    monkeypatch.setattr(fit, "minimize", slow)
+    expected = fit.nll_scan_result("sig", **options)
+    assert np.all(np.isfinite(expected["edms"]))
+    monkeypatch.setattr(fit, "minimize", original)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("scan refits should not compute an inverse or sandwich covariance")
+
+    calls = []
+    solve = fit._scan_point_edm
+
+    def count(active):
+        calls.append(active.copy())
+        return solve(active)
+
+    monkeypatch.setattr(fit, "_scan_point_edm", count)
+    monkeypatch.setattr(fit, "_compute_cov_and_edm", unexpected)
+    monkeypatch.setattr(fit, "mcstat_meat", unexpected)
+    actual = fit.nll_scan_result("sig", **options)
+    assert len(calls) == 2 and all(idx.tolist() == [1] for idx in calls)
+    for name, values in expected.items():
+        np.testing.assert_allclose(actual[name], values, atol=1.e-13, rtol=1.e-10)
+    for got, want in zip((fit.x, fit.cov, fit.cov_curv, fit.edmval), saved):
+        np.testing.assert_array_equal(got, want)
+
+
+def test_scan_point_curvature_and_device_fallback(monkeypatch):
+    from types import SimpleNamespace
+    from rabbit_jax import fitter as mod
+
+    fit = _model()
+    # Simulate a nonzero gradient and a non-finite frozen coordinate.
+    h = np.array([[np.nan, np.nan], [np.nan, 2.]])
+    g = np.array([np.nan, 3.])
+    active = np.array([1])
+    monkeypatch.setattr(fit, "_postfit_bread", lambda plan: (1., g, h, "observed"))
+    assert fit._scan_point_edm(active) == pytest.approx(2.25)
+    h[1, 1] = -2.
+    with pytest.raises(mod.CurvatureError, match="not positive definite"):
+        fit._scan_point_edm(active)
+    h[1, 1] = np.inf
+    with pytest.raises(mod.CurvatureError, match="Non-finite"):
+        fit._scan_point_edm(active)
+
+    # Exercise the large device solve on virtual CPU devices as well.
+    h = np.eye(256) * 2.
+    g = np.arange(256, dtype=np.float64)
+    active = np.arange(g.size)
+    expected = np.dot(g, g) / 4.
+    monkeypatch.setattr(mod._shards, "devices", lambda opts: (SimpleNamespace(platform="gpu"),))
+    assert fit._scan_point_edm(active) == pytest.approx(expected)
+    monkeypatch.setattr(mod, "_scan_cholesky", lambda a, b: np.nan)
+    assert fit._scan_point_edm(active) == pytest.approx(expected)
+
+    def failed(reason):
+        def call(a, b):
+            raise RuntimeError(reason)
+        return call
+
+    monkeypatch.setattr(mod, "_scan_cholesky", failed("RESOURCE_EXHAUSTED: out of memory"))
+    assert fit._scan_point_edm(active) == pytest.approx(expected)
+    monkeypatch.setattr(mod, "_scan_cholesky", failed("unrelated"))
+    with pytest.raises(RuntimeError, match="unrelated"):
+        fit._scan_point_edm(active)
