@@ -113,11 +113,6 @@ UNIMPLEMENTED_OPTIONS = {
     "contourScan2D": "2D likelihood contour scans (--contourScan2D) are not yet implemented in rabbit_fit.py",
     "devices": "multi-device selection (--devices) is not yet implemented in rabbit_fit.py",
     "diagnostics": "minimizer/beta diagnostics (--diagnostics) are not yet implemented in rabbit_fit.py",
-    "globalAsymImpacts": "asymmetric global impacts (--globalAsymImpacts) are not yet implemented in rabbit_fit.py",
-    "globalAsymImpactsExclude": "asymmetric global impacts (--globalAsymImpactsExclude) are not yet implemented in rabbit_fit.py",
-    "globalAsymImpactsInclude": "asymmetric global impacts (--globalAsymImpactsInclude) are not yet implemented in rabbit_fit.py",
-    "globalAsymImpactsLinearWarmstart": "asymmetric global impacts (--globalAsymImpactsLinearWarmstart) are not yet implemented in rabbit_fit.py",
-    "globalAsymImpactsSigma": "asymmetric global impacts (--globalAsymImpactsSigma) are not yet implemented in rabbit_fit.py",
     "globalImpactsDisableJVP": "disabling JVP global impacts (--globalImpactsDisableJVP) is not yet implemented in rabbit_fit.py",
     "globalImpactsEager": "eager global impacts mode (--globalImpactsEager) is not yet implemented in rabbit_fit.py",
     "hvpMethod": "selecting HVP differentiation mode (--hvpMethod) is not yet implemented in rabbit_fit.py",
@@ -1154,6 +1149,21 @@ def _run_single_jax_dataset(
                 out["gaussian_global_impacts_grouped"] = np.asarray(gg_grp, dtype=np.float64)
                 out["gaussian_global_impact_group_labels"] = fitter.gaussian_global_impact_group_labels()
 
+        if args.globalAsymImpacts:
+            labels, values, groups, grouped = fitter.global_asym_impacts_parms(
+                include=args.globalAsymImpactsInclude, exclude=args.globalAsymImpactsExclude,
+                sigma=args.globalAsymImpactsSigma,
+                linear_warmstart=args.globalAsymImpactsLinearWarmstart,
+            )
+            for key, names, shifts in (("global_impacts_asym", labels, values),
+                                      ("global_impacts_asym_grouped", groups, grouped)):
+                axes = [
+                    {"kind": "str", "labels": [s.decode() for s in names], "name": "impacts"},
+                    {"kind": "regular", "bins": 2, "start": -2., "stop": 2., "name": "downUpVar"},
+                    {"kind": "str", "labels": all_names, "name": "parms"},
+                ]
+                out[key] = _make_hist_spec(key, axes, shifts)
+
         if (not args.prefitOnly) and args.saveHists and mappings:
             _save_hists(
                 args,
@@ -1286,6 +1296,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         raise RuntimeError(
             "--computeVariations requires the parameter covariance matrix and is incompatible with --noHessian."
         )
+    if args.globalAsymImpacts:
+        if args.prefitOnly or (args.noFit and not args.externalPostfit):
+            parser.error("--globalAsymImpacts requires a nominal fit or an external postfit.")
+        if not np.isfinite(args.globalAsymImpactsSigma) or args.globalAsymImpactsSigma <= 0.:
+            parser.error("--globalAsymImpactsSigma must be positive and finite.")
+        if args.globalAsymImpactsLinearWarmstart and args.noHessian:
+            parser.error("--globalAsymImpactsLinearWarmstart requires a covariance, remove --noHessian.")
     if (args.globalImpacts or args.gaussianGlobalImpacts) and args.noHessian:
         raise RuntimeError(
             "--globalImpacts / --gaussianGlobalImpacts require the parameter covariance matrix and are incompatible with --noHessian."

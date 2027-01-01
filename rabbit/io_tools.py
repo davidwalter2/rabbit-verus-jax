@@ -632,7 +632,8 @@ def write_fitresults_hdf5(
                 if r.get("mappings"):
                     res_obj["mappings"] = _convert_tree_for_wums(r["mappings"])
 
-                for hspec_key in ("step_tau", "step_lcurve", "best_tau", "best_lcurve"):
+                for hspec_key in ("step_tau", "step_lcurve", "best_tau", "best_lcurve",
+                                  "global_impacts_asym", "global_impacts_asym_grouped"):
                     if r.get(hspec_key) is not None:
                         res_obj[hspec_key] = _convert_tree_for_wums(r[hspec_key])
 
@@ -791,7 +792,8 @@ def write_fitresults_hdf5(
             if r.get("mappings"):
                 _write_dict_group(g, "mappings", r["mappings"])
 
-            for hspec_key in ("step_tau", "step_lcurve", "best_tau", "best_lcurve"):
+            for hspec_key in ("step_tau", "step_lcurve", "best_tau", "best_lcurve",
+                              "global_impacts_asym", "global_impacts_asym_grouped"):
                 if r.get(hspec_key) is not None:
                     _write_hist_spec_group(g, hspec_key, r[hspec_key])
 

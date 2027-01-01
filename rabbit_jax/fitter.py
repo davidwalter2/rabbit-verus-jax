@@ -3950,18 +3950,20 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         return out
 
     @contextmanager
-    def _profile_state(self, param):
+    def _profile_state(self, param=None):
         """Isolate profile fits, including their freeze and postfit state."""
-        keys = ("x", "frozen_mask", "frozen_params", "_has_frozen", "cov", "cov_curv",
+        keys = ("x", "x0", "frozen_mask", "frozen_params", "_has_frozen", "cov", "cov_curv",
                 "bread", "mcstat_extra_var", "minimizer_result", "status", "edmval",
                 "_last_minimizer_method", "snapshot_file")
         saved = {k: getattr(self, k) for k in keys}
         beta = self.bbstat.beta if self.bbstat.enabled else None
         try:
             self.x = self.x.copy()
+            self.x0 = self.x0.copy()
             self.frozen_mask = self.frozen_mask.copy()
             self.frozen_params = list(self.frozen_params)
-            self.freeze_params(param)
+            if param is not None:
+                self.freeze_params(param)
             # Profile points must not replace a converged global snapshot.
             self.snapshot_file = None
             yield
@@ -3971,6 +3973,12 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             if self.bbstat.enabled:
                 self.bbstat.beta = beta
             self._invalidate_lin_cache()
+
+    def global_asym_impacts_parms(self, include=None, exclude=None, sigma=1.,
+                                  linear_warmstart=False):
+        from .global_asym_impacts import refit
+        return refit(self, include=include, exclude=exclude, sigma=sigma,
+                     linear_warmstart=linear_warmstart)
 
     def profiled_nll_at_poi(self, param: str, value: float, mapping: Any = None) -> float:
         idx = self._parm_to_idx[param]
