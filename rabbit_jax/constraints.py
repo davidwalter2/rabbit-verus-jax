@@ -850,6 +850,21 @@ def validate_minimizer_method(method: str, has_constraints: bool) -> None:
         )
 
 
+def _fixed_constraint_rows(constraint, floating):
+    """Find constant rows from their physical parameter dependencies."""
+    if not np.any(floating):
+        return np.ones(len(constraint.lower), dtype=bool)
+    if isinstance(constraint, CompositeConstraint) and constraint.constraints:
+        return np.concatenate([_fixed_constraint_rows(c, floating) for c in constraint.constraints])
+    if type(constraint) is LinearConstraint:
+        return ~np.any(np.asarray(constraint._A_full)[:, floating] != 0., axis=1)
+    if type(constraint) is BoundsConstraint:
+        return ~floating[constraint.parameter_indices()]
+    indices = getattr(constraint, "parameter_indices", lambda: None)()
+    fixed = indices is not None and not np.any(floating[np.asarray(indices, dtype=int)])
+    return np.full(len(constraint.lower), fixed, dtype=bool)
+
+
 def build_nonlinear_constraints(
     val_jac: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]],
     hvp: Callable[[np.ndarray, np.ndarray], scipy.sparse.linalg.LinearOperator],
@@ -861,8 +876,13 @@ def build_nonlinear_constraints(
     jac_to_internal: Callable[[np.ndarray], np.ndarray] | None = None,
     hessp_to_internal: Callable[[np.ndarray, Callable], np.ndarray] | None = None,
     hold_feasible: bool = True,
+    fixed_rows: np.ndarray | None = None,
 ) -> tuple[list[scipy.optimize.NonlinearConstraint], dict[str, Any]]:
-    """Build the SciPy ``NonlinearConstraint`` list for ``lower <= c(x) <= upper``."""
+    """Build the SciPy constraints for ``lower <= c(x) <= upper``.
+
+    Only rows known to be constant in all optimizer coordinates can be
+    dropped. Pass their boolean mask as ``fixed_rows`` when available.
+    """
     if to_physical is None:
 
         def to_physical(v):
@@ -886,11 +906,20 @@ def build_nonlinear_constraints(
             f"bounds, {ub_all.shape} upper bounds and {len(labels_all)} labels"
         )
     m = len(lb_all)
-    live = np.abs(j_all).sum(axis=1) > 0
+    # A zero derivative at one point does not prove a row is constant.
+    # For example x**2 <= 1 still bounds motion away from x = 0.
+    live = np.ones(m, dtype=bool)
+    if fixed_rows is not None:
+        fixed = np.asarray(fixed_rows, dtype=bool)
+        if fixed.shape != (m,) or np.any(j_all[fixed] != 0.):
+            raise ValueError("Inconsistent fixed constraint rows")
+        live = ~fixed
     if not live.all():
-        dead_bad = int(
-            np.sum((~live) & ((c_all < lb_all - 1e-12) | (c_all > ub_all + 1e-12)))
-        )
+        # An unrelated, distant endpoint cannot set the tolerance of a
+        # violated bound. Compare in the units of the nearer endpoint.
+        nearest = np.clip(c_all, lb_all, ub_all)
+        tol = 1.e-12 * np.maximum(np.abs(c_all), np.abs(nearest))
+        dead_bad = int(np.sum((~live) & (np.abs(c_all - nearest) > tol)))
         if dead_bad:
             raise ValueError(
                 f"{dead_bad} constraint(s) depending only on frozen parameters "
@@ -1761,13 +1790,16 @@ def solve_trust_constr(
     compute_hessian: bool | None = None,
     on_iterate: Callable[[np.ndarray], None] | None = None,
     before_hessian: Callable[[np.ndarray], None] | None = None,
+    coordinatewise: bool = False,
 ) -> dict[str, Any]:
     """Solve a constrained minimization problem with SciPy ``trust-constr`` and JAX AD.
 
     When supplied, ``on_iterate`` receives an independent copy in the same
     parameter coordinates as ``x0``, once per SciPy iteration. The optional
     ``before_hessian`` callback receives the final point in the same coordinates
-    before the dense postfit Hessian is formed.
+    before the dense postfit Hessian is formed. If ``to_physical`` acts on
+    each coordinate independently, ``coordinatewise=True`` allows removal of
+    constraints that depend only on frozen parameters.
 
     Features matching upstream ``rabbit`` 1:1:
     - Rejects non-constrained minimizers when hard constraints are supplied.
@@ -1915,8 +1947,22 @@ def solve_trust_constr(
     # caller's units. Changing the scale during a leg would give the
     # solver a Jacobian inconsistent with its constraint values.
     if has_constraints:
-        _, initial_jac = eval_c_val_jac(x_init)
+        initial_values, initial_jac = eval_c_val_jac(x_init)
+        if not np.isfinite(initial_values).all():
+            raise ValueError("Non-finite initial constraint values")
         units = _constraint_units(initial_jac)
+        fixed_rows = None
+        flat = ~np.any(initial_jac != 0., axis=1)
+        if flat.any():
+            # Use the value and the nearest finite nonzero endpoint for
+            # initially flat rows. This also keeps the feasibility test
+            # of a frozen row meaningful in very small units.
+            ends = np.abs(np.stack((comp.lower, comp.upper)))
+            end = np.min(np.where(ends > 0., ends, np.inf), axis=0)
+            sizes = np.maximum(np.abs(initial_values), np.where(np.isfinite(end), end, 0.))
+            units[flat] = _constraint_units(sizes[flat, None])
+            if to_physical is None or coordinatewise or not fmask.any():
+                fixed_rows = _fixed_constraint_rows(comp, fmask)
         with np.errstate(over="raise"):
             lower, upper = comp.lower / units, comp.upper / units
 
@@ -1996,6 +2042,7 @@ def solve_trust_constr(
                 upper,
                 comp.labels,
                 hold_feasible=(tc_start == "cold"),
+                fixed_rows=fixed_rows,
             )
             last_live = c_info.get("live")
 

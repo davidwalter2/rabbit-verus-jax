@@ -4026,6 +4026,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 method=m,
                 floating_mask=~self.frozen_mask,
                 to_physical=self._to_physical_x,
+                coordinatewise=True,
                 parms=[p.decode("utf-8") if isinstance(p, bytes) else str(p) for p in self.parms],
                 gtol=float(getattr(self.options, "minimizerGtol", 1e-10) or 1e-10),
                 xtol=float(getattr(self.options, "minimizerXtol", 1e-10) or 1e-10),

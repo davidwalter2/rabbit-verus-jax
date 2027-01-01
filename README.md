@@ -375,7 +375,11 @@ def _external_rates_jvp(primals, tangents):
 ```
 
 The constrained solver rescales each row by a fixed power of two from
-its initial derivatives in floating parameters. It uses a small initial
+its initial derivatives in floating parameters. For rows with zero
+initial derivative it uses the value and the nearest nonzero bound to
+set the scale. A row such as `x² ≤ 1` stays in the fit at `x = 0`.
+Only rows known to be constant in the free parameters can be dropped,
+after a feasibility check. The solver uses a small initial
 barrier on cold starts so a binding inequality can reach its boundary.
 The reported values, derivatives and multipliers stay in the input units.
 

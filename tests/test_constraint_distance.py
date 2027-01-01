@@ -652,3 +652,83 @@ def test_invalid_active_tolerance(value, capsys):
     assert "--constraintActiveTol must be finite and nonnegative" in capsys.readouterr().err
     with pytest.raises(ValueError, match="active_tol"):
         solve_trust_constr(lambda v: v[0]**2, np.ones(1), [], active_tol=float(value))
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("case", ["quadratic", "quartic", "physical", "frozen"])
+def test_initial_zero_jacobian_does_not_remove_constraints(power, case):
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    unit = 2.**power
+    kw = dict(parms=["x", "y"], floating_mask=[True, False])
+    start = np.array([0., 2.])
+    loss = lambda v: .5*(v[0]-2.)**2
+    if case == "frozen":
+        lim = LinearConstraint({"y": unit}, upper=unit)
+        with pytest.raises(ValueError, match="frozen"):
+            solve_trust_constr(loss, start, [lim], **kw)
+        return
+    if case == "physical":
+        lim = LinearConstraint({"x": unit}, upper=unit)
+        kw["to_physical"] = lambda v: v**2
+    else:
+        exponent = 2 if case == "quadratic" else 4
+        lim = NonlinearConstraint(lambda v: unit*v[0]**exponent, upper=unit)
+    # The initial derivative vanishes, but the minimum is on the boundary.
+    result = solve_trust_constr(loss, start, [lim], **kw)
+    assert result["success"]
+    assert abs(result["x"][0]-1.) < 1.e-5
+    assert result["x"][1] == 2.
+    assert result["constraint_values"][0]/unit <= 1.+1.e-9
+    assert len(result["postfit"]["active"]) == 1
+    np.testing.assert_array_equal(result["postfit"]["cov_held"], np.zeros((2, 2)))
+
+
+def test_fixed_rows_and_coupled_coordinate_map():
+    from rabbit_jax.constraints import Bounds, CompositeConstraint, NonlinearConstraint, solve_trust_constr
+
+    loss = lambda v: .5*(v[0]-2.)**2
+    opts = dict(floating_mask=[True, False], parms=["x", "y"])
+    fixed = CompositeConstraint([
+        Bounds(names=["y"], lower=2.),
+        NonlinearConstraint(lambda v: v[0]**2, indices=[1], upper=4.),
+    ])
+    # The mixed linear constraint contains both floating and frozen rows.
+    linear = LinearConstraint(np.eye(2), upper=[1., 2.])
+    out = solve_trust_constr(loss, [0., 2.], [fixed, linear], **opts)
+    assert out["success"] and abs(out["x"][0]-1.) < 1.e-5
+    assert out["multipliers"].shape == (4,)
+    np.testing.assert_array_equal(out["multipliers"][[0, 1, 3]], 0.)
+
+    # The second physical coordinate depends on the first optimizer
+    # coordinate, even though the second optimizer coordinate is frozen.
+    cap = Bounds(names=["y"], upper=3.)
+    out = solve_trust_constr(loss, [0., 2.], [cap], **opts,
+                             to_physical=lambda v: v.at[1].add(v[0]**2))
+    assert out["success"] and abs(out["x"][0]-1.) < 1.e-5
+
+
+def test_unknown_constraint_with_zero_derivative_stays_live():
+    from rabbit_jax.constraints import build_nonlinear_constraints
+
+    def evaluate(v):
+        return v**2, np.diag(2.*v)
+
+    rows, info = build_nonlinear_constraints(
+        evaluate, None, np.zeros(2), [-np.inf]*2, [1.]*2, ["x", "y"])
+    assert info["live"].all()
+    np.testing.assert_array_equal(rows[0].fun(np.ones(2)), [1., 1.])
+    with pytest.raises(ValueError, match="fixed constraint rows"):
+        build_nonlinear_constraints(
+            evaluate, None, np.ones(2), [-np.inf]*2, [1.]*2, ["x", "y"],
+            fixed_rows=[True, False])
+
+
+def test_frozen_row_with_distant_opposite_bound():
+    from rabbit_jax.constraints import solve_trust_constr
+
+    unit = 2.**-80
+    lim = LinearConstraint({"y": unit}, lower=0., upper=1.)
+    with pytest.raises(ValueError, match="frozen"):
+        solve_trust_constr(lambda x: x[0]**2, [0., -1.], [lim],
+                           parms=["x", "y"], floating_mask=[True, False])
