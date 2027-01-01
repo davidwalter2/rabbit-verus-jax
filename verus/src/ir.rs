@@ -43,6 +43,8 @@ pub enum Expr {
     DoubleWhereSqrt(usize),
     Softplus(usize),
     Tanh(usize),
+    Sin(usize),
+    Cos(usize),
     Transpose(usize),
     SafeLog(usize, usize),
     SafeLog1p(usize, usize),
@@ -121,6 +123,8 @@ pub open spec fn spec_expr_scoped(e: Expr, bound: nat) -> bool {
         | Expr::DoubleWhereSqrt(a)
         | Expr::Softplus(a)
         | Expr::Tanh(a)
+        | Expr::Sin(a)
+        | Expr::Cos(a)
         | Expr::Transpose(a)
         | Expr::PosLog(a)
         | Expr::ZerosLike(a)
@@ -236,6 +240,8 @@ pub open spec fn spec_infer_expr_rank(e: Expr, ranks: Seq<Rank>) -> Option<Rank>
         | Expr::DoubleWhereSqrt(a)
         | Expr::Softplus(a)
         | Expr::Tanh(a)
+        | Expr::Sin(a)
+        | Expr::Cos(a)
         | Expr::PosLog(a)
         | Expr::ZerosLike(a)
         | Expr::OnesLike(a)
@@ -647,6 +653,20 @@ impl KernelBuilder {
             final(self).wf(), final(self).name_id == old(self).name_id, final(self).n_params == old(self).n_params,
             final(self).reg_ranks@ == old(self).reg_ranks@.push(a.rank), r.rank == a.rank, final(self).has(r),
     { self.emit_raw(Expr::Tanh(a.id), a.rank) }
+
+    pub fn sin(&mut self, a: Reg) -> (r: Reg)
+        requires old(self).wf(), old(self).len() < 10000, old(self).has(a),
+        ensures
+            final(self).wf(), final(self).name_id == old(self).name_id, final(self).n_params == old(self).n_params,
+            final(self).reg_ranks@ == old(self).reg_ranks@.push(a.rank), r.rank == a.rank, final(self).has(r),
+    { self.emit_raw(Expr::Sin(a.id), a.rank) }
+
+    pub fn cos(&mut self, a: Reg) -> (r: Reg)
+        requires old(self).wf(), old(self).len() < 10000, old(self).has(a),
+        ensures
+            final(self).wf(), final(self).name_id == old(self).name_id, final(self).n_params == old(self).n_params,
+            final(self).reg_ranks@ == old(self).reg_ranks@.push(a.rank), r.rank == a.rank, final(self).has(r),
+    { self.emit_raw(Expr::Cos(a.id), a.rank) }
 
     pub fn transpose_2d(&mut self, a: Reg) -> (r: Reg)
         requires old(self).wf(), old(self).len() < 10000, old(self).has(a), a.rank == Rank::Mat2D,

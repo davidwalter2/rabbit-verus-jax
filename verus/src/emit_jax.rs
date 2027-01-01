@@ -4,7 +4,7 @@
 //!
 //! 100% inside `verus!{}`: 0 `admit`, 0 `assume`, 0 `external_body`, 0 `assume_specification`.
 //! Verus statically proves:
-//!   - Every kernel ID `0..183` maps to a total signature.
+//!   - Every kernel ID `0..191` maps to a total signature.
 //!   - `Expr::Exp(_)` is statically unreachable on AD-safe kernels (`spec_ad_safe_expr`).
 //!   - `emit_module` is total and panic-free on all well-scoped, AD-safe kernels.
 
@@ -353,7 +353,7 @@ fn kernel_sig_90_130(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
 
 fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        130 <= name_id && name_id < 183,
+        130 <= name_id && name_id < 191,
 {
     if name_id == KID_MCSTAT_SPLIT_MEAT_COV_APPLY {
         ("mcstat_split_meat_cov_apply", vec!["v_val", "u_val", "vu_val", "vsum_val"])
@@ -455,6 +455,22 @@ fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
         ("saturated_count_offset", vec!["count", "log_gamma", "log_sign"])
     } else if name_id == KID_DIRECT_GN_QUADRATIC {
         ("direct_gn_quadratic", vec!["dv", "dc", "wvv", "wvc", "wcc"])
+    } else if name_id == KID_CF_RESOLUTION_LOG {
+        ("cf_resolution_log", vec!["variance", "frequency"])
+    } else if name_id == KID_CF_MASS_INTEGRAND {
+        ("cf_mass_integrand", vec!["effective_t", "delta", "s_re", "s_im", "re", "im", "w_re", "w_im"])
+    } else if name_id == KID_CF_MIXTURE {
+        ("cf_mixture", vec!["density", "background", "fraction"])
+    } else if name_id == KID_CF_CANDIDATE_NLL {
+        ("cf_candidate_nll", vec!["density", "logjac", "weight"])
+    } else if name_id == KID_CF_SOFT_FLOOR {
+        ("cf_soft_floor", vec!["value", "width"])
+    } else if name_id == KID_CF_JENSEN_DISC {
+        ("cf_jensen_disc", vec!["delta", "mass", "variance", "lower"])
+    } else if name_id == KID_CF_JENSEN_RESIDUAL {
+        ("cf_jensen_residual", vec!["disc", "mass", "tail"])
+    } else if name_id == KID_CF_JENSEN_LOGJAC {
+        ("cf_jensen_logjac", vec!["disc", "clipped"])
     } else if name_id == KID_POISSON_RESPONSE_NLL {
         ("poisson_response_nll", vec!["nexp", "nobs"])
     } else if name_id == KID_MCSTAT_LOO_SHARED_ADDITIVE {
@@ -466,7 +482,7 @@ fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
 
 fn kernel_signature(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        name_id < 183,
+        name_id < 191,
 {
     if name_id < 45 {
         kernel_sig_0_45(name_id)
@@ -580,6 +596,8 @@ fn emit_expr(out: &mut Vec<u8>, e: Expr, p: &Vec<&'static str>)
         },
         Expr::Softplus(a) => emit_call1(out, "jax.nn.softplus(", a, ")", p),
         Expr::Tanh(a) => emit_call1(out, "jnp.tanh(", a, ")", p),
+        Expr::Sin(a) => emit_call1(out, "jnp.sin(", a, ")", p),
+        Expr::Cos(a) => emit_call1(out, "jnp.cos(", a, ")", p),
         Expr::Transpose(a) => emit_call1(out, "", a, ".T", p),
         Expr::SafeLog(a, g) => emit_call2(out, "jnp.log(jnp.where(", g, ", ", a, ", 1.0))", p),
         Expr::SafeLog1p(a, g) => emit_call2(out, "jnp.log1p(jnp.where(", g, ", ", a, ", 0.0))", p),
@@ -650,7 +668,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
             let k = #[trigger] kernels@[i];
             spec_well_scoped_kernel(k)
                 && spec_ad_safe_kernel(k)
-                && k.name_id < 183
+                && k.name_id < 191
         },
 {
     let mut out: Vec<u8> = Vec::new();
@@ -681,7 +699,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
                 let k = #[trigger] kernels@[i];
                 spec_well_scoped_kernel(k)
                     && spec_ad_safe_kernel(k)
-                    && k.name_id < 183
+                    && k.name_id < 191
             },
         decreases nk - ki,
     {

@@ -2,7 +2,7 @@
 
 # Other Verified Formulas — `Rabbit (Profile Likelihood Fits)`
 
-> **111 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **119 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 
 **Symbols:** $\eta$: Rapidity evolution exponent · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
 
@@ -1252,3 +1252,93 @@ $$
 - **Edge-case / AD guards:** when $t_{1} \le 0$, returns $0$ (AD-safe); when $t_{2} \le 0$, returns $0$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 5 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_direct_gn_quadratic`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `cf_resolution_log`
+*Gaussian log characteristic function on standardized frequencies.*
+
+$$
+f(\mathrm{variance}, \mathrm{frequency}) = -\frac{1}{2} \cdot \mathrm{variance} \cdot \mathrm{frequency}^2
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_resolution_log`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `cf_mass_integrand`
+*Real part of the shifted characteristic function, including a complex multiplicative correction.*
+
+$$
+\begin{aligned}
+t_{1} &= s_{\mathrm{im}} - \mathrm{effective}_{\mathrm{t}} \cdot \mathrm{delta} \\
+t_{2} &= \cos\!\left(t_{1}\right) \\
+t_{3} &= \sin\!\left(t_{1}\right) \\
+t_{4} &= re \cdot t_{2} - im \cdot t_{3} \\
+f(\mathrm{effective}_{\mathrm{t}}, \mathrm{delta}, s_{\mathrm{re}}, s_{\mathrm{im}}, re, im, w_{\mathrm{re}}, w_{\mathrm{im}}) &= \exp\!\left(\operatorname{clip}\!\left(s_{\mathrm{re}}, -500, 500\right)\right) \cdot \left(t_{4} + w_{\mathrm{re}} \cdot t_{4} - w_{\mathrm{im}} \cdot \left(re \cdot t_{3} + im \cdot t_{2}\right)\right)
+\end{aligned}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 8 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_mass_integrand`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `cf_mixture`
+*Background mixture with signal and background normalized on the same window.*
+
+$$
+f(\mathrm{density}, \mathrm{background}, \mathrm{fraction}) = \left(1 - \mathrm{fraction}\right) \cdot \mathrm{density} + \mathrm{fraction} \cdot \mathrm{background}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_mixture`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `cf_candidate_nll`
+*Weighted negative log of a positive candidate density with a log Jacobian.*
+
+$$
+f(\mathrm{density}, \mathrm{logjac}, \mathrm{weight}) = -\left(\mathrm{weight} \cdot \left(\ln\!\left(\mathrm{density}\right) + \mathrm{logjac}\right)\right)
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{density} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_candidate_nll`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `cf_soft_floor`
+*Smooth positive density floor for a positive scale.*
+
+$$
+f(\mathrm{value}, \mathrm{width}) = \mathrm{width} \cdot \mathrm{softplus}\!\left(\frac{\mathrm{value}}{\mathrm{width}}\right)
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{width} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_soft_floor`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `cf_jensen_disc`
+*Clamped discriminant for the exact Jensen residual transformation.*
+
+$$
+f(\mathrm{delta}, \mathrm{mass}, \mathrm{variance}, \mathrm{lower}) = \max\!\left(1 + 4 \cdot \left(\frac{\mathrm{delta}}{\mathrm{mass}} - \frac{1}{2} \cdot \mathrm{variance}\right), \mathrm{lower}\right)
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{mass} = 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_jensen_disc`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `cf_jensen_residual`
+*Residual coordinate for the positive branch of a quadratic response with continuation outside the correction window.*
+
+$$
+f(\mathrm{disc}, \mathrm{mass}, \mathrm{tail}) = \frac{1}{2} \cdot \left(\sqrt{\mathrm{disc}} - 1\right) \cdot \mathrm{mass} + \mathrm{tail}
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{disc} \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_jensen_residual`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `cf_jensen_logjac`
+*Log absolute derivative of the quadratic response on its active domain.*
+
+$$
+f(\mathrm{disc}, \mathrm{clipped}) = -\frac{1}{2} \cdot \ln\!\left(\begin{cases} \mathrm{disc}, & \left(\mathrm{disc} > 0 \land \mathrm{clipped} = 0\right) \\ 1, & \text{otherwise} \end{cases}\right)
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_jensen_logjac`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`

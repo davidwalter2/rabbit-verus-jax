@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 183 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 191 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2202,6 +2202,99 @@ def direct_gn_quadratic(dv, dc, wvv, wvc, wcc):
     return _v22
 
 
+def cf_resolution_log(variance, frequency):
+    _v2 = (-1.0 / 2.0)
+    _v3 = (_v2 * variance)
+    _v4 = jnp.square(frequency)
+    _v5 = (_v3 * _v4)
+    return _v5
+
+
+def cf_mass_integrand(effective_t, delta, s_re, s_im, re, im, w_re, w_im):
+    _v8 = (effective_t * delta)
+    _v9 = (s_im - _v8)
+    _v10 = jnp.cos(_v9)
+    _v11 = jnp.sin(_v9)
+    _v12 = (re * _v10)
+    _v13 = (im * _v11)
+    _v14 = (_v12 - _v13)
+    _v15 = (re * _v11)
+    _v16 = (im * _v10)
+    _v17 = (_v15 + _v16)
+    _v18 = (w_re * _v14)
+    _v19 = (w_im * _v17)
+    _v20 = (_v18 - _v19)
+    _v21 = (_v14 + _v20)
+    _v22 = jnp.exp(jnp.clip(s_re, -500.0, 500.0))
+    _v23 = (_v22 * _v21)
+    return _v23
+
+
+def cf_mixture(density, background, fraction):
+    _v3 = 1.0
+    _v4 = (_v3 - fraction)
+    _v5 = (_v4 * density)
+    _v6 = (fraction * background)
+    _v7 = (_v5 + _v6)
+    return _v7
+
+
+def cf_candidate_nll(density, logjac, weight):
+    _v3 = 0.0
+    _v4 = (density > _v3)
+    _v5 = jnp.log(jnp.where(_v4, density, 1.0))
+    _v6 = (_v5 + logjac)
+    _v7 = (weight * _v6)
+    _v8 = (-_v7)
+    return _v8
+
+
+def cf_soft_floor(value, width):
+    _v2 = 0.0
+    _v3 = (width > _v2)
+    _v4 = (value / jnp.where(_v3, width, 1.0))
+    _v5 = jax.nn.softplus(_v4)
+    _v6 = (width * _v5)
+    return _v6
+
+
+def cf_jensen_disc(delta, mass, variance, lower):
+    _v4 = 0.0
+    _v5 = 1.0
+    _v6 = (1.0 / 2.0)
+    _v7 = 4.0
+    _v8 = (mass != _v4)
+    _v9 = (delta / jnp.where(_v8, mass, 1.0))
+    _v10 = (_v6 * variance)
+    _v11 = (_v9 - _v10)
+    _v12 = (_v7 * _v11)
+    _v13 = (_v5 + _v12)
+    _v14 = jnp.maximum(_v13, lower)
+    return _v14
+
+
+def cf_jensen_residual(disc, mass, tail):
+    _v3 = (1.0 / 2.0)
+    _v4 = 1.0
+    _v5 = jnp.where(disc > 0.0, jnp.sqrt(jnp.where(disc > 0.0, disc, 1.0)), 0.0)
+    _v6 = (_v5 - _v4)
+    _v7 = (_v3 * _v6)
+    _v8 = (_v7 * mass)
+    _v9 = (_v8 + tail)
+    return _v9
+
+
+def cf_jensen_logjac(disc, clipped):
+    _v2 = (-1.0 / 2.0)
+    _v3 = 0.0
+    _v4 = (disc > _v3)
+    _v5 = (clipped == _v3)
+    _v6 = (_v4 & _v5)
+    _v7 = jnp.log(jnp.where(_v6, disc, 1.0))
+    _v8 = (_v2 * _v7)
+    return _v8
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2386,4 +2479,12 @@ __all__ = [
     "writer_covariance_update",
     "saturated_count_offset",
     "direct_gn_quadratic",
+    "cf_resolution_log",
+    "cf_mass_integrand",
+    "cf_mixture",
+    "cf_candidate_nll",
+    "cf_soft_floor",
+    "cf_jensen_disc",
+    "cf_jensen_residual",
+    "cf_jensen_logjac",
 ]
