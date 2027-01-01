@@ -262,6 +262,8 @@ def _ordered_responses(writer, blocks, columns, nrows):
         # Nominal bins and canonicalized column entries are both unique.
         cursor[rows + 1] += 1
     np.cumsum(cursor, out=cursor)
+    if cursor[-1] != count:
+        raise ValueError("Duplicate sparse response row within a column")
     idx = np.empty((count, 2), dtype=writer.idxdtype)
     values = np.empty(count, dtype=writer.dtype)
     for rows, col, data in _responses(writer, blocks, columns):

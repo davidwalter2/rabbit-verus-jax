@@ -60,7 +60,7 @@ def test_fourier_integral(power):
     np.testing.assert_allclose(np.exp(logabs+1j*angle), exact, atol=1.e-13)
 
 
-@pytest.mark.parametrize("mode", ["fixed", "running", "window", "power"])
+@pytest.mark.parametrize("mode", ["fixed", "running", "window", "power", "power_fsr"])
 def test_roundtrip_and_ad(mode):
     term, point = sample(cf, mode)
     z = term.kernel.provider

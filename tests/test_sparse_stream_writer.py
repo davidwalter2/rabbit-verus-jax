@@ -188,3 +188,16 @@ def test_response_order_and_support_without_global_sort(tmp_path, monkeypatch):
         values = f["hlogk_sparse/values"][:]
         np.testing.assert_array_equal(idx, np.argwhere(expected))
         np.testing.assert_array_equal(values, expected[expected != 0.])
+
+
+def test_response_count_rejects_nonunique_rows(monkeypatch):
+    from rabbit_jax import writer_sparse
+
+    # A broken block map would make repeated fancy-index increments
+    # count only once. Detect the short count before allocating the COO.
+    def broken(*args):
+        yield np.array([0, 1, 1]), 0, np.array([.3, .4, .5])
+
+    monkeypatch.setattr(writer_sparse, "_responses", broken)
+    with pytest.raises(ValueError, match="Duplicate sparse response row"):
+        writer_sparse._ordered_responses(TensorWriter(sparse=True), [], {"s": 0}, 2)

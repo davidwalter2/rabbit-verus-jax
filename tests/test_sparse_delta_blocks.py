@@ -160,7 +160,11 @@ def test_protection_lengths(tmp_path, monkeypatch, cap, width, cached):
     np.testing.assert_array_equal(store.delta_norms(slice(None)), expected)
 
 
-def test_cli_caches_lengths_for_protected_sparse_folds(tmp_path, monkeypatch):
+@pytest.mark.parametrize("scales, shared", [
+    ([1., 1., 1.], [True, True, True]),
+    ([1., .1, .01], [True, False, False]),
+])
+def test_cli_caches_lengths_for_protected_sparse_folds(tmp_path, monkeypatch, scales, shared):
     from rabbit.tensorwriter import TensorWriter
     from rabbit_jax.io_and_aux import SimpleAxis
     from tests.test_david_report_fixes import _load_rabbit_fit_module
@@ -174,7 +178,8 @@ def test_cli_caches_lengths_for_protected_sparse_folds(tmp_path, monkeypatch):
     writer.add_data(nominal.sum(axis=1), "obs")
     writer.add_process(Sample([x, fold], nominal), "sig", "obs", signal=True, fold_axis=-1)
     for i in range(32):
-        shifted = nominal * (1. + np.array([-.001, .001]) * (1 + i))
+        changed = np.asarray(scales)[:, None] * np.array([-.001, .001]) * (1 + i)
+        shifted = nominal * (1. + changed)
         writer.add_systematic(Sample([x, fold], shifted), f"s{i}", "sig", "obs", fold_axis=-1)
     path = writer.write(tmp_path, "foldcard")
     seen = []
@@ -184,6 +189,13 @@ def test_cli_caches_lengths_for_protected_sparse_folds(tmp_path, monkeypatch):
         seen.append(self._norms is not None)
         return original(self, part)
 
+    run = cli._run_single_jax_dataset
+
+    def check_sharing(fitter, *args, **kwargs):
+        np.testing.assert_array_equal(fitter._loo_shared, shared)
+        return run(fitter, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_run_single_jax_dataset", check_sharing)
     monkeypatch.setattr(fold_input.FoldBlocks, "delta_norms", observe)
     assert cli.main([str(path), "-o", str(tmp_path), "-t", "0", "--unblind", ".*",
                      "--mcStatDebias", "kfold", "--foldReadMode", "compact",
