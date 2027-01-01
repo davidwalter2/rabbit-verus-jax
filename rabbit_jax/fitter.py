@@ -194,6 +194,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         regularizers: Optional[Sequence[Any]] = None,
     ) -> None:
         self.indata = indata
+        if getattr(indata, "unbinned_terms", None):
+            raise NotImplementedError("Unbinned terms require a supported likelihood evaluator")
         self.param_model = param_model
         self.options = _default_options() if options is None else options
         _shards.check_placement(self.options)

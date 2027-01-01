@@ -15,11 +15,11 @@
 
 | Boundary | What Can Go Wrong | How It Is Checked | Files |
 | :--- | :--- | :--- | :---: |
-| **Model Dispatch, FP Execution & AD** | Wrong model selected, floating-point rounding/TF32 loss, or NaN gradients | `verikon check` (`run` FP64 parity, Taylor `R1`/`R2`, Hessian symmetry, and AD-NaN corner fuzzing) | 10 |
+| **Model Dispatch, FP Execution & AD** | Wrong model selected, floating-point rounding/TF32 loss, or NaN gradients | `verikon check` (`run` FP64 parity, Taylor `R1`/`R2`, Hessian symmetry, and AD-NaN corner fuzzing) | 11 |
 | **Mutable State, Sharding & Memory** | Partially updated cache/GPU tables on error, silent copies, or thread work blowup | `verikon run` (injected faults + XLA `memory_analysis`) + `verikon bench --mode structural` | 1 |
-| **Cache, I/O & Serialization** | Binary ABI drift, stale cache reuse, or malformed HDF5/TFLite output | `boundary_guard.py` (C++17 ABI & sentinels) + round-trip / schema tests | 17 |
+| **Cache, I/O & Serialization** | Binary ABI drift, stale cache reuse, or malformed HDF5/TFLite output | `boundary_guard.py` (C++17 ABI & sentinels) + round-trip / schema tests | 18 |
 | **FFI & Native Library Bridge** | C-ABI signature mismatch, missing shared library, or unhandled error code | Fail-closed `MissingArtifactError` / error-code tests + `boundary_guard.py` | 4 |
-| **CLI, Diagnostics & Wrappers** | Wrong CLI default, mislabeled plot/table output, or broken packaging | Unit tests, CLI regression tests, and PR review | 124 |
+| **CLI, Diagnostics & Wrappers** | Wrong CLI default, mislabeled plot/table output, or broken packaging | Unit tests, CLI regression tests, and PR review | 125 |
 
 ## Generated & Byte-Checked Files (Not Hand-Edited Glue)
 
@@ -33,6 +33,7 @@
 - `rabbit/fitter.py`
 - `rabbit/param_models/external_params.py`
 - `rabbit/param_models/param_model.py`
+- `rabbit/param_models/unbinned_params.py`
 - `rabbit_jax/_fitter_helpers.py`
 - `rabbit_jax/_verus_native.py`
 - `rabbit_jax/constraints.py`
@@ -55,6 +56,7 @@
 - `rabbit_jax/minimization.py`
 - `rabbit_jax/preconditioning.py`
 - `rabbit_jax/saturated_projection.py`
+- `rabbit_jax/unbinned_io.py`
 - `rabbit_jax/writer_covariance.py`
 - `rabbit_jax/writer_external.py`
 - `rabbit_jax/writer_sparse.py`
@@ -100,6 +102,7 @@
 - `rabbit/regularization/regularizer.py`
 - `rabbit/regularization/svd.py`
 - `rabbit/snapshot.py`
+- `rabbit/unbinned.py`
 - `rabbit_jax/__init__.py`
 - `rabbit_jax/bbstat.py`
 - `rabbit_jax/bin_dgemm.py`

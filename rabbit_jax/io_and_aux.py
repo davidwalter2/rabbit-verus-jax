@@ -43,6 +43,7 @@ from . import _verified_kernels as _vk
 from . import loo_writer as _folds
 from . import writer_covariance as _writer_covariance
 from . import writer_external as _external_writer
+from . import unbinned_io as _unbinned_io
 from . import writer_sparse as _sp
 from . import _verus_native as _vn
 
@@ -438,6 +439,9 @@ def _dump_meta_to_h5(parent: h5py.Group, name: str, meta_dict: dict[str, Any]) -
     raw = pickle.dumps(meta_dict, protocol=pickle.HIGHEST_PROTOCOL)
     arr = np.frombuffer(raw, dtype=np.uint8)
     grp = parent.create_group(name)
+    # WUMS v1 reads an ordinary pickle byte stream from pickle_data.
+    # Standalone cards carry no persistent HDF5 links.
+    grp.attrs["narf_h5py_pickle_protocol_version"] = 1
     grp.create_dataset("pickle_data", data=arr, compression="gzip")
 
 
@@ -1161,6 +1165,7 @@ class JaxFitInputData:
         symmetric_tensor: bool = True,
         systematic_type: str = "log_normal",
         external_terms: Optional[list[dict[str, Any]]] = None,
+        unbinned_terms: Optional[list[Any]] = None,
         auxiliary: Optional[dict[str, dict[str, Any]]] = None,
         dtype: Any = jnp.float64,
     ) -> "JaxFitInputData":
@@ -1276,6 +1281,7 @@ class JaxFitInputData:
         obj.mcstat_folded_syst_idx = None
 
         obj.axis_procs = SimpleAxis.str_category(obj.procs, name="processes")
+        obj.unbinned_terms = list(unbinned_terms) if unbinned_terms is not None else []
         obj.external_terms = list(external_terms) if external_terms is not None else []
         obj.mcstat_moment_variance = {
             t["name"]: t["mcstat_variance"]
@@ -1590,6 +1596,7 @@ class JaxFitInputData:
                     raise ValueError("Invalid systgroupidxs: systematic index out of bounds")
             self.axis_procs = SimpleAxis.str_category(self.procs, name="processes")
 
+            self.unbinned_terms = _unbinned_io.read_unbinned_terms_from_h5(f.get("unbinned_terms"))
             self.external_terms = read_external_terms_from_h5(f.get("external_terms"))
             self.mcstat_moment_variance: dict[str, str] = {}
             if "external_terms" in f:
@@ -1961,6 +1968,7 @@ class SimpleTensorWriter:
         self.dict_pseudodata: dict[str, dict[str, np.ndarray]] = {}
         self.auxiliary: list[AuxiliaryBundle] = []
         self.external_terms: list[dict[str, Any]] = []
+        self.unbinned_terms: list[dict[str, Any]] = []
         self.mcstat_moment_variance: dict[str, str] = {}
 
     def add_channel(
@@ -2517,6 +2525,12 @@ class SimpleTensorWriter:
         """Book the negative continuous-M quadratic with its variance convention."""
         _external_writer.moment(self, M, param_names, variance, name)
 
+    def add_unbinned_term(self, name, config, params, datasets, param_defaults=None,
+                          param_prior_sigmas=None, param_prior_means=None, param_is_poi=None):
+        """Add a per-candidate likelihood and its named parameter declarations."""
+        _unbinned_io.book(self, name, config, params, datasets, param_defaults,
+                          param_prior_sigmas, param_prior_means, param_is_poi)
+
     def add_dummy_channel(self, name="unbinned", process="unbinned"):
         """Provide a unit Asimov bin with no MC variance for standalone terms."""
         import hist
@@ -2766,6 +2780,7 @@ class SimpleTensorWriter:
 
                 _folds.write_folds(self, f, norm, logk, ordered_channels, procs, systs)
             _external_writer.write(self, f)
+            _unbinned_io.write_unbinned_terms_group(f, self.unbinned_terms, self.chunkSize)
             write_auxiliary_to_h5(f, self.auxiliary, maxChunkBytes=self.chunkSize)
 
         return outpath
