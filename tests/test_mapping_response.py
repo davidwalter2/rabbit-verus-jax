@@ -392,3 +392,84 @@ def test_external_residual_response_and_batching(tmp_path):
     fit.cov = np.zeros_like(original)
     with pytest.raises(ValueError, match="floating parameters"):
         fit.mapping_chi2(_Identity())
+
+
+def test_residual_eigh_and_fallback(monkeypatch):
+    import jax
+    from rabbit_jax import observables as obs
+
+    # Off-diagonal response, mixed-sign remainder. Compare the projection
+    # matrices since eigenvectors need not agree in sign.
+    c = np.array([[2., .4], [.4, 1.]])
+    response = np.array([[.25, .125], [.125, .5]])
+    v = np.array([[2., 1.], [1., 12.]])
+    device = jax.local_devices()[0]
+    monkeypatch.setattr(obs, "_residual_device", lambda n, opts: device)
+    eigenvalues, q = obs._device_spectrum(c, response, v, None)
+    want = c - response @ v @ response.T
+    assert eigenvalues[0] < 0. < eigenvalues[1]
+    np.testing.assert_allclose((q * eigenvalues) @ q.T, want, rtol=1.e-12, atol=1.e-14)
+    np.testing.assert_allclose(q.T @ q, np.eye(2), atol=1.e-14)
+    fit = _debiased(4, "lite")
+    fit.x = np.array([1.25, .45])
+    fit.compute_postfit_covariances("fisher")
+    _, reference = fit._residual_response_modes(fit.cov)
+    assert reference.shape[1] > 0
+
+    def fail(*args):
+        raise RuntimeError("RESOURCE_EXHAUSTED")
+
+    for eig in (fail, lambda *args: (np.ones(2), np.full((2, 2), np.nan))):
+        monkeypatch.setattr(obs, "_residual_eigh", eig)
+        _, actual = fit._residual_response_modes(fit.cov)
+        np.testing.assert_allclose(actual @ actual.T, reference @ reference.T, rtol=1.e-11, atol=1.e-14)
+
+    def unrelated(*args):
+        raise RuntimeError("unrelated")
+
+    monkeypatch.setattr(obs, "_residual_eigh", unrelated)
+    with pytest.raises(RuntimeError, match="unrelated"):
+        obs._device_spectrum(c, response, v, None)
+
+
+def test_residual_budget_and_device(monkeypatch):
+    from types import SimpleNamespace
+    from rabbit_jax import observables as obs
+    gpu = SimpleNamespace(platform="gpu")
+    other = SimpleNamespace(platform="gpu")
+    cpu = SimpleNamespace(platform="cpu")
+    calls = []
+
+    def memory(devices):
+        calls.append(devices)
+        return free
+
+    monkeypatch.setattr(obs._shards, "devices", lambda opts: opts)
+    monkeypatch.setattr(obs._shards, "free_memory", memory)
+    assert obs._residual_device(511, (gpu,)) is None
+    assert obs._residual_device(512, (cpu,)) is None
+    assert obs._residual_device(16384, (gpu,)) is None
+    assert not calls
+    budget = 24 * 512**2 * 8
+    for free in (None, 0, budget - 1):
+        assert obs._residual_device(512, (gpu, other)) is None
+    free = budget
+    assert obs._residual_device(512, (gpu, other)) is gpu
+    assert len(calls) == 4
+    assert all(len(selected) == 1 and selected[0] is gpu for selected in calls)
+
+
+def test_residual_score_reuse_and_invalidation():
+    fit = _debiased(4, "lite")
+    fit.x = np.array([1.25, .45])
+    fit.compute_postfit_covariances("fisher")
+    scorer = fit._jit_residual_scores
+    _, modes0 = fit._residual_response_modes(fit.cov)
+    fit.set_nobs(.8 * fit.nobs_np)
+    _, modes1 = fit._residual_response_modes(fit.cov)
+    assert fit._jit_residual_scores is scorer
+    assert not np.allclose(modes0 @ modes0.T, modes1 @ modes1.T)
+    fit._build_jit_kernels()
+    assert fit._jit_residual_scores is not scorer
+    _, rebuilt = fit._residual_response_modes(fit.cov)
+    np.testing.assert_allclose(modes1 @ modes1.T, rebuilt @ rebuilt.T, rtol=1.e-12, atol=1.e-15)

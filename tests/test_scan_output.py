@@ -223,3 +223,15 @@ def test_scan_edm_at_displaced_point(mode):
         assert np.isfinite(expected) and expected > 1.e-3
         actual = fit._scan_point_edm(active)
         np.testing.assert_allclose(actual, expected, rtol=1.e-12, atol=0.)
+
+
+def test_no_edm_skips_scan_point_solve(monkeypatch):
+    fit = _model(covMode="fisher", noEDM=True)
+    fit.minimize()
+    saved = fit.cov.copy()
+    assert np.all(np.diag(saved) > 0.)
+    monkeypatch.setattr(fit, "_scan_point_edm", lambda *args: pytest.fail("EDM disabled"))
+    scan = fit.nll_scan_result("sig", scan_range=.5, n_points=3, centered=True)
+    np.testing.assert_array_equal(scan["edms"], np.zeros(3))
+    assert np.all(np.isfinite(scan["delta_nll"]))
+    np.testing.assert_array_equal(saved, fit.cov)

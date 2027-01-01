@@ -1925,6 +1925,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         # Lazy-compiled split-meat, linearized HVP/Fisher/split-meat, GPU Cholesky, no-bbb Hessian, and global-impact kernels
         self._jit_split_meat_chunk: Optional[Callable[..., Any]] = None
+        self._jit_residual_scores = wrap(self._residual_score_rows)
         self._jit_hessp_no_bbb_chunk: Optional[Callable[..., Any]] = None
         self._jit_beta_jvp_single: Optional[Callable[..., Any]] = None
         self._jit_beta_jvp_batch: Optional[Callable[..., Any]] = None
@@ -3934,7 +3935,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self.status = 0 if (bool(getattr(res, "success", False)) or grad_norm < 1e-6) else 1
         else:
             if _scan_edm_only:
-                edm = self.edmval = self._scan_point_edm(active)
+                edm = self.edmval = 0.0 if eff_no_edm else self._scan_point_edm(active)
             else:
                 edm, _ = self._compute_cov_and_edm()
             if eff_no_edm:

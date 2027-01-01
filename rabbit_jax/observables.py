@@ -14,9 +14,51 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import _verified_kernels as vk
+from . import response_shards as _shards
+from .bin_dgemm import _is_oom_error
 from .diagnostics import chi2_pseudo_inverse
 
 logger = logging.getLogger(__name__)
+
+
+# Two matrix products and the eigensolver work arrays share the lead
+# device with the fit. This estimate is for FP64 and leaves half of
+# the available space for the model and solver workspace.
+_RESIDUAL_MIN_DIM = 512
+
+
+def _residual_device(n, options):
+    if n < _RESIDUAL_MIN_DIM or not jax.config.x64_enabled:
+        return None
+    lead = _shards.devices(options)[0]
+    required = 12 * n * n * 8
+    if lead.platform != "gpu" or required > (12 << 30):
+        return None
+    free = _shards.free_memory((lead,))
+    return lead if free is not None and required <= free // 2 else None
+
+
+@jax.jit
+def _residual_eigh(cov, response, middle):
+    missing = cov - (response @ middle) @ response.T
+    return jnp.linalg.eigh(0.5 * (missing + missing.T), symmetrize_input=False)
+
+
+def _device_spectrum(cov, response, middle, options):
+    device = _residual_device(len(cov), options)
+    if device is None:
+        return None
+    try:
+        args = jax.device_put((cov, response, middle), device)
+        values, vectors = jax.device_get(_residual_eigh(*args))
+        if np.all(np.isfinite(values)) and np.all(np.isfinite(vectors)):
+            return values, vectors
+        logger.warning("Non-finite histogram residual eigensystem on GPU, retrying on CPU")
+    except (RuntimeError, MemoryError) as exc:
+        if not isinstance(exc, MemoryError) and not _is_oom_error(exc):
+            raise
+        logger.warning("Out of GPU memory for histogram residuals, retrying on CPU")
+    return None
 
 
 class ObservableUncertaintyMixin:
@@ -905,6 +947,24 @@ class ObservableUncertaintyMixin:
 
         return exp, aux
 
+    def _residual_score_rows(self, x, rows, nobs, lognobs, varnobs, x0, beta0, mt):
+        # Form D V D^T in bounded blocks. Neither mixed Jacobian is
+        # materialized, including for full per-process BB templates.
+        del lognobs
+        pull = self._build_grad_vars_vjp(x, nobs, varnobs, x0, beta0, mt)
+        _, push = jax.vjp(pull, jnp.zeros_like(x))
+        vx = vk.inv_precision_to_var(self.cw)
+        vn = jnp.maximum(nobs, 0.) if varnobs is None else varnobs
+        vb = self.bbstat.residuals_beta0_variance(beta0) if beta0 is not None else None
+
+        def apply(row):
+            dx, dn, db = pull(row)
+            stat = (jnp.linalg.solve(self.data_cov_inv_j, dn)
+                    if self.covarianceFit else vn * dn)
+            return push((vx * dx, stat, None if db is None else vb * db))[0]
+
+        return jax.vmap(apply)(rows)
+
     def _residual_response_modes(self, cov: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return the inverse bread A and a factor for unpropagated covariance.
 
@@ -935,32 +995,18 @@ class ObservableUncertaintyMixin:
         if not np.any(cov):
             return response, np.empty((self.npar, 0), dtype=np.float64)
 
-        @jax.jit
-        def score_rows(x, rows, nobs, lognobs, varnobs, x0, beta0, mt):
-            # Form D V D^T in bounded blocks. Neither mixed Jacobian is
-            # materialized, including for full per-process BB templates.
-            del lognobs
-            pull = self._build_grad_vars_vjp(x, nobs, varnobs, x0, beta0, mt)
-            _, push = jax.vjp(pull, jnp.zeros_like(x))
-            vx = vk.inv_precision_to_var(self.cw)
-            vn = jnp.maximum(nobs, 0.) if varnobs is None else varnobs
-            vb = self.bbstat.residuals_beta0_variance(beta0) if beta0 is not None else None
-
-            def apply(row):
-                dx, dn, db = pull(row)
-                stat = (jnp.linalg.solve(self.data_cov_inv_j, dn)
-                        if self.covarianceFit else vn * dn)
-                return push((vx * dx, stat, None if db is None else vb * db))[0]
-
-            return jax.vmap(apply)(rows)
-
         x = jnp.asarray(self.x, dtype=self.dtype)
         middle = self._assemble_hessian_chunked(
-            score_rows, x, self._current_args(), block=np.arange(self.npar), extra_factor=2.,
+            self._jit_residual_scores, x, self._current_args(), block=np.arange(self.npar), extra_factor=2.,
         )
-        missing = cov - (response @ middle) @ response.T
-        del middle
-        values, vectors = eigh(0.5 * (missing + missing.T), overwrite_a=True, driver="evd")
+        spectrum = _device_spectrum(cov, response, middle, self.options)
+        if spectrum is None:
+            missing = cov - (response @ middle) @ response.T
+            del middle
+            values, vectors = eigh(0.5 * (missing + missing.T), overwrite_a=True, driver="evd")
+        else:
+            del middle
+            values, vectors = spectrum
         keep = values > 0.
         return response, vectors[:, keep] * np.sqrt(values[keep])
 
