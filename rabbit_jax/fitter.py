@@ -4094,23 +4094,36 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self._profile_beta()
 
         grad_norm = float(np.linalg.norm(res.jac)) if hasattr(res, "jac") and np.all(np.isfinite(res.jac)) else float("inf")
+        finite = np.isfinite(grad_norm) and np.isfinite(getattr(res, "fun", np.nan))
+        optimizer_ok = finite and (bool(getattr(res, "success", False)) or grad_norm < 1e-6)
+        # A large absolute gradient can correspond to negligible displacement
+        # on high-statistics data. Keep explicit iteration stops and the
+        # covariance-free off-centre scan path separate from this check.
+        recheck = (not optimizer_ok and not _scan_edm_only and finite
+                   and (eff_maxiter is None or getattr(res, "nit", 0) < eff_maxiter))
         if eff_no_hessian or (compute_postfit is False):
             edm = 0.0
             self.edmval = 0.0
             self.cov = np.zeros((self.npar, self.npar), dtype=np.float64)
             self.cov_curv = None
             self.bread = None
-            self.status = 0 if (bool(getattr(res, "success", False)) or grad_norm < 1e-6) else 1
+            if recheck and compute_postfit is not False:
+                # Nested projected and asymmetric fits check their own stops.
+                from .saturated_projection import _stationary
+                optimizer_ok = _stationary(self, None)
+            self.status = 0 if optimizer_ok else 1
         else:
             if _scan_edm_only:
                 edm = self.edmval = 0.0 if eff_no_edm else self._scan_point_edm(active)
             else:
                 edm, _ = self._compute_cov_and_edm()
+            stationary = np.isfinite(edm) and 0.0 <= edm < 1e-5
             if eff_no_edm:
+                # Covariance computation already evaluated the decrement.
                 self.edmval = 0.0
-                self.status = 0 if (bool(getattr(res, "success", False)) or grad_norm < 1e-6) else 1
+                self.status = 0 if optimizer_ok or (recheck and stationary) else 1
             else:
-                self.status = 0 if np.isfinite(edm) and 0.0 <= edm < 1e-5 else 1
+                self.status = 0 if stationary else 1
         self._save_optimizer_snapshot("converged" if self.status == 0 else "stopped")
         reported_edm = np.nan if eff_no_edm or eff_no_hessian or compute_postfit is False else edm
         logger.info(
@@ -4266,7 +4279,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         with self._profile_state(param):
             self.x[idx] = float(value)
             # An unconstrained signal-only nuisance can be flat at zero signal.
-            self.minimize(mcstat_warm_start=False, compute_postfit=False)
+            self.minimize(mcstat_warm_start=False, no_hessian=True)
             if self.status != 0:
                 raise ProfileFitError("The conditional fit did not converge.")
             return self.reduced_nll()

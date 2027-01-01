@@ -302,7 +302,7 @@ def test_prefit_only_rejects_significance_before_loading_card(capsys):
     assert "--significance requires a postfit point" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("bb", ["none", "lite", "full"])
+@pytest.mark.parametrize("bb", ["none", "lite", "lite_ncg", "full"])
 def test_ordinary_histogram_chi2_without_postfit_hessian(bb, tmp_path, monkeypatch):
     """The profiled score projection uses no parameter covariance."""
     import hist
@@ -325,10 +325,10 @@ def test_ordinary_histogram_chi2_without_postfit_hessian(bb, tmp_path, monkeypat
     writer.add_process(sample([40., 40., 58., 33.]), "bg", "obs")
     writer.add_norm_systematic("bkg", "bg", "obs", 1.15)
     path = writer.write(tmp_path, "ordinary")
-    opts = ["--noBinByBinStat"] if bb == "none" else ["--binByBinStatMode", bb]
-    if bb == "lite":
-        # On this card trust-exact stalls above the gradient threshold.
-        # Use the same convergent Newton-CG solve for both comparisons.
+    mode = "lite" if bb == "lite_ncg" else bb
+    opts = ["--noBinByBinStat"] if bb == "none" else ["--binByBinStatMode", mode]
+    if bb == "lite_ncg":
+        # Compare both the default precision-limited stop and Newton-CG.
         opts += ["--minimizerMethod", "trust-ncg", "--minimizerGtol", "1.e-8"]
 
     def run(label, *flags):

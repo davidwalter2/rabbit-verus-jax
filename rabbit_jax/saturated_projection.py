@@ -200,11 +200,23 @@ def _stationary(fit, block, spectral=None):
         def apply(v):
             direction = np.zeros(fit.npar)
             direction[active] = v
-            return fit.loss_hessp(direction)[active]
+            product = fit.loss_hessp(direction)[active]
+            curvature = v @ product
+            if not np.isfinite(curvature) or (v.any() and curvature <= 0.):
+                raise np.linalg.LinAlgError("Invalid curvature along a CG direction")
+            return product
 
         operator = LinearOperator((len(active), len(active)), matvec=apply, dtype=np.float64)
-        step, failed = cg(operator, gradient, maxiter=64, atol=0., rtol=1.e-7)
-        if failed or not np.isfinite(step).all():
+        # Use a bounded number of products even on production-sized models.
+        # Check the actual residual as the CG recurrence can lose precision.
+        try:
+            step, failed = cg(operator, gradient, maxiter=min(512, max(64, 2 * len(active))),
+                              atol=0., rtol=1.e-7)
+            if failed or not np.isfinite(step).all():
+                return False
+            if np.linalg.norm(apply(step) - gradient) > 1.e-6 * np.linalg.norm(gradient):
+                return False
+        except np.linalg.LinAlgError:
             return False
     else:
         block = np.asarray(block)

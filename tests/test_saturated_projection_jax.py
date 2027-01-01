@@ -452,3 +452,51 @@ def test_projected_test_needs_a_successful_parent(tmp_path, kind):
         assert (out["status"], out["covstatus"]) == (1, 0)
         assert "chi2" not in bucket
         assert not any("saturated" in key for key in bucket)
+
+
+@pytest.mark.parametrize("flags", [[], ["--noEDM"], ["--noHessian"], ["--noHessian", "--noEDM"]])
+def test_high_statistics_parent(tmp_path, flags):
+    """An absolute gradient threshold can reject a very precise Poisson minimum."""
+    import h5py
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    scale = 1.e7
+    w = TensorWriter()
+    w.add_channel([SimpleAxis.integer(0, 2, name=s) for s in ("a", "b")])
+    w.add_data(scale * DATA.reshape(2, 2), "ch0")
+    w.add_process(scale * YIELD.reshape(2, 2), "testsignal", signal=True)
+    card = w.write(tmp_path)
+    common = [str(card), "-t", "0", "--unblind", ".*", "--noBinByBinStat",
+              "-m", "Project", "ch0", "a", "--saveHists"]
+    totals = scale * np.array([48., 20.])
+    main = scale * np.array([40., 25.]) * (68. / 65.)
+    deviance = 2 * np.sum(xlogy(totals, totals / main) - totals + main)
+    for label, extra in (("early", ["--minimizerMaxiter", "1"]), ("done", [])):
+        dest = tmp_path / label
+        snap = tmp_path / (label + ".hdf5")
+        assert cli.main([*common, "-o", str(dest), "--snapshotFile", str(snap),
+                         "--computeSaturatedProjectionTests", *flags, *extra]) == 0
+        with h5py.File(dest / "fitresults.hdf5") as f, h5py.File(snap) as s:
+            result = io_tools.get_fitresult(f)
+            group = result["mappings"]["Project ch0 a"]
+            if label == "early":
+                assert result["status"] == 1 and s.attrs["reason"] == "stopped"
+                assert "chi2_saturated" not in group and "chi2" not in group
+            else:
+                assert result["status"] == 0 and s.attrs["reason"] == "converged"
+                assert group["chi2_saturated"] == pytest.approx(deviance, rel=1.e-10)
+                assert np.isfinite(group["chi2"])
+                if flags:
+                    assert np.isnan(result["edmval"])
+                if "--noHessian" in flags:
+                    assert "cov" not in result and result["covstatus"] == 0
+
+    # A converged point remains usable for a covariance-free score test.
+    dest = tmp_path / "reload"
+    assert cli.main([*common, "-o", str(dest), "--noFit", "--noHessian",
+                     "--externalPostfit", str(snap)]) == 0
+    with h5py.File(dest / "fitresults.hdf5") as f:
+        result = io_tools.get_fitresult(f)
+        assert result["status"] == 0
+        assert np.isfinite(result["mappings"]["Project ch0 a"]["chi2"])

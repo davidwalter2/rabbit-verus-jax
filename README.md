@@ -225,6 +225,15 @@ output and reuse of a saved point without a new evaluation. The centre
 of each scan uses that same value. Other points retain their own EDM
 when evaluated. Check the fit status before interpreting a minimum.
 
+On high-statistics samples the optimizer can reach machine precision
+while the absolute gradient is still large. With `--noHessian`, a fit
+that stops this way checks the remaining distance using the optimizer's
+curvature or a bounded number of Hessian-vector products. With
+`--noEDM` and a covariance calculation it can reuse the distance already
+computed there. The fallback requires a finite, nonnegative EDM below
+0.00001. It keeps the reported EDM unavailable and respects an explicit
+iteration limit.
+
 When `--noFit` recalculates the EDM, it checks the distance to the
 minimum in the local quadratic approximation. For ordinary fits with
 score projection the limit is 0.01 standard deviations. For fits using

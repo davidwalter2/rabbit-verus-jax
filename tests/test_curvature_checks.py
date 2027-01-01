@@ -100,3 +100,55 @@ def test_failed_significance_profile_restores_nominal_state(monkeypatch):
     fit.status = 1
     with pytest.raises(ProfileFitError, match="nominal fit"):
         fit.significance("sig")
+
+
+def test_matrix_free_stationarity():
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    weights = np.geomspace(1., 1.e3, 160)
+    mask = np.zeros(161, dtype=bool)
+    mask[0] = True
+    grad = np.full(161, 1.e-4)
+    grad[0] = np.nan
+    calls = []
+
+    def hvp(direction):
+        assert direction[0] == 0.
+        calls.append(1)
+        return np.r_[np.nan, weights * direction[1:]]
+
+    fit = SimpleNamespace(npar=161, frozen_mask=mask, loss_hessp=hvp,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., grad))
+    assert .5 * np.sum(grad[1:]**2 / weights) < 1.e-5
+    assert _stationary(fit, None)
+    assert 64 < len(calls) <= 321
+    grad[1:] = 1.
+    assert not _stationary(fit, None)
+    grad[1:] = 0.
+    grad[1] = 1.e-4
+    for bad in (np.nan, 0., -1.):
+        weights[0] = bad
+        assert not _stationary(fit, None)
+
+
+def test_precision_limited_conditional_refit(monkeypatch):
+    from types import SimpleNamespace
+    from rabbit_jax.fitter import ProfileFitError
+
+    card = _card(2)
+    fit = JaxFitter(card, Mu(card), _default_options(noBinByBinStat=True))
+    # Exercise the optimizer-stop policy independently of SciPy's stop messages.
+    result = SimpleNamespace(success=False, fun=1., jac=np.array([.01]),
+                             hess=np.array([[1.e8]]), nit=1)
+    monkeypatch.setattr(fit, "_minimize_unconstrained_leg", lambda *a, **kw: result)
+    monkeypatch.setattr(fit, "loss_val_grad", lambda: (1., np.array([1., .01])))
+    assert np.isfinite(fit.profiled_nll_at_poi("sig", 0.))
+    fit.options.minimizerMaxiter = 1
+    with pytest.raises(ProfileFitError, match="conditional"):
+        fit.profiled_nll_at_poi("sig", 0.)
+    # Invalid trust-region trials can have an infinite loss and a zero Jacobian.
+    result.fun, result.jac[:] = np.inf, 0.
+    with pytest.raises(ProfileFitError, match="conditional"):
+        fit.profiled_nll_at_poi("sig", 0.)
