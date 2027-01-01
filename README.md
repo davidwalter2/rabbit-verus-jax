@@ -234,9 +234,18 @@ computed there. The fallback requires a finite, nonnegative EDM below
 0.00001. It keeps the reported EDM unavailable and respects an explicit
 iteration limit. Unconstrained asymmetric impact refits under
 `--noHessian` or `--noEDM` use the same bounded check on a precision
-stop. A failed refit still gives a warning and a NaN shift. The iterative
-check can be inconclusive on ill-conditioned models. If the nominal
-fit reports a failed solve, refit with the postfit Hessian enabled.
+stop. A failed refit still gives a warning and a NaN shift.
+
+For a precision stop without optimizer curvature, including a conditional
+significance fit, the check uses one Hessian-vector product per floating
+parameter up to 512 parameters. It examines the eigenvalues and gradient
+in this temporary block (at most 2 MiB) without computing a covariance.
+Larger models use at most 512 conjugate-gradient iterations and a residual
+check. If the iterative solve is inconclusive and a dense Hessian fits
+in memory, retry with `--minimizerMethod trust-exact` and omit
+`--precondition`. On a GPU, also set `RABBIT_SCIPY_TRUST_EXACT=1` in the
+environment. This selects the SciPy optimizer that returns its final
+curvature in the fit coordinates.
 
 When `--noFit` recalculates the EDM, it checks the distance to the
 minimum in the local quadratic approximation. For ordinary fits with

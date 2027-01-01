@@ -106,10 +106,12 @@ def test_matrix_free_stationarity(monkeypatch, caplog):
     from types import SimpleNamespace
     from rabbit_jax.saturated_projection import _stationary
 
-    weights = np.geomspace(1., 1.e3, 160)
-    mask = np.zeros(161, dtype=bool)
+    # One more floating parameter than the budget for the spectral check.
+    n = 513
+    weights = np.geomspace(1., 1.e3, n)
+    mask = np.zeros(n + 1, dtype=bool)
     mask[0] = True
-    grad = np.full(161, 1.e-4)
+    grad = np.full(n + 1, 1.e-4)
     grad[0] = np.nan
     calls = []
 
@@ -118,12 +120,12 @@ def test_matrix_free_stationarity(monkeypatch, caplog):
         calls.append(1)
         return np.r_[np.nan, weights * direction[1:]]
 
-    fit = SimpleNamespace(npar=161, frozen_mask=mask, loss_hessp=hvp,
+    fit = SimpleNamespace(npar=n + 1, frozen_mask=mask, loss_hessp=hvp,
                           minimizer_result=SimpleNamespace(fun=1.),
                           loss_val_grad=lambda: (1., grad))
     assert .5 * np.sum(grad[1:]**2 / weights) < 1.e-5
     assert _stationary(fit, None)
-    assert 64 < len(calls) <= 321
+    assert 64 < len(calls) <= 513
     grad[1:] = 1.
     assert not _stationary(fit, None)
     grad[1:] = 0.
@@ -133,11 +135,15 @@ def test_matrix_free_stationarity(monkeypatch, caplog):
         assert not _stationary(fit, None)
     assert "invalid curvature" in caplog.text
     weights[0] = 1.
+    # This step solves the system exactly. Reject the nonzero CG status
+    # independently of the residual and EDM checks.
     monkeypatch.setattr("scipy.sparse.linalg.cg",
-                        lambda op, g, **kw: (np.zeros_like(g), kw["maxiter"]))
+                        lambda op, g, **kw: (g.copy(), kw["maxiter"]))
     assert not _stationary(fit, None)
-    assert "CG status 320" in caplog.text
+    assert "CG status 512" in caplog.text
     assert "--minimizerMethod trust-exact" in caplog.text
+    assert "RABBIT_SCIPY_TRUST_EXACT=1" in caplog.text
+    assert "without preconditioning" in caplog.text
     assert "postfit Hessian enabled" not in caplog.text
     caplog.clear()
     monkeypatch.setattr("scipy.sparse.linalg.cg", lambda op, g, **kw: (np.full_like(g, np.nan), 0))
@@ -168,3 +174,54 @@ def test_precision_limited_conditional_refit(monkeypatch):
     result.fun, result.jac[:] = np.inf, 0.
     with pytest.raises(ProfileFitError, match="conditional"):
         fit.profiled_nll_at_poi("sig", 0.)
+
+
+@pytest.mark.parametrize("n", [64, 124, 512])
+def test_stationarity_for_mixed_curvature_scales(n):
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    # The condition number is large enough that CG can need more than
+    # two products per parameter. Both the optimum and its distance are known.
+    diagonal = np.geomspace(1., 1.e6, n)
+    gradient = np.full(n, 1.e-4)
+    frozen = np.zeros(n + 1, dtype=bool)
+    frozen[2] = True
+    calls = []
+
+    def hvp(direction):
+        assert direction[2] == 0.
+        calls.append(1)
+        return np.insert(diagonal * direction[~frozen], 2, np.nan)
+
+    fit = SimpleNamespace(npar=n + 1, frozen_mask=frozen, loss_hessp=hvp,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., np.insert(gradient, 2, np.nan)))
+    assert .5 * np.sum(gradient**2 / diagonal) < 1.e-5
+    assert _stationary(fit, None)
+    assert len(calls) <= n
+    gradient[0] = .01
+    assert not _stationary(fit, None)
+
+
+def test_stationarity_checks_flat_and_invalid_hvp_directions():
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    grad = np.array([1.e-4, 0.])
+    weights = np.array([1., 0.])
+
+    def hvp(p):
+        return np.multiply(weights, p, out=np.zeros_like(p), where=p != 0.)
+
+    fit = SimpleNamespace(npar=2, frozen_mask=np.zeros(2, bool), loss_hessp=hvp,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., grad))
+    assert _stationary(fit, None)
+    grad[1] = 1.e-4
+    assert not _stationary(fit, None)
+    grad[1] = 0.
+    # The score does not probe this direction, but it can hide a saddle.
+    for bad in (-1., np.nan, np.inf):
+        weights[1] = bad
+        assert not _stationary(fit, None)

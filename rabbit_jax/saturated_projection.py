@@ -181,8 +181,8 @@ def _spectral_block(block):
 def _stationary(fit, block, spectral=None):
     """Check a precision-limited optimizer stop without publishing a covariance.
 
-    Use the final trust-region curvature if available. For a matrix-free
-    optimizer a few HVPs suffice to check the Newton decrement. A flat
+    Reuse the optimizer curvature when available. Otherwise check small
+    active blocks directly and use bounded CG for larger models. A flat
     direction is acceptable only if it also carries no score.
     """
     result = fit.minimizer_result
@@ -194,6 +194,18 @@ def _stationary(fit, block, spectral=None):
         return False
     if block is None:
         block = getattr(result, "hess", None)
+    # Ill-conditioned problems can take more CG iterations than there
+    # are parameters, even near a good minimum. If the existing product
+    # budget covers every active column, use the rank-aware check below.
+    # This transient block occupies at most 2 MiB and excludes frozen rows.
+    budget = 512
+    if block is None and 0 < len(active) <= budget:
+        block = np.empty((len(active), len(active)))
+        direction = np.zeros(fit.npar)
+        for j, idx in enumerate(active):
+            direction[idx] = 1.
+            block[:, j] = fit.loss_hessp(direction)[active]
+            direction[idx] = 0.
     if block is None:
         from scipy.sparse.linalg import LinearOperator, cg
 
@@ -210,11 +222,11 @@ def _stationary(fit, block, spectral=None):
         # Use a bounded number of products even on production-sized models.
         # Check the actual residual as the CG recurrence can lose precision.
         try:
-            step, failed = cg(operator, gradient, maxiter=min(512, max(64, 2 * len(active))),
-                              atol=0., rtol=1.e-7)
+            step, failed = cg(operator, gradient, maxiter=budget, atol=0., rtol=1.e-7)
             if failed:
                 logger.warning("Matrix-free stationarity check failed (CG status %s). "
-                               "If a dense Hessian fits in memory, try --minimizerMethod trust-exact.",
+                               "If a dense Hessian fits in memory, try SciPy without preconditioning "
+                               "(RABBIT_SCIPY_TRUST_EXACT=1 and --minimizerMethod trust-exact).",
                                failed)
                 return False
             if not np.isfinite(step).all():

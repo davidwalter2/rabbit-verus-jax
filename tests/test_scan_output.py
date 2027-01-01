@@ -545,3 +545,51 @@ def test_significance_needs_both_minima(tmp_path, case, scale):
         residual = (100 * np.exp(t * logk) - 130) / 130
         q0 = 2 * scale * 130 * (residual - np.log1p(residual)) + t**2
         np.testing.assert_allclose(z("sig")**2, q0, rtol=1.e-9)
+
+
+@pytest.mark.parametrize("n, seed", [(64, 1), (124, 2)])
+def test_significance_with_different_nuisance_scales(tmp_path, n, seed):
+    """Solve the coupled Poisson score without the fitter."""
+    from scipy.optimize import root
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    rng = np.random.default_rng(seed)
+    m = 80
+    slopes = rng.standard_normal((m, n)) * np.geomspace(1.e-4, .05, n)
+    b = np.full(m, 1.e6)
+    signal = rng.uniform(.01, .05, m) * b
+    data = b + signal
+    w = TensorWriter()
+    w.add_channel([SimpleAxis(name="x", size=m)], "obs")
+    w.add_process(signal, "sig", "obs", signal=True)
+    w.add_process(b, "bkg", "obs")
+    for i, slope in enumerate(slopes.T):
+        up = b * np.exp(slope)
+        w.add_systematic(up, f"b{i:03d}", "bkg", "obs")
+    w.add_data(data, "obs")
+    path = w.write(tmp_path, "model")
+    assert cli.main([str(path), "-o", str(tmp_path), "-t", "0", "--unblind", ".*",
+                     "--noBinByBinStat", "--noChi2", "--significance", "sig"]) == 0
+
+    # At signal=1 and all nuisances zero the nominal NLL is minimized exactly.
+    def score(theta):
+        return theta + slopes.T @ (b * np.expm1(slopes @ theta) - signal)
+
+    def jac(theta):
+        return np.eye(n) + slopes.T @ ((b * np.exp(slopes @ theta))[:, None] * slopes)
+
+    fit = root(score, np.zeros(n), jac=jac, tol=1.e-11)
+    theta = fit.x
+    assert np.max(np.abs(score(theta))) < 1.e-6
+    residual = (b * np.expm1(slopes @ theta) - signal) / data
+    q0 = 2. * (data @ (residual - np.log1p(residual))) + theta @ theta
+    with h5py.File(tmp_path / "fitresults.hdf5") as f:
+        result = io_tools.get_fitresult(f)
+        assert result["status"] == 0
+        assert "sig" in result.get("significance", {})
+        z = result["significance"]["sig"]
+        z = z["Z"] if isinstance(z, dict) else z
+        np.testing.assert_allclose(z**2, q0, rtol=1.e-9)
