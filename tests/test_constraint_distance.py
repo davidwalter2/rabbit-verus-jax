@@ -143,8 +143,10 @@ def test_constrained_checkpoints(tmp_path, monkeypatch, iterations):
     fit.minimize()
     expected = "stopped" if iterations == 1 else "converged"
     assert fit.status == int(iterations == 1)
-    assert len(written) >= 2
-    assert all(reason == "periodic" for reason, _ in written[:-1])
+    assert len(written) >= 3
+    assert all(reason == "periodic" for reason, _ in written[:-2])
+    assert written[-2][0] == "unchecked"
+    np.testing.assert_array_equal(written[-2][1], fit.x)
     np.testing.assert_allclose(written[0][1], initial, rtol=0., atol=1.e-14)
     assert all(x[1] == initial[1] for _, x in written)
     assert written[-1][0] == expected
@@ -241,3 +243,57 @@ def test_close_faces_with_nonuniform_curvature():
     gain = .5 * mu**2 * eps**2 * gram / remaining
     np.testing.assert_allclose([f["release_dnll"] for f in fit["active"]], gain,
                                rtol=1.e-9, atol=1.e-14)
+
+
+@pytest.mark.parametrize("failure", ["hessian", "covariance"])
+def test_constrained_snapshot_before_curvature(tmp_path, monkeypatch, failure):
+    from rabbit_jax import constraints
+    from rabbit_jax.constraints import Bounds
+    from rabbit_jax.fitter import JaxFitter, _default_options
+    from rabbit_jax.param_models import Mu
+    from tests.test_loo_parity import _card
+
+    data = _card(2)
+    path = tmp_path / "restart.h5"
+    options = _default_options(
+        minimizerMethod="trust-constr", minimizerMaxiter=250,
+        precondition=True, preconditionParams=[".*"], preconditionBlocks="none",
+        snapshotFile=str(path), snapshotInterval=0., noBinByBinStat=True,
+        freezeParameters=["tilt"],
+    )
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), options,
+                    constraints=[Bounds(data, "sig<=0.9")])
+    fit.x[:] = [.72, -.45]
+    hessian = constraints.jax.hessian
+
+    def fail_hessian(fn, *args, **kwargs):
+        if getattr(fn, "__name__", "") == "total_loss_jax":
+            raise MemoryError("dense postfit Hessian")
+        return hessian(fn, *args, **kwargs)
+
+    def fail_covariance(*args, **kwargs):
+        raise ValueError("invalid curvature along a face")
+
+    with monkeypatch.context() as m:
+        if failure == "hessian":
+            m.setattr(constraints.jax, "hessian", fail_hessian)
+            with pytest.raises(MemoryError, match="dense postfit Hessian"):
+                fit.minimize()
+        else:
+            m.setattr(constraints, "face_held_covariance", fail_covariance)
+            with pytest.raises(ValueError, match="invalid curvature"):
+                fit.minimize()
+    with h5py.File(path) as h:
+        assert h.attrs["reason"] == "unchecked" and h.attrs["mcStatDebias"] == "none"
+        np.testing.assert_array_equal(h["frozen_mask"][...], [False, True])
+        point = h["x"][...]
+        assert abs(point[0] - .9) < 1.e-5 and point[1] == -.45
+
+    fit.load_fitresult(path)
+    assert fit._external_point_failed and not fit._external_point_complete
+    np.testing.assert_array_equal(fit.x, point)
+    fit.minimize(no_hessian=True)
+    assert fit.status == 0
+    with h5py.File(path) as h:
+        assert h.attrs["reason"] == "converged"
+        np.testing.assert_array_equal(h["x"][...], fit.x)

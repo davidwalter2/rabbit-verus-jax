@@ -480,10 +480,11 @@ class UnconstrainedMinimizerMixin:
         self._save_optimizer_snapshot("warm_start" if self._mcstat_debias_suspended else "unchecked")
         return res
 
-    def _save_optimizer_snapshot(self, reason: str) -> None:
+    def _save_optimizer_snapshot(self, reason: str, point: np.ndarray | None = None) -> None:
         if self.snapshot_file:
             try:
-                _write_snapshot_h5(self.snapshot_file, self.x, self.parms, reason=reason,
+                x = self.x if point is None else point
+                _write_snapshot_h5(self.snapshot_file, x, self.parms, reason=reason,
                                    frozen_mask=self.frozen_mask, mcstat=self._snapshot_mcstat())
             except Exception as exc:
                 logger.warning(f"Failed to write {reason} snapshot: {exc}")

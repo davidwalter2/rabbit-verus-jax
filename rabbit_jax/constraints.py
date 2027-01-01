@@ -1595,11 +1595,14 @@ def solve_trust_constr(
     compute_postfit: bool = True,
     compute_hessian: bool | None = None,
     on_iterate: Callable[[np.ndarray], None] | None = None,
+    before_hessian: Callable[[np.ndarray], None] | None = None,
 ) -> dict[str, Any]:
     """Solve a constrained minimization problem with SciPy ``trust-constr`` and JAX AD.
 
     When supplied, ``on_iterate`` receives an independent copy in the same
-    parameter coordinates as ``x0``, once per SciPy iteration.
+    parameter coordinates as ``x0``, once per SciPy iteration. The optional
+    ``before_hessian`` callback receives the final point in the same coordinates
+    before the dense postfit Hessian is formed.
 
     Features matching upstream ``rabbit`` 1:1:
     - Rejects non-constrained minimizers when hard constraints are supplied.
@@ -1948,6 +1951,8 @@ def solve_trust_constr(
     f_final, g_final = eval_loss_grad(x_curr)
     H_final: np.ndarray | None = None
     if eff_compute_hessian:
+        if before_hessian is not None:
+            before_hessian(x_curr.copy())
         H_final = np.array(
             jax.hessian(total_loss_jax)(jnp.asarray(x_curr, dtype=jnp.float64)),
             dtype=np.float64,

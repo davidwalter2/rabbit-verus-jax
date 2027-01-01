@@ -265,7 +265,11 @@ For hard constraints, `trust-constr` writes the final point to
 `--snapshotFile` and saves intermediate points when `--snapshotInterval`
 is positive (in hours). The file contains the fitter's parameter values
 after undoing any preconditioning, including the original frozen values.
-A profile scan leaves this file intact.
+If the fit requests a dense postfit Hessian, the solver saves the final
+point as `unchecked` before building that matrix. This gives you a
+restart point even if the curvature calculation fails. A completed fit
+replaces the checkpoint with its final status. A profile scan leaves
+this file intact.
 
 With `--prefitOnly`, the fitter omits parameter impacts and keeps
 requested prefit histogram impacts. Scans and significances need a

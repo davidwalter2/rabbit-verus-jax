@@ -4007,6 +4007,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 ).maybe_snapshot
             res = solve_trust_constr(
                 on_iterate=periodic,
+                before_hessian=(lambda point: self._save_optimizer_snapshot("unchecked", point))
+                if self.snapshot_file else None,
                 loss_fn=lambda xv: self._compute_nll_jax(xv, *cur_args),
                 x0=self.x.copy(),
                 constraints=self.constraints,
