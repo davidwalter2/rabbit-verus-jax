@@ -912,7 +912,8 @@ def test_prefit_only_omits_parameter_impacts(no_hessian, monkeypatch):
     ["--saveHistsPerProcess", "--computeHistErrorsPerProcess"],
     ["--computeVariations"],
 ])
-def test_partial_covariance_transfer(outputs, tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("missing_kind", ["prior", "fixed", "free", "configured"])
+def test_partial_covariance_transfer(outputs, missing_kind, tmp_path, monkeypatch, caplog):
     """Predict a new observable from a fitted signal and an independent tilt."""
     import h5py
     from tests.test_david_report_fixes import _load_rabbit_fit_module
@@ -925,9 +926,16 @@ def test_partial_covariance_transfer(outputs, tmp_path, monkeypatch, caplog):
         h["cov"] = [[.04]]
 
     card = _card(4)
+    if missing_kind in ("free", "configured"):
+        card.constraintweights = np.zeros(1)
+    uncertainty = .7 if missing_kind == "configured" else 0.
+    tilt_sigma = 1. if missing_kind == "prior" else uncertainty
     fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
         allowNegativeParam=True, noBinByBinStat=True,
+        prefitUnconstrainedNuisanceUncertainty=uncertainty,
     ))
+    if missing_kind == "fixed":
+        fit.freeze_params("tilt")
     captured = {}
 
     class Bins(_Identity):
@@ -952,15 +960,21 @@ def test_partial_covariance_transfer(outputs, tmp_path, monkeypatch, caplog):
         fit, card, args, dataset_kind="pseudodata", nobs=card.data_obs,
         varnobs=None, do_blinding=False, mappings=[Bins()],
     )
-    assert "independent prefit variances for 1" in caplog.text
+    if missing_kind == "fixed":
+        assert "Holding 1 missing frozen" in caplog.text
+    else:
+        assert "independent prefit variances for 1" in caplog.text
+    assert ("zero prefit variance" in caplog.text) == (missing_kind == "free")
+    if missing_kind == "free":
+        assert "tilt" in caplog.text
     assert result["cov"] is None and result["covstatus"] == 0
     assert result["variances"][0] == .04 and np.isnan(result["variances"][1])
     assert "chi2" not in result["mappings"]["bins"]
     assert np.isfinite(result["mappings"]["bins"]["chi2_prefit"])
-    np.testing.assert_array_equal(fit.cov, np.diag([.04, 1.]))
+    np.testing.assert_array_equal(fit.cov, np.diag([.04, tilt_sigma**2]))
     norm = np.asarray(card.norm)
     yields = norm * [1.04, 1.]
-    shift = yields * np.asarray(card.logk)[..., 0]
+    shift = tilt_sigma * yields * np.asarray(card.logk)[..., 0]
     jac = np.column_stack([.2 * norm[:, 0], shift.sum(axis=1)])
     central, info = captured["total"]
     np.testing.assert_allclose(central, yields.sum(axis=1), rtol=1.e-12)

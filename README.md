@@ -117,10 +117,12 @@ significance test.
 When transferring a saved fit to a different observable with
 `--noFit --externalPostfit`, the cards may have different parameters.
 Histogram errors, covariance and variations use the saved covariance for
-the common parameters and independent prefit variances for new ones.
-The program warns when doing this. Check that the new parameters have
-appropriate priors. This requires some overlap and compatible frozen
-parameters. The mixed matrix is never exported as a complete postfit
+the common parameters and independent prefit variances for new floating
+parameters. New frozen parameters stay fixed with zero variance. A missing
+floating parameter without a prior contributes no uncertainty by default.
+The program warns about this and lists up to eight affected names. Check
+the priors before interpreting the errors. The transfer requires some
+overlap and compatible freeze settings on the common parameters. The mixed matrix is never exported as a complete postfit
 covariance or used for postfit histogram χ².
 
 When using `--noFit --externalPostfit`,

@@ -1203,7 +1203,6 @@ def _run_single_jax_dataset(
                 partial_for_hists = bool(
                     missing.any() and not missing.all()
                     and not np.any(changed & ~missing)
-                    and not np.any(fitter.frozen_mask & missing)
                 )
                 if np.any(changed & ~missing):
                     logger.warning("Saved variances are invalid or incompatible with the current frozen parameters")
@@ -1225,8 +1224,23 @@ def _run_single_jax_dataset(
             if not write_cov and (need_complete or (propagate and not partial_for_hists)):
                 raise ValueError("Requested impacts or histogram uncertainties require a complete postfit covariance")
             if propagate and partial_for_hists:
-                logger.warning("Using independent prefit variances for %d parameters missing from the "
-                               "saved fit in histogram uncertainties and variations", int(missing.sum()))
+                fixed = missing & fitter.frozen_mask
+                if np.any(fixed):
+                    # Missing rows come from the independent diagonal prefit
+                    # matrix. New fixed parameters have no fitted variation.
+                    fitter.cov[fixed, fixed] = 0.
+                    logger.warning("Holding %d missing frozen parameters fixed in histogram transfer",
+                                   int(fixed.sum()))
+                floating = missing & ~fitter.frozen_mask
+                if np.any(floating):
+                    logger.warning("Using independent prefit variances for %d parameters missing from the "
+                                   "saved fit in histogram uncertainties and variations", int(floating.sum()))
+                    zero = np.flatnonzero(floating & (np.diag(fitter.cov) == 0.))
+                    if zero.size:
+                        names = ", ".join(all_names[i] for i in zero[:8])
+                        logger.warning("%d missing floating parameters have zero prefit variance "
+                                       "and contribute no uncertainty (%s%s). Check their priors.",
+                                       zero.size, names, ", ..." if zero.size > 8 else "")
             if split_impacts:
                 _prepare_external_impacts(fitter, args, plan)
         out: dict[str, Any] = {
