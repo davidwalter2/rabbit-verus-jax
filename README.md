@@ -151,8 +151,10 @@ the fitted parameters contributes to the remaining `stat` group. Use
 the MC auxiliary observations.
 
 For a new fit, `--noHessian` disables postfit uncertainties and
-covariance-dependent impacts. Use `--saveHists --noChi2` for central
-histograms alone. In a second pass with `--externalPostfit FILE --noFit`,
+covariance-dependent impacts. In ordinary profiled fits without constraints,
+regularizers, external or unbinned terms, `--saveHists` still computes the
+histogram χ² directly from the fitted scores. Use `--saveHists --noChi2`
+for central histograms alone. In a second pass with `--externalPostfit FILE --noFit`,
 a complete stored covariance can supply error bars. Leave Hessian
 evaluation enabled for the full set of diagnostics. When the fit skips
 the covariance, the saved parameter variances are NaN. Histograms can

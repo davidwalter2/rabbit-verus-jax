@@ -244,7 +244,9 @@ def test_no_edm_skips_scan_point_solve(monkeypatch):
     (["--globalImpacts"], "--globalImpacts"),
     (["--gaussianGlobalImpacts"], "--gaussianGlobalImpacts"),
     (["--computeVariations"], "--computeVariations"),
-    (["--saveHists"], "--noChi2"),
+    (["--saveHists", "--mcStatDebias", "kfold"], "--noChi2"),
+    (["--saveHists", "--noPostfitProfileBB"], "--noChi2"),
+    (["--saveHists", "--noFit"], "--noChi2"),
     (["--saveHists", "--noChi2", "--computeHistErrors"], "--computeHistErrors"),
     (["--computeHistErrorsPerProcess"], "--computeHistErrorsPerProcess"),
     (["--computeHistCov"], "--computeHistCov"),
@@ -272,6 +274,7 @@ def test_missing_postfit_uncertainty_rejected_early(options, flag, capsys):
 
 @pytest.mark.parametrize("options", [
     ["--saveHists", "--noChi2"],
+    ["--saveHists"],
     ["--saveHists", "--computeHistErrors", "--prefitOnly"],
     ["--globalAsymImpacts"],
     ["--computeSaturatedProjectionTests"],
@@ -296,3 +299,70 @@ def test_prefit_only_rejects_significance_before_loading_card(capsys):
         cli.main(["missing.h5", "--prefitOnly", "--significance"])
     assert exc.value.code == 2
     assert "--significance requires a postfit point" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bb", ["none", "lite", "full"])
+def test_ordinary_histogram_chi2_without_postfit_hessian(bb, tmp_path, monkeypatch):
+    """The profiled score projection uses no parameter covariance."""
+    import hist
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.fitter import JaxFitter
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    writer = TensorWriter()
+    axis = hist.axis.Integer(0, 4, name="bin", flow=False)
+
+    def sample(values):
+        data = hist.Hist(axis, storage=hist.storage.Weight())
+        data.view().value[:] = data.view().variance[:] = values
+        return data
+
+    writer.add_channel([axis], "obs")
+    writer.add_data(sample([110., 72., 103., 95.]), "obs")
+    writer.add_process(sample([60., 37., 43., 65.]), "sig", "obs", signal=True)
+    writer.add_process(sample([40., 40., 58., 33.]), "bg", "obs")
+    writer.add_norm_systematic("bkg", "bg", "obs", 1.15)
+    path = writer.write(tmp_path, "ordinary")
+    opts = ["--noBinByBinStat"] if bb == "none" else ["--binByBinStatMode", bb]
+
+    def run(label, *flags):
+        dest = tmp_path / label
+        assert cli.main([str(path), "-o", str(dest), "-t", "0", "--unblind", ".*",
+                         "--saveHists", "--noEDM", *opts, *flags]) == 0
+        with h5py.File(dest / "fitresults.hdf5") as f:
+            result = io_tools.get_fitresult(f)
+            if "--noHessian" in flags:
+                assert "cov" not in result and result["covstatus"] == 0
+                assert np.isnan(result["parms"].get().variances()).all()
+            else:
+                assert "cov" in result
+            base = result["mappings"]["BaseMapping"]
+            return base["chi2"], base["ndf"]
+
+    control, ndf = run("reference")
+    assert np.isfinite(control) and control > 0 and ndf > 0
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("The ordinary score projection must not compute postfit covariance")
+
+    monkeypatch.setattr(JaxFitter, "compute_postfit_covariances", unexpected)
+    actual, rank = run("no_hessian", "--noHessian")
+    assert rank == ndf
+    np.testing.assert_allclose(actual, control, rtol=1.e-11, atol=1.e-13)
+
+
+def test_unbinned_histogram_chi2_requires_postfit_covariance(tmp_path, monkeypatch, capsys):
+    from rabbit_jax.fitter import JaxFitter
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_unbinned_writer import card
+
+    cli = _load_rabbit_fit_module()
+    monkeypatch.setattr(JaxFitter, "minimize", lambda *a, **kw: pytest.fail("unexpected fit"))
+    with pytest.raises(SystemExit) as exc:
+        cli.main([str(card(tmp_path)), "-o", str(tmp_path), "-t", "0", "--unblind", ".*",
+                  "--noBinByBinStat", "--paramModel", "UnbinnedParams",
+                  "--noHessian", "--saveHists"])
+    assert exc.value.code == 2
+    assert "postfit covariance for histogram chi2" in capsys.readouterr().err
+    assert not (tmp_path / "fitresults.hdf5").exists()

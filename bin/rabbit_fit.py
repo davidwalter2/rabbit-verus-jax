@@ -183,8 +183,13 @@ def _check_hessian_options(args: argparse.Namespace, parser: argparse.ArgumentPa
             if sandwich:
                 needs.extend(("computeHistGaussianImpacts", "computeHistImpacts"))
     incompatible = ["--" + key for key in needs if getattr(args, key)]
-    if not args.prefitOnly and args.saveHists and not args.noChi2 and (not reuse or (debias and sandwich)):
-        incompatible.append("--saveHists without --noChi2")
+    # A fresh ordinary fit can project residuals outside the fitted score
+    # space without a postfit covariance. Check card-specific terms below.
+    ordinary = not (args.noFit or debias or args.noPostfitProfileBB
+                    or args.constraints or args.regularization)
+    if not args.prefitOnly and args.saveHists and not args.noChi2:
+        if (not reuse and not ordinary) or (reuse and debias and sandwich):
+            incompatible.append("--saveHists without --noChi2")
     if debias and args.computeSaturatedProjectionTests:
         incompatible.append("--computeSaturatedProjectionTests with MC-stat de-biasing")
     if debias and args.mcStatDebiasCov == "dataPropagated":
@@ -744,7 +749,7 @@ def _save_hists(
     prefit: bool,
     profile: bool,
     gaussian_response: Optional[np.ndarray] = None,
-    covariance_available: bool = True,
+    chi2_available: bool = True,
 ) -> None:
     # All mappings here refer to this one fit. Never cache across fits or toys.
     @functools.cache
@@ -754,7 +759,7 @@ def _save_hists(
         return fitter._residual_response_modes(None)
 
     has_mcstat_extra = (not prefit) and fitter._has_mcstat_impact_groups()
-    if not args.noChi2 and not covariance_available:
+    if not args.noChi2 and not chi2_available:
         logger.warning("Failed to compute chi2 for postfit histograms without a complete covariance")
     for mapping in mappings:
         if prefit and getattr(mapping, "skip_prefit", False):
@@ -766,7 +771,7 @@ def _save_hists(
                 inclusive=True,
                 compute_variance=bool(args.computeHistErrors),
                 compute_cov=bool(args.computeHistCov),
-                compute_chi2=covariance_available and not args.noChi2 and bool(getattr(mapping, "has_data", True)),
+                compute_chi2=chi2_available and not args.noChi2 and bool(getattr(mapping, "has_data", True)),
                 _residual_modes=residual_modes,
                 compute_global_impacts=bool(args.computeHistImpacts),
                 compute_gaussian_global_impacts=bool(args.computeHistGaussianImpacts),
@@ -1433,7 +1438,11 @@ def _run_single_jax_dataset(
                 _save_hists(
                     args, mappings, fitter, mappings_out,
                     prefit=False, profile=not bool(args.noPostfitProfileBB),
-                    gaussian_response=gaussian_response, covariance_available=write_cov,
+                    gaussian_response=gaussian_response,
+                    chi2_available=write_cov or (
+                        plan.run_minimize and not args.noPostfitProfileBB
+                        and fitter._uses_score_chi2()
+                    ),
                 )
 
         if args.computeSaturatedProjectionTests:
@@ -1634,6 +1643,10 @@ def _run(args, parser, argv):
         regularizers=regularizers,
     )
     fitter.tau = float(args.regularizationStrength)
+    if (args.noHessian and not args.noFit and not args.prefitOnly
+            and args.saveHists and not args.noChi2 and not fitter._uses_score_chi2()):
+        parser.error("This model needs a postfit covariance for histogram chi2. "
+                     "Remove --noHessian or use --noChi2.")
 
     results_by_key: dict[str, dict[str, Any]] = {}
     for key, kind, obs, var, rng in _fit_datasets(args, indata):

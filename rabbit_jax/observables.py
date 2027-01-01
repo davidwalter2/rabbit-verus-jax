@@ -1056,6 +1056,13 @@ class ObservableUncertaintyMixin:
         keep = values > 0.
         return response, vectors[:, keep] * np.sqrt(values[keep])
 
+    def _uses_score_chi2(self) -> bool:
+        """Can the profiled mapping test run without the fitted covariance?"""
+        return not (
+            self._regularizers or self.regularizer is not None or self.constraints
+            or self.external_terms or self.mcstat_debias_active or getattr(self, "unbinned_terms", None)
+        )
+
     def mapping_chi2(
         self,
         mapping: Any,
@@ -1092,10 +1099,7 @@ class ObservableUncertaintyMixin:
             raise ValueError("Postfit histogram chi2 needs compatible saved variances and frozen parameters")
 
         # Postfit: use exact fit-response covariance (unless regularized/constrained/external)
-        if not (
-            self._regularizers or self.regularizer is not None or self.constraints
-            or self.external_terms or self.mcstat_debias_active or getattr(self, "unbinned_terms", None)
-        ):
+        if self._uses_score_chi2():
             need_procs = bool(getattr(mapping, "need_processes", False))
             x_j = jnp.asarray(self.x, dtype=self.dtype)
             nobs_j, lognobs_j, varnobs_j, _, beta0_j, mt = self._current_args()
