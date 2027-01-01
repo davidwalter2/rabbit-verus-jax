@@ -2627,12 +2627,7 @@ class SimpleTensorWriter:
 
         if not self.sparse:
             norm = np.zeros((nbinsfull, nproc), dtype=self.dtype)
-            sumw = np.zeros((nbinsfull, nproc), dtype=self.dtype)
             sumw2 = np.zeros((nbinsfull, nproc), dtype=self.dtype)
-            if self.symmetric_tensor:
-                logk = np.zeros((nbinsfull, nproc, nsyst), dtype=self.dtype)
-            else:
-                logk = np.zeros((nbinsfull, nproc, 2, nsyst), dtype=self.dtype)
 
         ibin = 0
         for chan, info in ordered_channels:
@@ -2642,25 +2637,7 @@ class SimpleTensorWriter:
                     if proc not in self.dict_norm[chan]:
                         continue
                     norm[ibin : ibin + nb, iproc] = self.dict_norm[chan][proc]
-                    sumw[ibin : ibin + nb, iproc] = self.dict_norm[chan][proc]
                     sumw2[ibin : ibin + nb, iproc] = self.dict_sumw2[chan][proc]
-                    for isyst, syst in enumerate(systs):
-                        if syst in self.dict_logkavg[chan][proc]:
-                            if self.symmetric_tensor:
-                                logk[ibin : ibin + nb, iproc, isyst] = self.dict_logkavg[
-                                    chan
-                                ][proc][syst]
-                            else:
-                                logk[ibin : ibin + nb, iproc, 0, isyst] = self.dict_logkavg[
-                                    chan
-                                ][proc][syst]
-                        if (
-                            not self.symmetric_tensor
-                            and syst in self.dict_logkhalfdiff[chan][proc]
-                        ):
-                            logk[ibin : ibin + nb, iproc, 1, isyst] = (
-                                self.dict_logkhalfdiff[chan][proc][syst]
-                            )
             if not info["masked"]:
                 for idx, name in enumerate(self.pseudodata_names):
                     if name not in self.dict_pseudodata.get(chan, {}):
@@ -2675,9 +2652,6 @@ class SimpleTensorWriter:
             ibin += nb
 
         precision = _writer_covariance.precision(self, ordered_channels, data_var)
-        # A zero nominal has no row in the sparse representation either.
-        if not self.sparse:
-            logk[norm == 0] = 0.0
         os.makedirs(str(outfolder), exist_ok=True)
         outpath = os.path.join(str(outfolder), outfilename)
         if not outpath.endswith((".hdf5", ".h5")):
@@ -2768,7 +2742,7 @@ class SimpleTensorWriter:
             if self.sparse:
                 _sp.write(self, f, ordered_channels, procs, systs)
             else:
-                write_flat_in_chunks(sumw, f, "hsumw", maxChunkBytes=self.chunkSize)
+                write_flat_in_chunks(norm, f, "hsumw", maxChunkBytes=self.chunkSize)
                 write_flat_in_chunks(sumw2, f, "hsumw2", maxChunkBytes=self.chunkSize)
                 if beta_responses is not None:
                     write_flat_in_chunks(
@@ -2776,9 +2750,7 @@ class SimpleTensorWriter:
                     )
                     f.create_dataset("hbetavariationsprocs", data=beta_procs)
                 write_flat_in_chunks(norm, f, "hnorm", maxChunkBytes=self.chunkSize)
-                write_flat_in_chunks(logk, f, "hlogk", maxChunkBytes=self.chunkSize)
-
-                _folds.write_folds(self, f, norm, logk, ordered_channels, procs, systs)
+                _folds.write_dense_responses(self, f, norm, ordered_channels, procs, systs)
             _external_writer.write(self, f)
             _unbinned_io.write_unbinned_terms_group(f, self.unbinned_terms, self.chunkSize)
             write_auxiliary_to_h5(f, self.auxiliary, maxChunkBytes=self.chunkSize)

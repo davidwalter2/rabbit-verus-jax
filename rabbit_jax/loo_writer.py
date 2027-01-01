@@ -181,28 +181,27 @@ def book_variation(writer, h, name, process, channel, fold_axis, *, mirror,
     proc.variations.update(updates)
 
 
-def write_folds(writer, f, norm, logk, channels, procs, systs):
-    """Store one replica at a time, in the same order as the main tensors."""
+# A response tensor for eight-channel W+Z already exceeds the available
+# process memory on some hosts. Compression chunks stay independent of the
+# work tile, which always spans at least one complete bin.
+_DENSE_TILE_BYTES = 256 << 20
+
+
+def _fold_moments(writer, f, norm, channels, columns):
     from .writer_sparse import dataset
 
     k = writer._fold_count
     if k is None:
         return
-    additive = writer.systematic_type == "normal"
     f.attrs["mcstat_fold_k"] = k
     f.attrs["mcstat_fold_logk"] = "leave_one_out"
     f.attrs["mcstat_fold_variation_policy"] = "shared_per_bin"
     starts = np.cumsum([0] + [writer.nbinschan[ch] for ch, _ in channels])
     spans = {ch: slice(starts[i], starts[i + 1]) for i, (ch, _) in enumerate(channels)}
-    columns = {p: j for j, p in enumerate(procs)}
     blocks = [(spans[ch], columns[p], proc) for (ch, p), proc in writer._folded.items()]
-    selected = {s for _, _, block in blocks for s, _ in block.variations}
-    index = {s: i for i, s in enumerate(systs)}
     shape = (k, *norm.shape)
     nh = dataset(writer, f, "hnorm_folds", shape)
     vh = dataset(writer, f, "hsumw2_folds", shape)
-    if selected:
-        lh = dataset(writer, f, "hlogk_folds", (k, *logk.shape))
     for r in range(k):
         y, v = norm / k, np.zeros_like(norm)
         for span, col, proc in blocks:
@@ -210,14 +209,78 @@ def write_folds(writer, f, norm, logk, channels, procs, systs):
             v[span, col] = proc.variance[r]
         off = slice(r * y.size, (r + 1) * y.size)
         nh[off], vh[off] = y.ravel(), v.ravel()
-        if not selected:
-            continue
-        variations = logk * ((k - 1.0) / k) if additive else logk.copy()
-        for span, col, proc in blocks:
-            for (s, component), data in proc.variations.items():
-                if writer.symmetric_tensor:
-                    variations[span, col, index[s]] = data[r]
-                else:
-                    variations[span, col, component, index[s]] = data[r]
-        lh[r * variations.size:(r + 1) * variations.size] = variations.ravel()
-        del variations
+        del y, v
+
+
+def _response_columns(writer, channel, columns, index):
+    """Resolve names once per channel. Skip shifts absorbed in a data covariance."""
+    common, split = [], []
+    for process in writer.dict_norm[channel]:
+        col = columns[process]
+        for component, values in enumerate((writer.dict_logkavg, writer.dict_logkhalfdiff)):
+            if component and writer.symmetric_tensor:
+                break
+            for name, data in values[channel][process].items():
+                if name in index:
+                    common.append((col, component, index[name], data))
+        block = writer._folded.get((channel, process))
+        if block is not None:
+            for (name, component), data in block.variations.items():
+                split.append((col, component, index[name], data))
+    return common, split
+
+
+def _store_tile(ds, offset, tile):
+    flat = tile.reshape(-1)
+    # An unwritten HDF5 chunk reads as zero. This is also safe for
+    # partially filled chunks that straddle a channel or fold boundary.
+    if np.count_nonzero(flat):
+        ds[offset:offset + flat.size] = flat
+
+
+def write_dense_responses(writer, f, norm, channels, procs, systs):
+    """Write hlogk and its replicas using one reusable bin tile at a time.
+
+    Each fold replaces exactly the same set of columns. After serializing
+    the nominal tile we can rescale its shared columns once, then overwrite
+    the split columns for each replica without copying the nominal tensor.
+    """
+    from .writer_sparse import dataset
+
+    columns = {p: j for j, p in enumerate(procs)}
+    index = {s: i for i, s in enumerate(systs)}
+    k = writer._fold_count
+    nsyst = len(systs)
+    ncomp = 1 if writer.symmetric_tensor else 2
+    shape = (*norm.shape, nsyst) if ncomp == 1 else (*norm.shape, ncomp, nsyst)
+    nominal = dataset(writer, f, "hlogk", shape)
+    _fold_moments(writer, f, norm, channels, columns)
+    replicas = None
+    if k and any(proc.variations for proc in writer._folded.values()):
+        replicas = dataset(writer, f, "hlogk_folds", (k, *shape))
+    width = len(procs) * ncomp * nsyst
+    if not width:
+        return
+    step = max(1, _DENSE_TILE_BYTES // (writer.dtype.itemsize * width))
+    start = 0
+    for channel, _ in channels:
+        common, split = _response_columns(writer, channel, columns, index)
+        nb = writer.nbinschan[channel]
+        if common or split:
+            for lo in range(0, nb, step):
+                hi = min(nb, lo + step)
+                offset = (start + lo) * width
+                tile = np.zeros((hi - lo, len(procs), ncomp, nsyst), dtype=writer.dtype)
+                for col, component, idx, data in common:
+                    tile[:, col, component, idx] = data[lo:hi]
+                tile[norm[start + lo:start + hi] == 0] = 0.
+                _store_tile(nominal, offset, tile)
+                if replicas is not None:
+                    if writer.systematic_type == "normal":
+                        tile *= (k - 1.) / k
+                    for r in range(k):
+                        for col, component, idx, data in split:
+                            tile[:, col, component, idx] = data[r, lo:hi]
+                        _store_tile(replicas, r * nominal.size + offset, tile)
+                del tile
+        start += nb
