@@ -1906,6 +1906,7 @@ class JaxFitter(ObservableUncertaintyMixin):
         )
         self._direct_loo_kernels = {}
         self._direct_loo_builders = {}
+        self._direct_penalty = None
         self._direct_loo_windows = {}
         self._direct_loo_over_budget = set()
         self._jit_hessp_ordinary_chunk = wrap(

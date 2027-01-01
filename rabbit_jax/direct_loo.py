@@ -1,4 +1,4 @@
-"""Exact binwise curvature for delete-one fits with more than two folds.
+"""Exact binwise curvature for delete-one, additive and efficiency-bound fits.
 
 Each bin depends on one shift per process in the full sample and, when
 split, in each replica. Differentiate this small, coupled system once.
@@ -49,7 +49,7 @@ def _split_action(loss, point, folds, variance):
 
 
 def _local(fit, mode, split, pm_procs):
-    replicas = mode in ("observed", "fisher", "split")
+    replicas = fit._use_loo and mode in ("observed", "fisher", "split")
     k = fit._n_folds
     p = fit.nproc
     nz = p * (1 + k if split else 1)
@@ -220,6 +220,32 @@ def _evaluate(fit, mode, split, table, factors, cb, mt):
     return h.block_until_ready()
 
 
+def _add_penalty(fit, x, tau, indices, h):
+    """Add only the covered principal block, before inserting the other rows.
+
+    The streamed local loss is differentiated with respect to shift variables,
+    so a parameter-only penalty has zero local derivatives. Uncovered model
+    rows, including all squared POIs, come from the full HVP and already contain
+    the chain rule. The remaining coordinates have only additive offsets.
+    """
+    if fit._direct_penalty is None:
+        selected = np.arange(fit.nparams, fit.npar, dtype=np.int32)
+        if indices is not None:
+            selected = np.concatenate((indices, selected))
+        take = jnp.asarray(selected, dtype=jnp.int32)
+
+        def add(point, log_scale, matrix):
+            params = fit._to_physical_x(point)
+            scale = jnp.exp(2.0 * log_scale)
+            for reg in fit._regularizers:
+                block = reg.compute_nll_penalty_hessian(params)
+                matrix = matrix + scale * block[jnp.ix_(take, take)]
+            return matrix
+
+        fit._direct_penalty = jax.jit(add) if getattr(fit.options, "jitCompile", True) else add
+    return fit._direct_penalty(x, tau, h).block_until_ready()
+
+
 def _finish(fit, x, mode, table, args, h, return_jax):
     mt = args[-1]
     covered = indices = None
@@ -227,6 +253,8 @@ def _finish(fit, x, mode, table, args, h, return_jax):
     if table is not None:
         covered, indices = table[:2]
         nlin = len(indices)
+    if mode != "split" and fit._regularizers:
+        h = _add_penalty(fit, x, mt[9], indices, h)
     chunk = {
         "ordinary": fit._jit_hessp_ordinary_chunk,
         "observed": fit._jit_hessp_chunk,
@@ -249,13 +277,28 @@ def _finish(fit, x, mode, table, args, h, return_jax):
 
 def assemble(fit, x, mode, *, return_jax=False):
     """Return None for cards requiring the general chunked HVP path."""
-    if not (fit._use_loo and fit._n_folds > 2 and fit._norm_folds_j is not None
-            and (mode == "ordinary" or fit._fold_debias_active())):
+    # Preserve the existing linearized path for ordinary multiplicative
+    # fits and two-replica cards without a parameter-only regularizer.
+    if not (fit.systematic_type == "normal" or fit._regularizers
+            or (fit._use_loo and fit._n_folds > 2)):
+        return None
+    if fit.mcStatDebias == "kfold":
+        if not fit._use_loo or fit._norm_folds_j is None:
+            return None
+        if mode != "ordinary" and not fit._fold_debias_active():
+            return None
+    elif fit.mcStatDebias != "none" or mode == "split":
         return None
     if (fit.covarianceFit or fit._logk_is_sparse or not fit._has_logk or fit.nbins == 0
             or fit.external_terms or fit.external_terms_non_mcstat
-            or fit.regularizer is not None or fit._regularizers
+            or fit.regularizer is not None or getattr(fit, "unbinned_terms", ())
             or (not fit._force_bin_dgemm and fit.nsyst < 256)):
+        return None
+    if fit._regularizers and (
+        not fit._regularizers_armed or fit._regularizers_need_observables()
+        or not all(callable(getattr(reg, "compute_nll_penalty_hessian", None))
+                   for reg in fit._regularizers)
+    ):
         return None
     table = fit._get_log_linear_pm_table()
     split = mode in ("observed", "fisher", "split") and fit._logk_folds_j is not None
