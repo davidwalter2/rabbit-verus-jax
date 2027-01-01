@@ -117,6 +117,13 @@ settings, reuse the original `--covMode`, `--mcStatDebias` and active
 settings. A transfer of predictions with `--noFit --saveHists --noChi2`
 can still use a saved covariance directly and preserves its settings.
 
+Results record the MC fold count and the choice of delete-one or
+two-group jackknife. Refit when either changes before computing a
+profile or fit response. Older JAX fits on the same identifiable
+untagged input with more than two folds used two groups. For files
+without estimator information or a matching input stamp, check the
+original fit configuration before reusing the result.
+
 A frozen parameter retains its prior width in the prefit parameter table.
 It sets the central yield but contributes no variation to predicted
 yields, including prefit errors, covariance and impacts.

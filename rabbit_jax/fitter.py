@@ -383,6 +383,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.external_cov_loaded: bool = False
         self.external_cov_mask: Optional[np.ndarray] = None
         self._external_frozen_mask: Optional[np.ndarray] = None
+        self._external_fold_estimator: Optional[str] = None
         self._external_point_complete = False
         self._external_test = None
         self._external_cov_options = {}
@@ -965,8 +966,18 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Diagonal prefit covariance matrix."""
         return np.diag(self.prefit_variance(unconstrained_err=unconstrained_err))
 
+    def _fold_estimator(self) -> Optional[str]:
+        if self._n_folds is None:
+            return None
+        kind = "leave_one_out" if self._use_loo else "two_group"
+        return f"{kind}/{self._n_folds}"
+
     def _check_external_response(self) -> None:
         """Never use a saved spread as the response to a data or prior shift."""
+        estimator = self._external_fold_estimator
+        if estimator is not None and self._n_folds is not None and estimator != self._fold_estimator():
+            raise ValueError(f"Saved fold estimator {estimator} differs from {self._fold_estimator()}. "
+                             "Refit before computing a response.")
         if not self.external_cov_loaded:
             return
         requested = {"covMode": self._covMode_requested, "mcStatDebias": self.mcStatDebias}
@@ -994,6 +1005,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.external_cov_loaded = False
         self.external_cov_mask = None
         self._external_frozen_mask = None
+        self._external_fold_estimator = None
         self._external_point_complete = False
         self._external_test = None
         self._external_cov_options = {}
@@ -1197,6 +1209,23 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             if prior_rows is not None:
                 fixed = idxs[prior_rows[idxs_ext]]
                 self.cov[fixed, fixed] = 0.
+
+        if isinstance(metadata, dict):
+            estimator = metadata.get("mcstat_fold_estimator")
+            args = metadata.get("args")
+            # Earlier JAX fits pooled untagged folds. Infer this only for a
+            # fresh k-fold fit on the same, identifiable input. A transfer
+            # could have originated from another card or another fitter.
+            if ("mcstat_fold_estimator" not in metadata
+                    and metadata.get("engine") == "rabbit_verus_jax"
+                    and isinstance(args, dict) and args.get("mcStatDebias") == "kfold"
+                    and args.get("noFit") in (False, "False")
+                    and self._n_folds is not None and self._n_folds > 2
+                    and getattr(self.indata, "mcstat_fold_logk", None) is None
+                    and metadata.get("input_stamp") and getattr(self.indata, "filename", None)
+                    and metadata["input_stamp"] == io_tools.input_stamp(self.indata.filename)):
+                estimator = f"two_group/{self._n_folds}"
+            self._external_fold_estimator = estimator
 
         if profile and self.bbstat.enabled:
             self._profile_beta()
@@ -4161,7 +4190,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 "bread", "mcstat_extra_var", "minimizer_result", "status", "edmval",
                 "_last_minimizer_method", "snapshot_file", "external_cov_loaded", "external_cov_mask",
                 "_external_frozen_mask", "_external_point_complete", "_external_test",
-                "_external_cov_options")
+                "_external_cov_options", "_external_fold_estimator")
         saved = {k: getattr(self, k) for k in keys}
         beta = self.bbstat.beta if self.bbstat.enabled else None
         try:

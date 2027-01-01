@@ -179,3 +179,96 @@ def test_shared_untagged_dense_folds(tmp_path, k):
     point = np.asarray(fit.x) + np.linspace(-.015, .025, fit.npar)
     for actual, expected in zip(fit.loss_val_grad_hess(point), reference.loss_val_grad_hess(point)):
         np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("with_cov", [False, True])
+@pytest.mark.parametrize("scheme", ["old_jax", "two_group/4", "leave_one_out/3"])
+def test_saved_jackknife_requires_matching_estimator(tmp_path, with_cov, scheme):
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    path = make_card(tmp_path / "shared.h5")
+    with h5py.File(path, "a") as f:
+        del f["hlogk_folds"]
+        del f.attrs["mcstat_fold_logk"]
+    card = FitInputData(path)
+    fit = JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
+    n = fit.npar
+    source = tmp_path / "saved.h5"
+    result = dict(param_names=list(fit.parms), params=fit.x, variances=np.ones(n),
+                  prefit_params=fit.x, prefit_variances=np.ones(n), nllvalreduced=0.,
+                  edmval=0., status=0, covstatus=3 if with_cov else 0, cov=np.eye(n) if with_cov else None)
+    meta = {"engine": "rabbit_verus_jax", "input_stamp": io_tools.input_stamp(path),
+            "args": {"mcStatDebias": "kfold", "noFit": "False"}}
+    if scheme != "old_jax":
+        meta["mcstat_fold_estimator"] = scheme
+    io_tools.write_fitresults_hdf5(source, {"results": result}, meta)
+    args = [str(path), "-t", "0", "--unblind", ".*", "--mcStatDebias", "kfold", "--noFit"]
+    flags = ["--scan", str(fit.parms[0]), "--scanPoints", "1"] if with_cov else []
+    with pytest.raises(ValueError, match="fold estimator"):
+        cli.main([*args, "-o", str(tmp_path / "bad"), "--externalPostfit", str(source), *flags])
+    fit.load_fitresult(source)
+    with pytest.raises(ValueError, match="fold estimator"):
+        fit._check_external_response()
+
+    # A pure copy must retain the original estimator for a later response.
+    dest = tmp_path / "copy"
+    assert cli.main([*args, "-o", str(dest), "--externalPostfit", str(source),
+                     "--noHessian", "--noChi2", "--saveHists"]) == 0
+    copy = dest / "fitresults.hdf5"
+    with h5py.File(copy) as f:
+        _, info = io_tools.get_fitresult(f, meta=True)
+        assert info["mcstat_fold_estimator"] == ("two_group/4" if scheme == "old_jax" else scheme)
+    with pytest.raises(ValueError, match="fold estimator"):
+        cli.main([*args, "-o", str(tmp_path / "bad_copy"), "--externalPostfit", str(copy), *flags])
+
+    # The mismatch is isolated during profiling and cleared for fresh fits.
+    with fit._profile_state():
+        fit.defaultassign()
+        fit._check_external_response()
+    with pytest.raises(ValueError, match="fold estimator"):
+        fit._check_external_response()
+    fit.defaultassign()
+    fit._check_external_response()
+    if scheme == "old_jax":
+        # Do not guess an unrecorded convention on a different input.
+        meta["input_stamp"] = "other"
+        io_tools.write_fitresults_hdf5(source, {"results": result}, meta)
+        fit.load_fitresult(source)
+        assert fit._external_fold_estimator is None
+        fit._check_external_response()
+
+
+def test_shared_fold_estimator_roundtrip(tmp_path):
+    from rabbit import io_tools
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_loo_writer import Sample
+
+    cli = _load_rabbit_fit_module()
+    w = TensorWriter()
+    axis = SimpleAxis(name="x", size=4)
+    fold = SimpleAxis(name="fold", size=4)
+    w.add_channel([axis], "obs")
+    n = np.array([[24., 25., 26., 25.], [22., 20., 19., 19.],
+                  [19., 21., 20., 20.], [29., 31., 29., 31.]])
+    w.add_process(Sample([axis, fold], n), "sig", "obs", signal=True, fold_axis=-1)
+    w.add_process(np.array([26., 18., 41., 12.]), "bg", "obs")
+    w.add_norm_systematic("tilt", "bg", "obs", 1.08)
+    w.add_data(np.array([132., 93., 125., 126.]), "obs")
+    path = str(w.write(tmp_path, "model"))
+    with h5py.File(path, "a") as f:
+        if "mcstat_fold_logk" in f.attrs:
+            del f.attrs["mcstat_fold_logk"]
+        assert "hlogk_folds" not in f
+    args = [path, "-t", "0", "--unblind", ".*", "--mcStatDebias", "kfold", "--covMode", "fisher"]
+    source = tmp_path / "source"
+    assert cli.main([*args, "-o", str(source)]) == 0
+    saved = source / "fitresults.hdf5"
+    with h5py.File(saved) as f:
+        result, meta = io_tools.get_fitresult(f, meta=True)
+        assert result["covstatus"] == 3 and meta["mcstat_fold_estimator"] == "leave_one_out/4"
+    assert cli.main([*args, "-o", str(tmp_path / "restored"), "--externalPostfit", str(saved),
+                     "--noFit", "--scan", "sig", "--scanPoints", "1"]) == 0

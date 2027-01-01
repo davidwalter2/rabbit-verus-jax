@@ -968,6 +968,9 @@ def _replay_saturated(fitter, args, key, nll):
     """Restore a saved plot label only for the same sample and likelihood."""
     if not fitter._external_point_complete or fitter._external_test is None:
         return {}
+    saved_estimator = fitter._external_fold_estimator
+    if saved_estimator is not None and saved_estimator != fitter._fold_estimator():
+        return {}
     saved_key, settings, stamp, previous_nll, fields = fitter._external_test
     if (stamp != riotools.input_stamp(args.filename)
             or saved_key != key or fields["ndfsat"] != fitter.ndfsat or not np.isfinite(nll)
@@ -1769,6 +1772,8 @@ def _run(args, parser, argv):
         "args": {k: str(v) for k, v in vars(args).items()},
     }
 
+    copying = args.noFit and args.externalPostfit and (fitter.external_cov_loaded or args.noHessian or args.noEDM)
+    meta["mcstat_fold_estimator"] = fitter._external_fold_estimator if copying else fitter._fold_estimator()
     if args.noFit and fitter._external_frozen_mask is not None:
         # Copying central values cannot establish a new minimum. Preserve
         # the source selection on overlapping parameters for the next load.
