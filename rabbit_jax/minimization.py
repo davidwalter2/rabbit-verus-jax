@@ -108,7 +108,10 @@ class _FitterCallback:
         self.time_history.append(elapsed)
         self.xval = xk.copy() if self.expand is None else self.expand(xk)
         self.iiter += 1
+        self.maybe_snapshot(self.xval)
 
+    def maybe_snapshot(self, x: np.ndarray) -> None:
+        """Write an intermediate fit point when the checkpoint interval expires."""
         if (
             self.snapshot_file
             and self.snapshot_interval_s > 0.0
@@ -116,7 +119,7 @@ class _FitterCallback:
             and (time.perf_counter() - self._last_snap_t) >= self.snapshot_interval_s
         ):
             try:
-                _write_snapshot_h5(self.snapshot_file, self.xval, self.parms, reason="periodic",
+                _write_snapshot_h5(self.snapshot_file, x, self.parms, reason="periodic",
                                    frozen_mask=self.frozen_mask, mcstat=self.mcstat)
                 self._last_snap_t = time.perf_counter()
             except Exception as exc:

@@ -3998,7 +3998,15 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 )
                 or 1e-5
             )
+            periodic = None
+            if self.snapshot_file and self.snapshot_interval > 0.0:
+                periodic = _FitterCallback(
+                    self.x, snapshot_file=self.snapshot_file,
+                    snapshot_interval_hours=self.snapshot_interval, parms=self.parms,
+                    frozen_mask=self.frozen_mask, mcstat=self._snapshot_mcstat(),
+                ).maybe_snapshot
             res = solve_trust_constr(
+                on_iterate=periodic,
                 loss_fn=lambda xv: self._compute_nll_jax(xv, *cur_args),
                 x0=self.x.copy(),
                 constraints=self.constraints,
@@ -4027,6 +4035,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 self.edmval = 0.0
             self.minimizer_result = res
             self.status = 0 if res.get("success", False) else 1
+            self._save_optimizer_snapshot("converged" if self.status == 0 else "stopped")
             logger.info(
                 f"[minimize] done: method={m}, nit={res.get('nit', -1)}, nfev={res.get('nfev', -1)}, "
                 f"fun={float(res.get('fun', float('nan'))):.6f}, opt={float(res.get('optimality', float('nan'))):.3e}, "

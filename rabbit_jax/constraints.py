@@ -1570,8 +1570,12 @@ def solve_trust_constr(
     active_tol: float = 1e-5,
     compute_postfit: bool = True,
     compute_hessian: bool | None = None,
+    on_iterate: Callable[[np.ndarray], None] | None = None,
 ) -> dict[str, Any]:
     """Solve a constrained minimization problem with SciPy ``trust-constr`` and JAX AD.
+
+    When supplied, ``on_iterate`` receives an independent copy in the same
+    parameter coordinates as ``x0``, once per SciPy iteration.
 
     Features matching upstream ``rabbit`` 1:1:
     - Rejects non-constrained minimizers when hard constraints are supplied.
@@ -1797,12 +1801,22 @@ def solve_trust_constr(
             opts.setdefault("initial_barrier_parameter", float(warm_barrier))
             opts.setdefault("initial_barrier_tolerance", float(warm_barrier))
 
+        def fit_point(y: np.ndarray) -> np.ndarray:
+            """Restore fitter coordinates and the original frozen values."""
+            x = np.asarray(y, dtype=np.float64).copy()
+            if pc is not None:
+                x = pc.to_physical(x)
+            x[~fmask] = x_init[~fmask]
+            return x
+
         def cb(xk: np.ndarray, state: Any = None) -> None:
             if state is not None and hasattr(state, "fun"):
                 loss_history.append(float(state.fun))
             else:
                 v, _ = objective(xk)
                 loss_history.append(v)
+            if on_iterate is not None:
+                on_iterate(fit_point(xk))
 
         ctx = (
             consistent_slacks(WARM_SLACK_FLOOR_REL * opts["initial_barrier_parameter"])
@@ -1820,10 +1834,7 @@ def solve_trust_constr(
                 options=opts,
                 callback=cb,
             )
-        x_curr = np.asarray(res.x, dtype=np.float64).copy()
-        if pc is not None:
-            x_curr = pc.to_physical(x_curr)
-        x_curr[~fmask] = x_init[~fmask]
+        x_curr = fit_point(res.x)
         total_nit += int(getattr(res, "nit", 0) or 0)
         total_nfev += int(getattr(res, "nfev", 0) or 0)
         total_njev += int(getattr(res, "njev", 0) or 0)

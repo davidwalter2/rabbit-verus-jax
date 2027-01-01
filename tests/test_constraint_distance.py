@@ -96,6 +96,72 @@ def test_two_pass_linear_face(tmp_path, monkeypatch, normal):
                 np.testing.assert_allclose(result["cov"].get().values(), expected, atol=1.e-14, rtol=1.e-12)
         return str(path)
 
-    saved = run("minimum", "--noHessian", "--noEDM")
+    saved = run("minimum", "--noHessian", "--noEDM", "--snapshotInterval", "1")
+    snapshot = tmp_path / "minimum" / "fitresults_snapshot.hdf5"
+    with h5py.File(snapshot) as h:
+        assert h.attrs["reason"] == "converged"
+        assert h["parms"].asstr()[...].tolist() == names
+        np.testing.assert_allclose(h["x"][...], np.ones(3), rtol=0., atol=1.e-12)
+    run("from_snapshot", "--externalPostfit", str(snapshot), "--noFit")
     run("reload", "--externalPostfit", saved, "--noFit")
     run("single")
+
+
+@pytest.mark.parametrize("iterations", [1, 250])
+def test_constrained_checkpoints(tmp_path, monkeypatch, iterations):
+    """Save fit coordinates even when the optimizer sees preconditioned inputs."""
+    from rabbit_jax import minimization
+    from rabbit_jax.constraints import Bounds
+    from rabbit_jax.fitter import JaxFitter, _default_options
+    from rabbit_jax.param_models import Mu
+    from tests.test_loo_parity import _card
+
+    data = _card(2)
+    path = tmp_path / "restart.h5"
+    options = _default_options(
+        minimizerMethod="trust-constr", minimizerMaxiter=iterations,
+        precondition=True, preconditionParams=[".*"], preconditionBlocks="none",
+        snapshotFile=str(path), snapshotInterval=1.e-15, noBinByBinStat=True,
+        freezeParameters=["tilt"],
+    )
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), options,
+                    constraints=[Bounds(data, "sig<=0.9")])
+    fit.x[:] = [.72, -.45]
+    initial = fit.x.copy()
+    assert fit._build_preconditioner().nblock == 1
+    written = []
+    write = minimization._write_snapshot_h5
+
+    def record(*args, **kwargs):
+        write(*args, **kwargs)
+        with h5py.File(path) as h:
+            np.testing.assert_array_equal(h["frozen_mask"][...], [False, True])
+            assert h.attrs["mcStatDebias"] == "none"
+            written.append((h.attrs["reason"], h["x"][...]))
+
+    monkeypatch.setattr(minimization, "_write_snapshot_h5", record)
+    fit.minimize()
+    expected = "stopped" if iterations == 1 else "converged"
+    assert fit.status == int(iterations == 1)
+    assert len(written) >= 2
+    assert all(reason == "periodic" for reason, _ in written[:-1])
+    np.testing.assert_allclose(written[0][1], initial, rtol=0., atol=1.e-14)
+    assert all(x[1] == initial[1] for _, x in written)
+    assert written[-1][0] == expected
+    np.testing.assert_array_equal(written[-1][1], fit.x)
+    fit.load_fitresult(path)
+    assert fit._external_point_failed == (iterations == 1)
+    assert fit._external_point_complete == (iterations != 1)
+    if iterations == 1:
+        fit.options.minimizerMaxiter = 250
+        fit.snapshot_interval = 0.
+        fit.minimize()
+        assert fit.status == 0
+        assert written[-1][0] == "converged"
+    assert abs(fit.x[0] - .9) < 1.e-5
+
+    # Nested profiles must leave the main snapshot alone.
+    count = len(written)
+    with fit._profile_state():
+        fit.minimize()
+    assert len(written) == count

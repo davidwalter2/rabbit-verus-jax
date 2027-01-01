@@ -240,8 +240,17 @@ New optimizer snapshots record `converged` only after the fit passes
 its final convergence check. A `periodic` checkpoint records an iterate
 while the optimizer is running. Use it or a `warm_start`, `unchecked` or
 `stopped` checkpoint to restart the fit. Copying any of these checkpoints
-with `--noFit` without checking the EDM retains a nonzero status. Older
-snapshots could be labeled `converged` after reaching the iteration limit.
+with `--noFit` without checking the EDM retains a nonzero status. Only
+`converged` and legacy snapshots with no label pass this label check.
+This protects restarts from stock failures such as `minimizer-failed`
+and `signal-SIGTERM`. Older snapshots could be labeled `converged` after
+reaching the iteration limit.
+
+For hard constraints, `trust-constr` writes the final point to
+`--snapshotFile` and saves intermediate points when `--snapshotInterval`
+is positive (in hours). The file contains the fitter's parameter values
+after undoing any preconditioning, including the original frozen values.
+A profile scan leaves this file intact.
 
 With `--prefitOnly`, the fitter omits parameter impacts and keeps
 requested prefit histogram impacts. Scans and significances need a
