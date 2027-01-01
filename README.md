@@ -123,9 +123,11 @@ yields, including prefit errors, covariance and impacts.
 
 Keep the same frozen parameters as in the original fit. Refit after
 freezing or releasing a parameter before requesting a scan, significance,
-asymmetric impacts or a saturated projection. New JAX parameter snapshots
-record the frozen set even without a covariance. Older snapshots without
-this information require you to check the selection yourself.
+asymmetric impacts, a saturated projection or a new covariance at a
+saved point. New JAX parameter snapshots record the frozen set even
+without a covariance. A central-value transfer with `--noFit --noHessian`
+retains the saved selection for overlapping parameters. Older snapshots
+without this information require you to check the selection yourself.
 
 A zero saved variance
 cannot represent a newly floating parameter in a fit without hard

@@ -1287,16 +1287,11 @@ def test_invalid_snapshot_layout(fault, tmp_path):
     np.testing.assert_array_equal(fit.x, initial)
 
 
-def test_saved_sandwich_requires_matching_response_mode(tmp_path):
-    """A saved spread cannot stand in for the response to data or a prior."""
-    import h5py
-    from rabbit import io_tools
+def _external_term_card(tmp_path):
     from rabbit.tensorwriter import TensorWriter
     from rabbit_jax.io_and_aux import SimpleAxis
-    from tests.test_david_report_fixes import _load_rabbit_fit_module
     from tests.test_writer_external import histogram
 
-    cli = _load_rabbit_fit_module()
     w = TensorWriter()
     w.add_channel([SimpleAxis(name="a", size=2), SimpleAxis(name="b", size=2)])
     w.add_data(np.array([144., 92., 160., 124.]), "ch0")
@@ -1304,7 +1299,17 @@ def test_saved_sandwich_requires_matching_response_mode(tmp_path):
     w.add_process(np.array([52., 18., 40., 27.]), "background")
     w.add_norm_systematic("tilt", "background", "ch0", 1.26)
     w.add_external_likelihood_term(hess=histogram(np.array([[.25]]), ("tilt",)), lognorm=0.)
-    card = str(w.write(tmp_path))
+    return str(w.write(tmp_path))
+
+
+def test_saved_sandwich_requires_matching_response_mode(tmp_path):
+    """A saved spread cannot stand in for the response to data or a prior."""
+    import h5py
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    card = _external_term_card(tmp_path)
 
     def run(label, *opts):
         dest = tmp_path / label
@@ -1545,3 +1550,51 @@ def test_unfreeze_restores_the_yield_derivative():
     fit.unfreeze_params("tilt")
     for new, old in zip(evaluate(), original):
         np.testing.assert_array_equal(new, old)
+
+
+@pytest.mark.parametrize("from_frozen", [True, False])
+@pytest.mark.parametrize("route", ["direct", "copy", "snapshot"])
+def test_saved_point_covariance_requires_same_freeze(tmp_path, from_frozen, route):
+    """A changed free set requires a refit before computing a postfit covariance."""
+    import h5py
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    card = _external_term_card(tmp_path)
+
+    def run(label, frozen, *opts):
+        dest = tmp_path / label
+        flags = ["--freezeParameters", "tilt"] if frozen else []
+        assert cli.main([card, "-t", "0", "-o", str(dest), "--unblind", ".*", "--noBinByBinStat",
+                         "--allowNegativeParam", "--saveHists", "-m", "Project", "ch0", "a",
+                         *flags, *opts]) == 0
+        return dest / "fitresults.hdf5"
+
+    path = run("fit", from_frozen, "--noHessian", "--noChi2")
+    with h5py.File(path) as f:
+        result = io_tools.get_fitresult(f)
+        assert result["status"] == 0 and "cov" not in result
+        p = result["parms"].get()
+        names = list(p.axes["parms"])
+        values = p.values().copy()
+    if route == "snapshot":
+        path = tmp_path / "point.h5"
+        with h5py.File(path, "w") as f:
+            f["x"] = values
+            f["parms"] = np.asarray(names, dtype="S")
+            f["frozen_mask"] = np.isin(names, ["tilt"] if from_frozen else [])
+    if route == "copy":
+        path = run("copy", not from_frozen, "--noFit", "--noHessian", "--noChi2",
+                   "--externalPostfit", str(path))
+    reload = ["--externalPostfit", str(path)]
+    with pytest.raises(ValueError, match="same frozen parameters"):
+        run("changed", not from_frozen, "--noFit", *reload)
+    for name, frozen, extra in (("same", from_frozen, ["--noFit"]), ("refit", not from_frozen, [])):
+        valid = run(name, frozen, *reload, *extra)
+        with h5py.File(valid) as f:
+            result = io_tools.get_fitresult(f)
+            assert result["covstatus"] == 3
+            assert np.isfinite(result["mappings"]["Project ch0 a"]["chi2"])
+            variances = result["parms"].get().variances()
+            assert (variances[names.index("tilt")] == 0.) == frozen
