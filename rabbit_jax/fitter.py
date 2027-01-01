@@ -4292,13 +4292,15 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         return names
 
     def hess_stat_no_bbb(
-        self, stat_indices: Sequence[int], x: Optional[Any] = None
+        self, stat_indices: Sequence[int], x: Optional[Any] = None, *, at_centres: bool = False
     ) -> Optional[np.ndarray]:
         """Exact `(nstat, nstat)` sub-Hessian with bin-by-bin stat `beta` frozen (`profile=False`).
 
         Matches upstream `WMass/rabbit` `Fitter.impacts_parms` (`loss_val_grad_hess(profile=False)` /
         `hessian_from_hvps(block=..., profile=False)`) so grouped traditional impacts separate
         pure data statistics (`stat`) from MC template statistics (`binByBinStat`).
+        With `at_centres`, hold beta at the current auxiliary observations, including
+        fluctuated centres in toys. Leave the stored conditional optimum unchanged.
         """
         if not self.bbstat.enabled:
             return None
@@ -4344,9 +4346,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 )
             )
 
-        if self.bbstat.beta is None:
+        if not at_centres and self.bbstat.beta is None:
             self._profile_beta()
-        fixed_beta_j = jnp.asarray(self.bbstat.beta, dtype=self.dtype)
+        fixed_beta_j = jnp.asarray(self.bbstat.beta0 if at_centres else self.bbstat.beta, dtype=self.dtype)
         x_np = np.asarray(self.x if x is None else x, dtype=np.float64).ravel()
         xv = jnp.asarray(x_np, dtype=self.dtype)
         nobs, lognobs, varnobs, x0, beta0, mt = self._current_args()

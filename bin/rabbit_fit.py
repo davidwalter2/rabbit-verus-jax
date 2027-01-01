@@ -1308,7 +1308,9 @@ def _run_single_jax_dataset(
                             trad_bread[np.ix_(stat_idx, stat_idx)]
                         )
                     if bb_enabled and hasattr(fitter, "hess_stat_no_bbb"):
-                        h_no_bbb = fitter.hess_stat_no_bbb(stat_idx)
+                        h_no_bbb = fitter.hess_stat_no_bbb(
+                            stat_idx, at_centres=bool(args.noPostfitProfileBB)
+                        )
                         cov_stat_no_bbb = np.zeros((npar, npar), dtype=np.float64)
                         if stat_idx and h_no_bbb is not None:
                             cov_stat_no_bbb[np.ix_(stat_idx, stat_idx)] = _invert_sym_block(h_no_bbb)

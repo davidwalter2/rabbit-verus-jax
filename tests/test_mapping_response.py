@@ -662,8 +662,8 @@ def test_profiled_chi2_needs_a_postfit_response(case, tmp_path, monkeypatch, cap
     ("kfold", "curvature", "fisher"), ("kfold", "sandwich", "fisher"),
     ("none", "curvature", "fisher"), ("none", "curvature", "sandwich"),
 ])
-@pytest.mark.parametrize("fixed_beta", [False, True])
-def test_reload_impact_consistency(debias, mode, cov_mode, fixed_beta, tmp_path, monkeypatch):
+@pytest.mark.parametrize("fixed_beta,free_tilt", [(False, False), (True, False), (True, True)])
+def test_reload_impact_consistency(debias, mode, cov_mode, fixed_beta, free_tilt, tmp_path, monkeypatch):
     from tests.test_david_report_fixes import _load_rabbit_fit_module
     import h5py
     import hist
@@ -691,6 +691,9 @@ def test_reload_impact_consistency(debias, mode, cov_mode, fixed_beta, tmp_path,
         from tests.test_loo_parity import _card
         captured.clear()
         card = _card(4)
+        if free_tilt:
+            # Include a nonlinear direction in the fixed-beta statistical block.
+            card.constraintweights = np.zeros(1)
         fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
             mcStatDebias=debias, mcStatDebiasCov=mode, covMode=cov_mode, allowNegativeParam=True,
             binByBinStatMode="lite", binByBinStatType="gamma",
@@ -1162,3 +1165,31 @@ def test_no_global_impact_targets(monkeypatch):
         matrix, grouped = compute()
         assert matrix.shape == (0, fit.npar)
         assert grouped.shape == (0, len(groups()))
+
+
+def test_fixed_beta_statistical_block_tracks_toy_centres():
+    norm = np.array([[12., 18.], [50., 10.]])
+    slopes = np.array([0.2, -0.3])
+    card = FitInputData.from_arrays(
+        procs=["sig", "bg"], signals=["sig"], systs=["tilt"],
+        norm=norm, sumw2=norm, data_obs=np.array([38., 52.]),
+        logk=np.broadcast_to(slopes[:, None, None], (2, 2, 1)).copy(),
+    )
+    card.constraintweights = np.zeros(1)
+    fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
+        allowNegativeParam=True, binByBinStatMode="lite", binByBinStatType="gamma",
+    ))
+    fit.set_nobs(card.data_obs)
+    fit._profile_beta()
+    saved = np.array(fit.bbstat.beta, copy=True)
+    # With a common log slope the count term is linear in tilt. Only
+    # the exponential prediction contributes to this second derivative.
+    for centres in (np.array([0.8, 1.15]), np.array([1.25, 0.9])):
+        fit.bbstat.set_beta0(centres)
+        expected = np.sum(norm.sum(axis=1) * centres * slopes**2)
+        block = fit.hess_stat_no_bbb([1], at_centres=True)
+        np.testing.assert_allclose(block, [[expected]], rtol=1.e-12)
+        np.testing.assert_array_equal(fit.bbstat.beta, saved)
+    default = fit.hess_stat_no_bbb([1])
+    expected = np.sum(norm.sum(axis=1) * saved * slopes**2)
+    np.testing.assert_allclose(default, [[expected]], rtol=1.e-12)
