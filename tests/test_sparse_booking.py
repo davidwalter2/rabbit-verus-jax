@@ -149,3 +149,19 @@ def test_sparse_differences_have_bounded_compilation(kind, monkeypatch):
         assert w.dict_logkavg["ch0"]["P"][f"one{i}"].nnz == i
     if not jax.config.jax_disable_jit:
         assert traces == {name: [(2048,), (65536,)] for name in names}
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("count", [0, 2048, 65536, 65541, 262144])
+def test_contiguous_broadcast_and_strided_tiles(dtype, count):
+    from rabbit_jax import writer_sparse as ws
+
+    x = np.linspace(1., 2., 2 * count, dtype=dtype)
+    y = np.linspace(4., 5., count, dtype=dtype)
+    x.flags.writeable = y.flags.writeable = False
+    for a, b in [(x[:count], y), (x[::2], y[::-1]), (x[count:], 1.25),
+                 (x[:count].reshape(1, -1).T, np.array([[1., 2.]]))]:
+        result = ws.pointwise(ws.vk.asym_syst_avg, a, b, dtype=dtype)
+        expected = .5 * (np.asarray(a, np.float64) + np.asarray(b, np.float64))
+        assert result.dtype == dtype
+        np.testing.assert_array_equal(result, expected.astype(dtype))

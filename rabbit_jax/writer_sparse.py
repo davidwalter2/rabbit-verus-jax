@@ -36,14 +36,23 @@ def pointwise(kernel, a, b, *params, dtype):
     if count:
         width = 2048 if count <= 2048 else 65536
         run = _compiled(kernel)
-        x = np.ones(width, dtype=np.float64)
-        y = np.ones(width, dtype=np.float64)
-        for i in range(0, count, width):
-            n = min(count - i, width)
-            x[:n] = a.flat[i:i+n]
-            y[:n] = b.flat[i:i+n]
-            x[n:] = y[n:] = 1.
-            result[i:i+n] = np.asarray(run(x, y, *params))[:n]
+        # Slice contiguous arrays as views. Slicing ndarray.flat always
+        # copies, even for full tiles already in the JAX input layout.
+        # Non-contiguous and broadcast inputs must stay bounded per tile.
+        left = a.reshape(-1) if a.flags.c_contiguous else a.flat
+        right = b.reshape(-1) if b.flags.c_contiguous else b.flat
+        stop = count - count % width
+        for i in range(0, stop, width):
+            x = np.asarray(left[i:i+width], dtype=np.float64)
+            y = np.asarray(right[i:i+width], dtype=np.float64)
+            result[i:i+width] = np.asarray(run(x, y, *params))
+        if stop < count:
+            n = count - stop
+            x = np.ones(width, dtype=np.float64)
+            y = np.ones(width, dtype=np.float64)
+            x[:n] = left[stop:]
+            y[:n] = right[stop:]
+            result[stop:] = np.asarray(run(x, y, *params))[:n]
     return result.reshape(a.shape)
 
 
