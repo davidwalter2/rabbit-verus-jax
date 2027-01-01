@@ -137,6 +137,9 @@ saved point. New JAX parameter snapshots record the frozen set even
 without a covariance. A central-value transfer with `--noFit --noHessian`
 retains the saved selection for overlapping parameters. Older snapshots
 without this information require you to check the selection yourself.
+To fix an additional parameter at its saved value, pass the file with
+`--externalPostfit` and the new freeze selection without `--noFit`.
+The fitter then minimizes over the remaining parameters.
 
 A zero saved variance
 cannot represent a newly floating parameter in a fit without hard
@@ -214,6 +217,14 @@ when it skips that check. This includes `--noHessian`, `--noEDM`, prefit
 output and reuse of a saved point without a new evaluation. The centre
 of each scan uses that same value. Other points retain their own EDM
 when evaluated. Check the fit status before interpreting a minimum.
+
+When `--noFit` recalculates the EDM, it checks that the saved point
+is within 0.01 standard deviations of a minimum in the local quadratic
+approximation. A larger distance or an invalid EDM sets `status=1`
+and `covstatus=0`, warns and omits the profiled histogram χ². Refit
+interrupted runs or incomplete snapshots before using their postfit
+statistics. Reloading a complete covariance alone does not check that
+the original fit converged on this dataset.
 
 With `--prefitOnly`, the fitter omits parameter impacts and keeps
 requested prefit histogram impacts. Scans and significances need a

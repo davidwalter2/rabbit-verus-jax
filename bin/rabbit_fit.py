@@ -46,6 +46,7 @@ from rabbit.param_models import helpers as rpm_helpers  # noqa: E402
 from rabbit.regularization import helpers as rreg_helpers  # noqa: E402
 from rabbit.regularization.lcurve import l_curve_optimize_tau, l_curve_scan_tau  # noqa: E402
 from rabbit_jax import _verified_dispatch as _vd  # noqa: E402
+from rabbit_jax.diagnostics import POSTFIT_DISTANCE_TOL  # noqa: E402
 
 logger = logging.getLogger("rabbit_fit")
 
@@ -761,7 +762,7 @@ def _save_hists(
 
     has_mcstat_extra = (not prefit) and fitter._has_mcstat_impact_groups()
     if not args.noChi2 and not chi2_available:
-        logger.warning("Failed to compute chi2 for postfit histograms without a complete covariance")
+        logger.warning("Failed to compute chi2 for postfit histograms without a complete covariance or a valid fit point")
     for mapping in mappings:
         if prefit and getattr(mapping, "skip_prefit", False):
             continue
@@ -1231,7 +1232,15 @@ def _run_single_jax_dataset(
 
         nll_red = float(fitter.reduced_nll())
         edm = float(fitter.edmval) if edm_evaluated and not edm_disabled else np.nan
-        status = int(getattr(fitter, "status", 0))
+        # A Hessian at a saved point can be positive even after an interrupted
+        # fit. Use the same distance limit as the score test. In the local
+        # quadratic model the squared distance in standard deviations is 2 EDM.
+        displaced = (args.noFit and edm_evaluated and not edm_disabled
+                     and not 0. <= edm <= .5 * POSTFIT_DISTANCE_TOL**2)
+        if displaced:
+            logger.warning("Recalculated EDM does not establish a minimum within %.2g sigma. "
+                           "Refit this dataset before using postfit results.", POSTFIT_DISTANCE_TOL)
+        status = 1 if displaced else int(getattr(fitter, "status", 0))
         cov_raw = np.asarray(
             getattr(fitter, "cov", np.zeros((npar, npar), dtype=np.float64)),
             dtype=np.float64,
@@ -1515,6 +1524,13 @@ def _run_single_jax_dataset(
             # auxiliary centres as a reload with profiling disabled, for all
             # histogram outputs, without changing the fitted state.
             fixed_bb = bool(args.noPostfitProfileBB and fitter.bbstat.enabled)
+            chi2_available = write_cov
+            if not args.noPostfitProfileBB:
+                score_only = fitter._uses_score_chi2() and (
+                    plan.run_minimize or (args.noFit and not fitter.external_cov_loaded
+                                          and fitter._external_point_complete)
+                )
+                chi2_available = not displaced and (write_cov or score_only)
             with (fitter._profile_state() if fixed_bb else nullcontext()):
                 if fixed_bb:
                     fitter.bbstat.beta_default_assign()
@@ -1522,13 +1538,7 @@ def _run_single_jax_dataset(
                     args, mappings, fitter, mappings_out,
                     prefit=False, profile=not bool(args.noPostfitProfileBB),
                     gaussian_response=gaussian_response,
-                    chi2_available=write_cov or (
-                        not args.noPostfitProfileBB and fitter._uses_score_chi2()
-                        and (plan.run_minimize or (
-                            args.noFit and not fitter.external_cov_loaded
-                            and fitter._external_point_complete
-                        ))
-                    ),
+                    chi2_available=chi2_available,
                 )
 
         if args.computeSaturatedProjectionTests:
@@ -1545,7 +1555,7 @@ def _run_single_jax_dataset(
         if not (args.noChi2 or args.prefitOnly or fitter.constraints):
             if not args.noFit:
                 out.update(fitter.saturated_test(nll_red, no_hessian=args.noHessian))
-            elif write_cov and fitter.external_cov_loaded:
+            elif status == 0 and write_cov and fitter.external_cov_loaded:
                 out.update(_replay_saturated(fitter, args, result_key, nll_red))
         if "ndfsat" in out:
             # The stock plotter selects the calibrated q and p-value only

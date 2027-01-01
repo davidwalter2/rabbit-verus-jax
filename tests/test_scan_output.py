@@ -463,6 +463,7 @@ def test_recomputed_edm_on_reload(folded, tmp_path):
         # Poisson rate mu*s has score sum(s)-sum(y)/mu and Fisher information sum(s)/mu.
         expected = .5 * (200. - 240. / 1.25)**2 / (200. / 1.25)
         assert result["edmval"] == pytest.approx(expected, rel=1.e-12)
+        assert (result["status"], result["covstatus"]) == (1, 0)
         assert result["scans"]["sig"]["edms"][1] == result["edmval"]
         variance = .01 if folded else 1.25 / 200.
         assert result["cov"].get().values()[0, 0] == pytest.approx(variance, rel=1.e-12)

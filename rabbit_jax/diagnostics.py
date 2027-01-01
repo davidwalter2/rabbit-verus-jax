@@ -141,6 +141,10 @@ def chi2_pseudo_inverse(
     return chi2_value, ndf
 
 
+# Largest allowed distance from the solution for a postfit mapping test.
+POSTFIT_DISTANCE_TOL = 0.01
+
+
 def _score_basis(K: np.ndarray, score: np.ndarray | None) -> np.ndarray | None:
     """Orthonormal basis of the row space of ``K`` (rows normalized to unit norm)."""
     K_arr = np.atleast_2d(np.asarray(K, dtype=np.float64))
@@ -156,7 +160,7 @@ def _score_basis(K: np.ndarray, score: np.ndarray | None) -> np.ndarray | None:
     if score is not None:
         g = np.asarray(score, dtype=np.float64).reshape(-1)[nz] / norms[nz]
         distance = float(np.linalg.norm((vt[keep] @ g) / s[keep]))
-        if not distance <= 0.01:
+        if not distance <= POSTFIT_DISTANCE_TOL:
             raise ValueError(
                 "The postfit mapping chi2 requires a minimum of this likelihood. "
                 f"The Fisher-scaled score is {distance:.3g} sigma. "

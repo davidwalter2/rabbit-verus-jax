@@ -1633,3 +1633,60 @@ def test_inherit_fisher_only_for_ordinary_saved_fit(tmp_path):
             run(incompatible, "--noFit", *source, "--covMode", incompatible)
     # A fit started from a saved result still uses the ordinary CLI default.
     assert run("refit", *source)[0] == "observed"
+
+
+@pytest.mark.parametrize("source", ["stopped", "displaced", "missing_signal", "missing_tilt"])
+def test_reloaded_point_must_be_stationary_for_mapping_chi2(tmp_path, capsys, source):
+    """A new covariance at a displaced point does not establish convergence."""
+    import h5py
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    card = _external_term_card(tmp_path)
+
+    def run(label, *opts):
+        dest = tmp_path / label
+        assert cli.main([card, "-t", "0", "-o", str(dest), "--unblind", ".*", "--noBinByBinStat",
+                         "--allowNegativeParam", "--saveHists", "-m", "Project", "ch0", "a",
+                         *opts]) == 0
+        path = dest / "fitresults.hdf5"
+        with h5py.File(path) as f:
+            result = io_tools.get_fitresult(f)
+            m = result["mappings"]["Project ch0 a"]
+            assert "--noChi2" in opts or np.isfinite(m["chi2_prefit"])
+            assert "channels" in m
+            pars = result["parms"].get()
+            values = dict(zip(pars.axes["parms"], pars.values()))
+            return (path, values, result["status"], result["covstatus"], result["edmval"],
+                    (m.get("chi2"), m.get("ndf")))
+
+    fit, best, status, covstatus, edm, reference = run("fresh")
+    assert (status, covstatus) == (0, 3) and edm < 1.e-8
+    if source == "stopped":
+        src, _, status, *_ = run("short", "--minimizerMaxiter", "1", "--noHessian", "--noChi2")
+        assert status != 0
+    else:
+        keep = "tilt" if source == "missing_signal" else "signal"
+        src = tmp_path / "snapshot.h5"
+        with h5py.File(src, "w") as f:
+            if source == "displaced":
+                f["parms"] = np.asarray(["signal", "tilt"], dtype="S")
+                f["x"] = [best["signal"], 0.]
+            else:
+                f["parms"] = np.asarray([keep], dtype="S")
+                f["x"] = [best[keep]]
+
+    prior = src
+    for label in ("reload", "again"):
+        capsys.readouterr()
+        prior, _, status, covstatus, edm, test = run(label, "--noFit", "--externalPostfit", str(prior))
+        assert edm > .01
+        assert test == (None, None)
+        assert (status, covstatus) == (1, 0)
+        warning = capsys.readouterr().err
+        assert "minimum" in warning and "refit" in warning.lower()
+    for label, restore, extra in (("refit", src, []), ("restored", fit, ["--noFit"])):
+        _, _, status, covstatus, edm, test = run(label, "--externalPostfit", str(restore), *extra)
+        assert (status, covstatus) == (0, 3)
+        assert test == pytest.approx(reference, rel=1.e-6)
