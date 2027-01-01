@@ -140,8 +140,9 @@ curvature mode and leave Hessian calculations enabled.
 With `--noPostfitProfileBB`, postfit histograms use the fitted parameters
 and the bin-by-bin auxiliary centres, including after a reload. Traditional
 parameter impacts (`--doImpacts`) use the same centres in the fixed-beta
-Hessian that separates data and MC statistics. The fit and its likelihood
-keep their normal profiling.
+Hessian that separates data and MC statistics. Every replica uses those
+same centres. With profiling enabled, each replica holds its own conditional
+optimum in this Hessian. The fit itself keeps its normal profiling.
 
 For these fixed-beta histograms, the likelihood-based `binByBinStat`
 group describes only the direct shift of the yields. The response through

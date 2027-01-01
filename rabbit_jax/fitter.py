@@ -1524,21 +1524,28 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                     lbeta_val = lb
         return self._data_nll_scalar(nexp_p, nobs, varnobs) + lbeta_val
 
+    def _replica_term(self, n, norm, nobs, lognobs, varnobs, beta0, *,
+                      profile, full_nll, fixed_beta):
+        """Profile a replica or hold its own optimum or the common centres fixed."""
+        if fixed_beta is None and not profile and self.bbstat.enabled:
+            _, _, beta = self.bbstat.profile_and_apply(
+                n, norm, nobs, varnobs, lognobs, profile=True, full=False,
+                add_ubeta=False, beta0=beta0,
+            )
+            if beta is not None:
+                fixed_beta = jax.lax.stop_gradient(beta)
+        return self._profile_single_term(
+            n, norm, nobs, lognobs, varnobs, beta0, profile=profile,
+            full_nll=full_nll, add_ubeta=False, fixed_beta=fixed_beta,
+        )
+
     def _replica_loss_sum(self, x, mt, nobs, lognobs, varnobs, beta0, *,
-                          profile=True, full_nll=False, raw=None, norms=None):
-        """Profile each replica independently, keeping the full-sample kstat."""
+                          profile=True, full_nll=False, raw=None, norms=None, fixed_beta=None):
+        """Evaluate each replica independently, keeping the full-sample kstat."""
         def one(n, norm):
-            fixed = None
-            if not profile and self.bbstat.enabled:
-                _, _, beta = self.bbstat.profile_and_apply(
-                    n, norm, nobs, varnobs, lognobs, profile=True, full=False,
-                    add_ubeta=False, beta0=beta0,
-                )
-                if beta is not None:
-                    fixed = jax.lax.stop_gradient(beta)
-            return self._profile_single_term(
+            return self._replica_term(
                 n, norm, nobs, lognobs, varnobs, beta0, profile=profile,
-                full_nll=full_nll, add_ubeta=False, fixed_beta=fixed,
+                full_nll=full_nll, fixed_beta=fixed_beta,
             )
         if norms is None:
             if self.sparse:
@@ -1566,6 +1573,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         use_kfold: bool = True,
         meat: bool = False,
         fixed_beta: Optional[jax.Array] = None,
+        fixed_replica_beta: Optional[jax.Array] = None,
         local_norms: Optional[tuple] = None,
         include_unbinned: bool = True,
     ) -> jax.Array:
@@ -1607,6 +1615,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             replica_sum = self._replica_loss_sum(
                 x, mt, nobs, lognobs, varnobs, beta0, profile=profile, full_nll=full_nll,
                 norms=None if local_norms is None else local_norms[1],
+                fixed_beta=fixed_replica_beta,
             )
             data_and_bb = _vk.mcstat_loo_combine(full_term, replica_sum, self._n_folds)
         elif kfold_active:
@@ -1615,57 +1624,13 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             n_halves, norm_halves = self._compute_fold_yields_jax(
                 x, mt, halves=True, return_norm=True
             )
-            half_fixed_A = None
-            half_fixed_B = None
-            if (not profile) and self.bbstat.enabled:
-                _, _, beta_A_hat = self.bbstat.profile_and_apply(
-                    n_halves[0],
-                    norm_halves[0],
-                    nobs,
-                    varnobs,
-                    lognobs,
-                    profile=True,
-                    full=False,
-                    add_ubeta=False,
-                    beta0=beta0,
+            def half_term(i):
+                return self._replica_term(
+                    n_halves[i], norm_halves[i], nobs, lognobs, varnobs, beta0,
+                    profile=profile, full_nll=full_nll, fixed_beta=fixed_replica_beta,
                 )
-                _, _, beta_B_hat = self.bbstat.profile_and_apply(
-                    n_halves[1],
-                    norm_halves[1],
-                    nobs,
-                    varnobs,
-                    lognobs,
-                    profile=True,
-                    full=False,
-                    add_ubeta=False,
-                    beta0=beta0,
-                )
-                half_fixed_A = jax.lax.stop_gradient(beta_A_hat) if beta_A_hat is not None else None
-                half_fixed_B = jax.lax.stop_gradient(beta_B_hat) if beta_B_hat is not None else None
-            term_A = self._profile_single_term(
-                n_halves[0],
-                norm_halves[0],
-                nobs,
-                lognobs,
-                varnobs,
-                beta0,
-                profile=profile,
-                full_nll=full_nll,
-                add_ubeta=False,
-                fixed_beta=half_fixed_A,
-            )
-            term_B = self._profile_single_term(
-                n_halves[1],
-                norm_halves[1],
-                nobs,
-                lognobs,
-                varnobs,
-                beta0,
-                profile=profile,
-                full_nll=full_nll,
-                add_ubeta=False,
-                fixed_beta=half_fixed_B,
-            )
+
+            term_A, term_B = half_term(0), half_term(1)
             data_and_bb = w_full * full_term - w_A * term_A - w_B * term_B
         else:
             data_and_bb = full_term
@@ -4313,7 +4278,10 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             use_jit = bool(getattr(self.options, "jitCompile", True))
             wrap = jax.jit if use_jit else (lambda fn: fn)
 
-            def _obj_no_bbb(xv, nobs, lognobs, varnobs, x0, beta0, fixed_beta, mt):
+            def _obj_no_bbb(xv, nobs, lognobs, varnobs, x0, beta0, fitted_beta, mt):
+                # None and an array have different JAX tree structures, so
+                # the two conventions trace separately. beta0 stays dynamic.
+                at_centres = fitted_beta is None
                 return self._compute_nll_jax(
                     xv,
                     nobs,
@@ -4326,7 +4294,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                     full_nll=False,
                     use_kfold=True,
                     meat=False,
-                    fixed_beta=fixed_beta,
+                    fixed_beta=beta0 if at_centres else fitted_beta,
+                    fixed_replica_beta=beta0 if at_centres else None,
                 )
 
             def _hessp_no_bbb(xv, pv, nobs, lognobs, varnobs, x0, beta0, fixed_beta, mt):
@@ -4348,7 +4317,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         if not at_centres and self.bbstat.beta is None:
             self._profile_beta()
-        fixed_beta_j = jnp.asarray(self.bbstat.beta0 if at_centres else self.bbstat.beta, dtype=self.dtype)
+        fixed_beta_j = None if at_centres else jnp.asarray(self.bbstat.beta, dtype=self.dtype)
         x_np = np.asarray(self.x if x is None else x, dtype=np.float64).ravel()
         xv = jnp.asarray(x_np, dtype=self.dtype)
         nobs, lognobs, varnobs, x0, beta0, mt = self._current_args()
