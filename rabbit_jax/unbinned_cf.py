@@ -4,6 +4,7 @@ Only names, dimensions and configuration travel with a traced function.
 Candidate columns and tables are arguments, so changing a dataset does
 not turn those arrays into HLO constants.
 """
+import logging
 import math
 
 import jax
@@ -12,6 +13,8 @@ import numpy as np
 
 from . import _verified_kernels as vk
 from . import cf_fluctuation, cf_material, cf_window
+
+logger = logging.getLogger(__name__)
 
 
 ALPHA_UNIT = FBKG_UNIT = 1.e-3
@@ -366,17 +369,7 @@ class MassCFTerm:
                 rows[key] = _numeric(key, column, shape, dtype=np.float64)
         if jensen_s2 is not None and np.any(rows["s2"] < 0.):
             raise ValueError("jensen_s2 must be nonnegative")
-        self._jensen = (jensen_mode != "off" and self.jensen_scale != 0.
-                        and jensen_s2 is not None and bool(np.any(rows["s2"])))
-        if self.corr_form == "fluctuation":
-            cf_fluctuation.prepare(self, self._jensen)
-            self._jensen = False
-        if self._jensen:
-            rows.setdefault("mass", mobs + self.m_ref)
-            if jensen_mode == "exact" and np.any(rows["mass"] == 0.):
-                raise ValueError("Jensen correction needs nonzero masses")
-        self._dyn_sigma = (corr_form == "residual" and a_res is not None and self.self_consistent_sigma
-                           and bool(np.any(rows["a_res"])))
+        self._prepare_corrections()
         self.families = []
         for fam in families:
             item = dict(name=fam["name"], param=fam["param"], kind=fam.get("kind", "tab"))
@@ -469,6 +462,21 @@ class MassCFTerm:
                 )
 
     # -- internals ---------------------------------------------------------
+    def _prepare_corrections(self):
+        rows = self._rows
+        self._jensen = (self.jensen_mode != "off" and self.jensen_scale != 0.
+                        and "s2" in rows and bool(np.any(rows["s2"])))
+        if self.corr_form == "fluctuation":
+            cf_fluctuation.prepare(self, self._jensen)
+            self._jensen = False
+        if self._jensen:
+            rows.setdefault("mass", rows["mobs"] + self.m_ref)
+            if self.jensen_mode == "exact" and np.any(rows["mass"] == 0.):
+                raise ValueError("Jensen correction needs nonzero masses")
+        self._dyn_sigma = (self.corr_form == "residual" and "a_res" in rows
+                           and self.self_consistent_sigma
+                           and bool(np.any(rows["a_res"])))
+
     def _extra_param_names(self):
         """Parameter names a subclass contributes (see ``MaterialCFTerm``)."""
         return ()
@@ -759,17 +767,78 @@ def from_record(record):
     return term
 
 
-def bind(records, parms, *, chunk=0, mode="graph"):
+def _configure(record, form, a_max, coeff_max):
+    """Resolve model overrides before tracing. Never mutate a reusable input record."""
+    from copy import copy
+    from dataclasses import replace
+    from .unbinned_io import TermRecord
+
+    stored = isinstance(record, TermRecord)
+    if not stored and not isinstance(record, MassCFTerm):
+        raise TypeError("Expected an unbinned term or a card record")
+    if stored:
+        cfg = record.config()
+        kernel = (cfg.get("kernel") or {}).get("type", "delta")
+        original, vpow = cfg.get("corr_form", "residual"), cfg.get("vpow")
+    else:
+        kernel = record.kernel.kind
+        original, vpow = record.corr_form, record.vpow
+    if original not in ("residual", "fluctuation"):
+        raise ValueError(f"Unsupported correction form {original!r}")
+    target = original
+    if vpow is None:
+        if form == "auto" and kernel == "delta":
+            target = "residual"
+        elif form in ("residual", "fluctuation"):
+            target = form
+    changes = {}
+    if target != original:
+        logger.info("Unbinned term %s (%s kernel) switches from %s to %s corrections",
+                    record.name, kernel, original, target)
+        changes["corr_form"] = target
+    for k, v in (("corr_a_max", a_max), ("corr_coeff_max", coeff_max)):
+        if v is not None:
+            changes[k] = float(v)
+            logger.info("Unbinned term %s uses %s=%g from the fit options", record.name, k, v)
+    if stored:
+        return from_record(replace(record, structure=dict(cfg, **changes)))
+    bound = copy(record)
+    if changes:
+        # A shallow copy shares the immutable source columns, including the
+        # potentially large detector tables. Rebuild only derived corrections.
+        bound._rows = record._rows.copy()
+        bound._aux = record._aux.copy()
+        for key in ("slope", "quadratic", "mean_scale"):
+            bound._rows.pop(key, None)
+        bound._aux.pop("derivatives", None)
+        for key, value in changes.items():
+            setattr(bound, key, value)
+        bound._prepare_corrections()
+        if bound._dyn_sigma and "phi_re" in bound._rows:
+            raise ValueError("A moving resolution requires the phik tabulation, not phik_grid")
+        if bound._dyn_sigma and "phik" in bound._aux:
+            dt = np.diff(bound._aux["phik"][0])
+            if not np.allclose(dt, dt[0]):
+                raise ValueError("A moving grid requires a uniformly spaced kernel CF table")
+    return bound
+
+
+def bind(records, parms, *, chunk=0, mode="graph", delta_form="auto",
+         corr_a_max=None, corr_coeff_max=None):
     """Resolve the local parameter order against the full fit coordinates."""
+    if delta_form not in ("auto", "off", "residual", "fluctuation"):
+        raise ValueError("Invalid unbinnedDeltaKernelForm")
+    if any(v is not None and (not np.isfinite(v) or v < 0.)
+           for v in (corr_a_max, corr_coeff_max)):
+        raise ValueError("Unbinned correction overrides must be finite and non-negative")
     if not records:
         return []
-    from copy import copy
     lookup = {name: i for i, name in enumerate(np.asarray(parms).astype(str))}
     if len(lookup) != len(parms):
         raise ValueError("Duplicate fit parameters when resolving unbinned terms")
     terms = []
     for record in records:
-        term = copy(from_record(record))
+        term = _configure(record, delta_form, corr_a_max, corr_coeff_max)
         term.chunk_mode = mode
         if chunk:
             term.rechunk(chunk)

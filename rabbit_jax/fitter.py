@@ -279,6 +279,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             getattr(indata, "unbinned_terms", None), self.parms,
             chunk=getattr(self.options, "unbinnedChunk", 0),
             mode=getattr(self.options, "unbinnedChunkMode", "graph"),
+            delta_form=getattr(self.options, "unbinnedDeltaKernelForm", "auto"),
+            corr_a_max=getattr(self.options, "unbinnedCorrAMax", None),
+            corr_coeff_max=getattr(self.options, "unbinnedCorrCoeffMax", None),
         )
         if self.unbinned_terms:
             if getattr(self.options, "forceLinear", False):

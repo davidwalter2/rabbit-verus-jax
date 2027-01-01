@@ -1,8 +1,19 @@
 """First-order corrections in the fluctuation coordinate of a resolution CF."""
 
+import logging
 import numpy as np
 
 from . import _verified_kernels as vk
+
+
+def _bounded(a, limit, label, name):
+    if limit <= 0.:
+        return a
+    count = np.count_nonzero(np.abs(a) > limit)
+    if count:
+        logging.getLogger(__name__).info("Unbinned term %s bounds %s for %d of %d candidates",
+                                        name, label, count, len(a))
+    return np.clip(a, -limit, limit)
 
 
 def prepare(term, jensen):
@@ -31,11 +42,8 @@ def prepare(term, jensen):
             a = a - power * ratio
             extra = (float(jensen) - .5 * power) * ratio
             factor = mass**(1. - power)
-        if term.corr_a_max > 0.:
-            a = np.clip(a, -term.corr_a_max, term.corr_a_max)
-        g = -a + extra
-        if term.corr_coeff_max > 0.:
-            g = np.clip(g, -term.corr_coeff_max, term.corr_coeff_max)
+        a = _bounded(a, term.corr_a_max, "slope", term.name)
+        g = _bounded(-a + extra, term.corr_coeff_max, "quadratic", term.name)
     if jensen:
         rows["mean_scale"] = factor
     if not np.any(a) and not np.any(g):
