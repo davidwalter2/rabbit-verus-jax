@@ -440,6 +440,107 @@ class CompositeParamModel(JaxParamModel):
 # =============================================================================
 
 
+class ExternalParams(JaxParamModel):
+    """Declare the parameters listed in an auxiliary bundle.
+
+    POIs precede model nuisances. All coordinates are signed physical
+    parameters, including the POIs, and keep their native defaults.
+    """
+
+    @classmethod
+    def parse_args(cls, indata, *args, **kwargs):
+        bundle = "external_params"
+        poi_names = None
+        for a in args:
+            if a.startswith("bundle:"):
+                bundle = a[len("bundle:") :]
+            elif a.startswith("poi:"):
+                poi_names = [s for s in a[len("poi:") :].split(",") if s]
+            else:
+                raise ValueError(
+                    f"ExternalParams: unknown argument '{a}'. Expected "
+                    "'bundle:<name>' or 'poi:<names>'"
+                )
+        return cls(indata, bundle=bundle, poi_names=poi_names, **kwargs)
+
+    def __init__(self, indata, bundle="external_params", poi_names=None, **kwargs):
+        super().__init__(indata)
+
+        auxiliary = getattr(indata, "auxiliary", {}) or {}
+        if bundle not in auxiliary:
+            raise ValueError(
+                f"ExternalParams: no auxiliary bundle '{bundle}' in the input; "
+                f"have {sorted(auxiliary)}. Write it with "
+                "TensorWriter.add_auxiliary()."
+            )
+        data = auxiliary[bundle]
+        if "params" not in data:
+            raise ValueError(
+                f"ExternalParams: auxiliary bundle '{bundle}' has no 'params' "
+                f"dataset, found {sorted(data)}"
+            )
+
+        names = [_decode_name(p) for p in data["params"]]
+        n = len(names)
+        if n == 0:
+            raise ValueError(f"ExternalParams: bundle '{bundle}' declares no params")
+        if len(set(names)) != n:
+            raise ValueError(
+                f"ExternalParams: bundle '{bundle}' has duplicate parameter names"
+            )
+
+        def _get(key, default, dtype=np.float64):
+            if key not in data:
+                return np.full(n, default, dtype=dtype)
+            a = np.asarray(data[key], dtype=dtype).ravel()
+            if a.shape != (n,):
+                raise ValueError(
+                    f"ExternalParams: bundle '{bundle}' dataset '{key}' has "
+                    f"shape {a.shape}, expected {(n,)}"
+                )
+            return a
+
+        defaults = _get("defaults", 0.0)
+        if not np.isfinite(defaults).all():
+            raise ValueError("ExternalParams requires finite defaults")
+        sigmas = _get("prior_sigmas", np.nan)
+        means = _get("prior_means", np.nan)
+        means = np.where(np.isfinite(means), means, defaults)
+        is_poi = _get("is_poi", 0, dtype=np.int64).astype(bool)
+
+        if poi_names is not None:
+            unknown = set(poi_names) - set(names)
+            if unknown:
+                raise ValueError(
+                    f"ExternalParams: poi:{sorted(unknown)} not among the "
+                    f"parameters of bundle '{bundle}'"
+                )
+            is_poi = np.array([nm in poi_names for nm in names])
+
+        order = np.concatenate([np.where(is_poi)[0], np.where(~is_poi)[0]])
+        ordered = [names[i] for i in order]
+
+        self.npoi = int(is_poi.sum())
+        self.npou = n - self.npoi
+        self.params = np.array([nm.encode() for nm in ordered])
+        self.allowNegativeParam = True
+        # Quadratic contributions are evaluated in the external likelihood.
+        self.is_linear = True
+
+        self.xparamdefault = jnp.asarray(defaults[order], dtype=indata.dtype)
+        self.prior_sigmas = sigmas[order]
+        self.prior_means = means[order]
+
+        n_prior = int(np.sum(np.isfinite(self.prior_sigmas) & (self.prior_sigmas > 0)))
+        logger.info(
+            f"ExternalParams['{bundle}']: {self.npoi} POI(s), {self.npou} "
+            f"nuisance(s), {n_prior} with a Gaussian prior"
+        )
+
+    def compute(self, param, full=False):
+        return jnp.ones((1, self.indata.nproc), dtype=self.indata.dtype)
+
+
 class Ones(JaxParamModel):
     """Multiply all processes by 1."""
 
@@ -3318,6 +3419,7 @@ class SmoothExtendedABCDIsoMT(SmoothExtendedABCD):
 
 
 BASELINE_MODELS: dict[str, type[JaxParamModel]] = {
+    "ExternalParams": ExternalParams,
     "Ones": Ones,
     "Mu": Mu,
     "SharedMu": SharedMu,
@@ -3466,6 +3568,7 @@ __all__ = [
     "JaxParamModel",
     "ParamModel",
     "CompositeParamModel",
+    "ExternalParams",
     "Ones",
     "Mu",
     "SharedMu",

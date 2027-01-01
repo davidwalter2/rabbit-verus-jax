@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .. import __backend__  # noqa: F401
 from .helpers import load_model, load_models
+from .external_params import ExternalParams
 from .param_model import (
     ABCD,
     ABCDIsoMT,
@@ -27,6 +28,7 @@ from .param_model import (
 )
 
 __all__ = [
+    "ExternalParams",
     "ParamModel",
     "Ones",
     "Mu",

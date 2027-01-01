@@ -42,6 +42,7 @@ from scipy import sparse as sp_sparse
 from . import _verified_kernels as _vk
 from . import loo_writer as _folds
 from . import writer_covariance as _writer_covariance
+from . import writer_external as _external_writer
 from . import _verus_native as _vn
 
 try:
@@ -2435,6 +2436,27 @@ class SimpleTensorWriter:
         )
         self.dict_logkavg[channel][process][var_name_out] = logkavg
 
+    MCSTAT_MOMENT_VARIANCES = ("bb_inflated", "bare")
+
+    def add_external_likelihood_term(
+        self, grad=None, hess=None, name=None, mean=None, const=None, lognorm=None,
+    ):
+        """Store an additive quadratic on named parameters, optionally centered at mean."""
+        _external_writer.book(self, grad, hess, name, mean, const, lognorm)
+
+    def add_mc_stat_moment(self, M, param_names, *, variance, name="mcstat_M"):
+        """Book the negative continuous-M quadratic with its variance convention."""
+        _external_writer.moment(self, M, param_names, variance, name)
+
+    def add_dummy_channel(self, name="unbinned", process="unbinned"):
+        """Provide a unit Asimov bin with no MC variance for standalone terms."""
+        import hist
+
+        axis = hist.axis.Integer(0, 1, name="bin", underflow=False, overflow=False)
+        self.add_channel([axis], name)
+        self.add_data(np.ones(1), name)
+        self.add_process(np.ones(1), process, name, variances=np.zeros(1))
+
     def add_auxiliary(self, name: str, datasets: dict[str, Any]) -> None:
         if any(b.name == name for b in self.auxiliary):
             raise ValueError(
@@ -2701,6 +2723,7 @@ class SimpleTensorWriter:
                 write_flat_in_chunks(logk, f, "hlogk", maxChunkBytes=self.chunkSize)
 
             _folds.write_folds(self, f, norm, logk, ordered_channels, procs, systs)
+            _external_writer.write(self, f)
             write_auxiliary_to_h5(f, self.auxiliary, maxChunkBytes=self.chunkSize)
 
         return outpath

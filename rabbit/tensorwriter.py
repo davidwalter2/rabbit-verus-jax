@@ -6,3 +6,10 @@ from . import __backend__  # noqa: F401
 from rabbit_jax.io_and_aux import SimpleTensorWriter as TensorWriter, SparseTensorData
 
 __all__ = ["TensorWriter", "SparseTensorData"]
+
+
+def __getattr__(name):
+    if name == "SparseHist":
+        from wums.sparse_hist import SparseHist
+        return SparseHist
+    raise AttributeError(name)

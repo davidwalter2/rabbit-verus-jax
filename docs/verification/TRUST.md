@@ -15,8 +15,8 @@
 
 | Boundary | What Can Go Wrong | How It Is Checked | Files |
 | :--- | :--- | :--- | :---: |
-| **Model Dispatch, FP Execution & AD** | Wrong model selected, floating-point rounding/TF32 loss, or NaN gradients | `verikon check` (`run` FP64 parity, Taylor `R1`/`R2`, Hessian symmetry, and AD-NaN corner fuzzing) | 9 |
-| **Cache, I/O & Serialization** | Binary ABI drift, stale cache reuse, or malformed HDF5/TFLite output | `boundary_guard.py` (C++17 ABI & sentinels) + round-trip / schema tests | 10 |
+| **Model Dispatch, FP Execution & AD** | Wrong model selected, floating-point rounding/TF32 loss, or NaN gradients | `verikon check` (`run` FP64 parity, Taylor `R1`/`R2`, Hessian symmetry, and AD-NaN corner fuzzing) | 10 |
+| **Cache, I/O & Serialization** | Binary ABI drift, stale cache reuse, or malformed HDF5/TFLite output | `boundary_guard.py` (C++17 ABI & sentinels) + round-trip / schema tests | 11 |
 | **FFI & Native Library Bridge** | C-ABI signature mismatch, missing shared library, or unhandled error code | Fail-closed `MissingArtifactError` / error-code tests + `boundary_guard.py` | 4 |
 | **CLI, Diagnostics & Wrappers** | Wrong CLI default, mislabeled plot/table output, or broken packaging | Unit tests, CLI regression tests, and PR review | 121 |
 
@@ -30,6 +30,7 @@
 ### Model Dispatch, FP Execution & AD
 - `rabbit/constraints/constraints.py`
 - `rabbit/fitter.py`
+- `rabbit/param_models/external_params.py`
 - `rabbit/param_models/param_model.py`
 - `rabbit_jax/_fitter_helpers.py`
 - `rabbit_jax/_verus_native.py`
@@ -47,6 +48,7 @@
 - `rabbit_jax/loo_protection.py`
 - `rabbit_jax/loo_writer.py`
 - `rabbit_jax/writer_covariance.py`
+- `rabbit_jax/writer_external.py`
 - `tools/hepqual/behavior_card.py`
 - `tools/verikon/behavior_card.py`
 
