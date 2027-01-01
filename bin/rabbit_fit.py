@@ -47,6 +47,7 @@ from rabbit.regularization import helpers as rreg_helpers  # noqa: E402
 from rabbit.regularization.lcurve import l_curve_optimize_tau, l_curve_scan_tau  # noqa: E402
 from rabbit_jax import _verified_dispatch as _vd  # noqa: E402
 from rabbit_jax.diagnostics import POSTFIT_DISTANCE_TOL  # noqa: E402
+from rabbit_jax.fitter import ProfileFitError  # noqa: E402
 
 logger = logging.getLogger("rabbit_fit")
 
@@ -1583,7 +1584,17 @@ def _run_single_jax_dataset(
                     out["mcstat_pvalue_saturated"] = out["mcstat_gof_pvalue"]
 
         if args.significance is not None:
-            out["significance"] = {t: fitter.significance(t) for t in sig_targets}
+            if status != 0:
+                logger.warning("Omitting significance because the nominal fit did not converge.")
+            else:
+                estimates = {}
+                for target in sig_targets:
+                    try:
+                        estimates[target] = fitter.significance(target)
+                    except ProfileFitError as exc:
+                        logger.warning("Omitting significance for %s. %s", target, exc)
+                if estimates or not sig_targets:
+                    out["significance"] = estimates
 
         if args.scan is not None:
             scans_out = {}

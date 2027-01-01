@@ -76,3 +76,27 @@ def test_profile_exception_restores_beta_and_snapshot(monkeypatch):
         fit.nll_scan("sig")
     assert fit.bbstat.beta is saved
     assert fit.snapshot_file == "global.h5" and not fit._has_frozen
+
+
+def test_failed_significance_profile_restores_nominal_state(monkeypatch):
+    from rabbit_jax.fitter import ProfileFitError
+
+    card = _card(2)
+    fit = JaxFitter(card, Mu(card), _default_options(snapshotFile="nominal.h5"))
+    fit._profile_beta()
+    state = (fit.x, fit.cov, fit.bbstat.beta, fit.frozen_mask, fit.minimizer_result)
+
+    def stop(**kwargs):
+        assert fit.snapshot_file is None and fit.frozen_mask[0]
+        fit.status = 1
+        fit.cov = fit.bbstat.beta = None
+
+    monkeypatch.setattr(fit, "minimize", stop)
+    with pytest.raises(ProfileFitError, match="conditional fit"):
+        fit.significance("sig")
+    assert fit.status == 0 and fit.snapshot_file == "nominal.h5"
+    after = (fit.x, fit.cov, fit.bbstat.beta, fit.frozen_mask, fit.minimizer_result)
+    assert all(left is right for left, right in zip(state, after))
+    fit.status = 1
+    with pytest.raises(ProfileFitError, match="nominal fit"):
+        fit.significance("sig")

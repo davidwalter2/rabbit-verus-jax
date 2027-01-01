@@ -260,7 +260,10 @@ A profile scan leaves this file intact.
 
 With `--prefitOnly`, the fitter omits parameter impacts and keeps
 requested prefit histogram impacts. Scans and significances need a
-postfit point.
+postfit point. The CLI omits significance if the nominal fit failed.
+If a fit at zero signal fails, it omits only that signal's significance
+and logs a warning. The Python API raises `ProfileFitError` for failed
+fits in `significance` and failed refits in `profiled_nll_at_poi`.
 
 The one-dimensional `--scan` output includes `nll_scan_<parameter>` for
 `rabbit_plot_likelihood_scan.py`. Its `scan` axis stores the grid coordinates

@@ -472,3 +472,67 @@ def test_recomputed_edm_on_reload(folded, tmp_path):
         assert result["scans"]["sig"]["edms"][1] == result["edmval"]
         variance = .01 if folded else 1.25 / 200.
         assert result["cov"].get().values()[0, 0] == pytest.approx(variance, rel=1.e-12)
+
+
+@pytest.mark.parametrize("case", ["converged", "stopped_null", "stopped_main", "periodic"])
+def test_significance_needs_both_minima(tmp_path, case):
+    """The two signal strengths have independent bins. Only sig needs a nuisance refit."""
+    from scipy.optimize import brentq
+    from rabbit.tensorwriter import TensorWriter
+    from rabbit_jax.io_and_aux import SimpleAxis
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    w = TensorWriter()
+    w.add_channel([SimpleAxis(name="x", size=2)], "obs")
+    w.add_process(np.array([30., 0.]), "sig", "obs", signal=True)
+    w.add_process(np.array([0., 10.]), "other", "obs", signal=True)
+    w.add_process(np.array([100., 0.]), "bkg", "obs")
+    w.add_process(np.array([0., 50.]), "fixed", "obs")
+    w.add_norm_systematic("tilt", "bkg", "obs", 1.2)
+    w.add_data(np.array([250. if case == "stopped_main" else 130., 60.]), "obs")
+    path = w.write(tmp_path, "model")
+    args = [] if case == "converged" else ["--minimizerMaxiter", "1"]
+    if case == "stopped_main":
+        args.append("--noHessian")
+    if case == "periodic":
+        checkpoint = tmp_path / "point.h5"
+        with h5py.File(checkpoint, "w") as f:
+            f["x"] = [1., 1., 0.]
+            f["parms"] = [b"sig", b"other", b"tilt"]
+            f.attrs["reason"] = "periodic"
+        from rabbit.inputdata import FitInputData
+        from rabbit_jax.fitter import JaxFitter, ProfileFitError, _default_options
+        from rabbit_jax.param_models import Mu
+
+        card = FitInputData(path)
+        fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(noBinByBinStat=True))
+        fit.load_fitresult(checkpoint)
+        with pytest.raises(ProfileFitError, match="nominal fit"):
+            fit.significance("sig")
+        args = ["--noFit", "--externalPostfit", str(checkpoint), "--noHessian"]
+    assert cli.main([str(path), "-o", str(tmp_path), "-t", "0", "--unblind", ".*", "--noChi2",
+                     "--noBinByBinStat", "--allowNegativeParam", "--significance", "sig", "other", *args]) == 0
+    with h5py.File(tmp_path / "fitresults.hdf5") as f:
+        result = io_tools.get_fitresult(f)
+        failed = case in ("stopped_main", "periodic")
+        assert result["status"] == int(failed)
+        estimates = result.get("significance", {})
+        if failed:
+            assert not estimates
+            return
+
+        def z(target):
+            value = estimates[target]
+            return value["Z"] if isinstance(value, dict) else value
+
+        # The fit with other fixed at zero already starts at its exact minimum.
+        np.testing.assert_allclose(z("other")**2, 2 * (60 * np.log(1.2) - 10), rtol=1.e-10)
+        if case == "stopped_null":
+            assert "sig" not in estimates
+            return
+        logk = np.log(1.2)
+        t = brentq(lambda a: (100 * np.exp(a * logk) - 130) * logk + a, 0., 10.)
+        b = 100 * np.exp(t * logk)
+        q0 = 2 * (b - 130 + 130 * np.log(130 / b)) + t**2
+        np.testing.assert_allclose(z("sig")**2, q0, rtol=1.e-9)

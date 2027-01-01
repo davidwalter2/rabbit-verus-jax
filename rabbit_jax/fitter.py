@@ -117,6 +117,10 @@ logger = logging.getLogger(__name__)
 _CARD_VARIANCE = object()
 
 
+class ProfileFitError(ValueError):
+    """A likelihood-ratio test requires a converged fit at both points."""
+
+
 class CurvatureError(ValueError):
     """The floating-parameter curvature cannot define a postfit covariance."""
 
@@ -4263,6 +4267,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self.x[idx] = float(value)
             # An unconstrained signal-only nuisance can be flat at zero signal.
             self.minimize(mcstat_warm_start=False, compute_postfit=False)
+            if self.status != 0:
+                raise ProfileFitError("The conditional fit did not converge.")
             return self.reduced_nll()
 
     def _profile_adjustments(self, idx, deltas):
@@ -4286,6 +4292,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         if self.frozen_mask[idx]:
             raise ValueError(f"significance: {param} is frozen in this fit")
         check_profile_unblinded(self.blinding, param_index=idx)
+        if self.status != 0 or self._external_point_failed:
+            raise ProfileFitError("The nominal fit did not converge.")
 
         mu_hat = float(self.x[idx])
         if not self.allowNegativeParam:
