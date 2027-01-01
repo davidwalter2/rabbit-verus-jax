@@ -1807,8 +1807,8 @@ def _run(args, parser, argv):
         meta["frozen_parameters"] = [
             name for name, fixed in zip(all_names, fitter._external_frozen_mask) if fixed
         ]
-    if args.noFit and fitter.external_cov_loaded:
-        # A pure transfer can keep the spread without using it for a response.
+    if copying:
+        # A transfer cannot change the likelihood that gave the saved point.
         meta["covariance_options"] = fitter._external_cov_options
 
     if args.nDevices > 1 or args.devices is not None:

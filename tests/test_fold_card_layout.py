@@ -240,14 +240,11 @@ def test_saved_jackknife_requires_matching_estimator(tmp_path, with_cov, scheme)
         fit._check_external_response()
 
 
-def test_shared_fold_estimator_roundtrip(tmp_path):
-    from rabbit import io_tools
+def _shared_fold_card(tmp_path):
     from rabbit.tensorwriter import TensorWriter
     from rabbit_jax.io_and_aux import SimpleAxis
-    from tests.test_david_report_fixes import _load_rabbit_fit_module
     from tests.test_loo_writer import Sample
 
-    cli = _load_rabbit_fit_module()
     w = TensorWriter()
     axis = SimpleAxis(name="x", size=4)
     fold = SimpleAxis(name="fold", size=4)
@@ -263,6 +260,15 @@ def test_shared_fold_estimator_roundtrip(tmp_path):
         if "mcstat_fold_logk" in f.attrs:
             del f.attrs["mcstat_fold_logk"]
         assert "hlogk_folds" not in f
+    return path
+
+
+def test_shared_fold_estimator_roundtrip(tmp_path):
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    path = _shared_fold_card(tmp_path)
     args = [path, "-t", "0", "--unblind", ".*", "--mcStatDebias", "kfold", "--covMode", "fisher"]
     source = tmp_path / "source"
     assert cli.main([*args, "-o", str(source)]) == 0
@@ -311,3 +317,73 @@ def test_warn_on_unknown_saved_estimator(tmp_path, kind):
                and "4 folds" in msg for msg in messages) == wanted
     assert fit._external_fold_estimator == meta.get("mcstat_fold_estimator")
     fit._check_external_response()
+
+
+@pytest.mark.parametrize("mode", ["none", "kfold"])
+def test_parameter_only_debias_mode(tmp_path, mode):
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    path = _shared_fold_card(tmp_path)
+    alternate = "kfold" if mode == "none" else "none"
+    args = [path, "-t", "0", "--unblind", ".*", "--noChi2", "--noBinByBinStat", "--allowNegativeParam"]
+
+    def run(label, bias, *opts):
+        dest = tmp_path / label
+        assert cli.main([*args, "--mcStatDebias", bias, "-o", str(dest), *opts]) == 0
+        return dest / "fitresults.hdf5"
+
+    snapshot = tmp_path / "point.h5"
+    source = run("fit", mode, "--noHessian", "--snapshotFile", str(snapshot))
+    with h5py.File(source) as f:
+        result = io_tools.get_fitresult(f)
+        assert result["status"] == 0 and "cov" not in result
+    for label, saved in (("result", source), ("snapshot", snapshot)):
+        restore = ["--externalPostfit", str(saved)]
+        with pytest.raises(ValueError, match=f"--mcStatDebias {mode}"):
+            run("mismatch_" + label, alternate, "--noFit", *restore)
+        # Central values may travel without implying a new likelihood minimum.
+        copy = run("copy_" + label, alternate, "--noFit", "--noHessian", *restore)
+        with pytest.raises(ValueError, match=f"--mcStatDebias {mode}"):
+            run("copied_" + label, alternate, "--noFit", "--externalPostfit", str(copy))
+        with h5py.File(copy) as f:
+            result, meta = io_tools.get_fitresult(f, meta=True)
+            assert "cov" not in result and result["covstatus"] == 0
+            assert io_tools.saved_covariance_options(meta)["mcStatDebias"] == mode
+        # The choice of curvature does not move the minimum.
+        matched = run("matched_" + label, mode, "--noFit", "--covMode", "fisher", *restore)
+        with h5py.File(matched) as f:
+            result = io_tools.get_fitresult(f)
+            assert (result["status"], result["covstatus"]) == (0, 3)
+    with h5py.File(snapshot) as f:
+        assert f.attrs["mcStatDebias"] == mode
+        assert f.attrs.get("mcstat_fold_estimator") == ("leave_one_out/4" if mode == "kfold" else None)
+    # A refit from the same snapshot is allowed to choose a different likelihood.
+    refit = run("refit", alternate, "--externalPostfit", str(snapshot), "--covMode", "fisher")
+    with h5py.File(refit) as f:
+        assert io_tools.get_fitresult(f)["status"] == 0
+
+
+def test_periodic_snapshot_records_current_objective(tmp_path):
+    from rabbit_jax.minimization import _FitterCallback
+
+    card = FitInputData(make_card(tmp_path / "input.h5"))
+    fit = JaxFitter(card, Mu(card), SimpleNamespace(mcStatDebias="kfold"))
+    path = tmp_path / "periodic.h5"
+
+    def checkpoint(mode, estimator):
+        callback = _FitterCallback(
+            fit.x, parms=fit.parms, snapshot_file=str(path), snapshot_interval_hours=.1,
+            frozen_mask=fit.frozen_mask, mcstat=fit._snapshot_mcstat(),
+        )
+        callback._last_snap_t -= 400.
+        callback(SimpleNamespace(x=fit.x, fun=0.))
+        with h5py.File(path) as h:
+            assert h.attrs["reason"] == "periodic"
+            assert h.attrs["mcStatDebias"] == mode
+            assert h.attrs.get("mcstat_fold_estimator") == estimator
+
+    with fit._ordinary_likelihood():
+        checkpoint("none", None)
+    checkpoint("kfold", "leave_one_out/4")

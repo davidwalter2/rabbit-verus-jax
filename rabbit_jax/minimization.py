@@ -30,6 +30,7 @@ def _write_snapshot_h5(
     *,
     reason: str = "periodic",
     frozen_mask: Optional[np.ndarray] = None,
+    mcstat: Optional[tuple[str, Optional[str]]] = None,
 ) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -37,6 +38,11 @@ def _write_snapshot_h5(
     names = [s.decode("utf-8") if isinstance(s, bytes) else str(s) for s in parms]
     with h5py.File(str(tmp), "w") as hf:
         hf.attrs["reason"] = str(reason)
+        if mcstat is not None:
+            mode, estimator = mcstat
+            hf.attrs["mcStatDebias"] = mode
+            if estimator is not None:
+                hf.attrs["mcstat_fold_estimator"] = estimator
         hf.create_dataset("x", data=np.asarray(x, dtype=np.float64))
         dt = h5py.special_dtype(vlen=str)
         ds = hf.create_dataset("parms", (len(names),), dtype=dt)
@@ -59,6 +65,7 @@ class _FitterCallback:
         snapshot_interval_hours: float = 0.0,
         parms: Optional[Sequence[Any]] = None,
         frozen_mask: Optional[np.ndarray] = None,
+        mcstat: Optional[tuple[str, Optional[str]]] = None,
     ) -> None:
         self.iiter = 0
         self.xval = np.asarray(x_init, dtype=np.float64).copy()
@@ -69,6 +76,7 @@ class _FitterCallback:
         self.snapshot_interval_s = max(0.0, float(snapshot_interval_hours) * 3600.0)
         self.parms = parms
         self.frozen_mask = frozen_mask
+        self.mcstat = mcstat
         self.loss_history: list[float] = []
         self.time_history: list[float] = []
         self.t0 = time.perf_counter()
@@ -109,7 +117,7 @@ class _FitterCallback:
         ):
             try:
                 _write_snapshot_h5(self.snapshot_file, self.xval, self.parms, reason="periodic",
-                                   frozen_mask=self.frozen_mask)
+                                   frozen_mask=self.frozen_mask, mcstat=self.mcstat)
                 self._last_snap_t = time.perf_counter()
             except Exception as exc:
                 logger.warning(f"Failed to write periodic snapshot: {exc}")
@@ -117,6 +125,12 @@ class _FitterCallback:
 
 class UnconstrainedMinimizerMixin:
     """The optimizer operates on the fitter's active physical coordinates."""
+
+    def _snapshot_mcstat(self) -> tuple[str, Optional[str]]:
+        """The warm start minimizes the ordinary likelihood."""
+        if self._mcstat_debias_suspended:
+            return "none", None
+        return self.mcStatDebias, self._fold_estimator()
 
     def _minimize_unconstrained_leg(
         self,
@@ -234,7 +248,7 @@ class UnconstrainedMinimizerMixin:
                         _expand(z_cur), early_stopping=self.earlyStopping,
                         stall_rel_tol=self.stallRelTol, expand=_expand,
                         snapshot_file=self.snapshot_file, snapshot_interval_hours=self.snapshot_interval,
-                        parms=self.parms, frozen_mask=self.frozen_mask,
+                        parms=self.parms, frozen_mask=self.frozen_mask, mcstat=self._snapshot_mcstat(),
                     )
                     logger.info("Starting Gauss-Newton warm start (maxiter=%d, gtol=%g)", steps, tol)
                     try:
@@ -286,7 +300,7 @@ class UnconstrainedMinimizerMixin:
                 expand=_expand,
                 snapshot_file=self.snapshot_file,
                 snapshot_interval_hours=self.snapshot_interval,
-                parms=self.parms, frozen_mask=self.frozen_mask,
+                parms=self.parms, frozen_mask=self.frozen_mask, mcstat=self._snapshot_mcstat(),
             )
 
             try:
@@ -467,7 +481,7 @@ class UnconstrainedMinimizerMixin:
         if self.snapshot_file:
             try:
                 _write_snapshot_h5(self.snapshot_file, self.x, self.parms, reason=reason,
-                                   frozen_mask=self.frozen_mask)
+                                   frozen_mask=self.frozen_mask, mcstat=self._snapshot_mcstat())
             except Exception as exc:
                 logger.warning(f"Failed to write {reason} snapshot: {exc}")
 

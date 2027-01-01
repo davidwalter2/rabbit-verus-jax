@@ -979,7 +979,13 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         if estimator is not None and self._n_folds is not None and estimator != self._fold_estimator():
             raise ValueError(f"Saved fold estimator {estimator} differs from {self._fold_estimator()}. "
                              "Refit before computing a response.")
+        # Even without a saved covariance the MC correction changes the
+        # objective. Curvature and error reporting can be chosen afresh.
+        saved_mode = self._external_cov_options.get("mcStatDebias")
         if not self.external_cov_loaded:
+            if saved_mode is not None and saved_mode != self.mcStatDebias:
+                raise ValueError(f"Saved point requires --mcStatDebias {saved_mode}. "
+                                 "Refit before changing the MC correction.")
             return
         requested = {"covMode": self._covMode_requested, "mcStatDebias": self.mcStatDebias}
         if self.mcstat_debias_active:
@@ -1097,6 +1103,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         with h5py.File(str(fitresult_file), "r") as fext:
             if "x" in fext.keys() and "parms" in fext.keys():
                 point_ok = fext.attrs.get("reason") not in ("warm_start", "unchecked", "stopped")
+                if "mcStatDebias" in fext.attrs:
+                    self._external_cov_options["mcStatDebias"] = fext.attrs["mcStatDebias"]
+                self._external_fold_estimator = fext.attrs.get("mcstat_fold_estimator")
                 x_ext = np.asarray(fext["x"][...], dtype=np.float64).ravel()
                 raw_p = fext["parms"][...]
                 parms_ext = np.array(
@@ -1187,11 +1196,21 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self._external_frozen_mask = self.frozen_mask.copy()
             self._external_frozen_mask[idxs] = saved_frozen[idxs_ext]
 
+        if isinstance(metadata, dict):
+            options = io_tools.saved_covariance_options(metadata)
+            source = metadata.get("args")
+            # For older central-value copies the CLI options can describe
+            # the copy operation alone. Leave the original mode unknown.
+            if (cov_ext is not None or "covariance_options" in metadata
+                    or not isinstance(source, dict) or source.get("noFit") not in (True, "True")):
+                self._external_cov_options = options
+
         # A parameter-only snapshot can support a profiled score test.
         # An incomplete transfer cannot substitute defaults for fitted values.
         self._external_point_failed = not point_ok
         self._external_point_complete = bool(
             point_ok and idxs.size == parms_cur.size == parms_ext.size
+            and self._external_cov_options.get("mcStatDebias", self.mcStatDebias) == self.mcStatDebias
             and np.all(np.isfinite(x_ext))
             and (saved_frozen is None
                  or np.array_equal(saved_frozen[idxs_ext], self.frozen_mask[idxs]))
@@ -1205,8 +1224,6 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             cov_new[np.ix_(idxs, idxs)] = cov_ext[np.ix_(idxs_ext, idxs_ext)]
             self.cov = cov_new
             self.external_cov_loaded = True
-            if metadata is not None:
-                self._external_cov_options = io_tools.saved_covariance_options(metadata)
             mask = np.zeros(parms_cur.size, dtype=bool)
             mask[idxs] = True
             self.external_cov_mask = mask
@@ -1232,6 +1249,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self._external_fold_estimator = estimator
 
         if (self._external_fold_estimator is None and self._n_folds is not None
+                and self._external_cov_options.get("mcStatDebias", "kfold") == "kfold"
                 and self._n_folds > 2 and getattr(self.indata, "mcstat_fold_logk", None) is None):
             logger.warning(
                 "The saved point records no fold estimator. This untagged card has %d folds "
