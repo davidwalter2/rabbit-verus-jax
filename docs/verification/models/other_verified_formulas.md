@@ -2,7 +2,7 @@
 
 # Other Verified Formulas — `Rabbit (Profile Likelihood Fits)`
 
-> **106 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **108 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 
 **Symbols:** $\eta$: Rapidity evolution exponent · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
 
@@ -1187,3 +1187,26 @@ $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 1 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_log_sinhc`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `tensor_writer_clip_response`
+*Symmetric logarithmic bounds on one signed systematic response.*
+
+$$
+f(\mathrm{response}, \mathrm{limit}) = \operatorname{clip}\!\left(\mathrm{response}, -\mathrm{limit}, \mathrm{limit}\right)
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_tensor_writer_clip_response`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `tensor_writer_low_neff`
+*Identify positive nominal yields with positive variance below the effective-event threshold.*
+
+$$
+\begin{aligned}
+t_{1} &= \left(\mathrm{sumw} > 0 \land sumw2 > 0\right) \\
+f(\mathrm{sumw}, sumw2, \mathrm{threshold}) &= \left(t_{1} \land \frac{\mathrm{sumw}^2}{\begin{cases} sumw2, & t_{1} \\ 1, & \text{otherwise} \end{cases}} < \mathrm{threshold}\right)
+\end{aligned}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_tensor_writer_low_neff`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`

@@ -1904,11 +1904,26 @@ class SimpleTensorWriter:
         mcstat_fold_min_kstat: float = 3.0,
         allow_negative_expectation: bool = False,
         add_bin_by_bin_stat_to_data_cov: bool = False,
+        clip_syst_variations: Union[float, bool] = False,
+        zero_syst_low_neff: float = 0.0,
+        zero_syst_low_neff_procs: Optional[Sequence[str]] = None,
     ):
         if add_bin_by_bin_stat_to_data_cov:
             raise NotImplementedError(
                 "add_bin_by_bin_stat_to_data_cov=True requires data covariance support"
             )
+        self.clipSystVariations = float(clip_syst_variations or 0.)
+        self.zeroSystLowNeff = float(zero_syst_low_neff or 0.)
+        if not math.isfinite(self.clipSystVariations) or self.clipSystVariations < 0.:
+            raise ValueError("clip_syst_variations must be finite and nonnegative")
+        if not math.isfinite(self.zeroSystLowNeff) or self.zeroSystLowNeff < 0.:
+            raise ValueError("zero_syst_low_neff must be finite and nonnegative")
+        self.clip = abs(math.log(self.clipSystVariations)) if self.clipSystVariations else None
+        if isinstance(zero_syst_low_neff_procs, str):
+            zero_syst_low_neff_procs = [zero_syst_low_neff_procs]
+        self.zeroSystLowNeffProcs = (
+            set(zero_syst_low_neff_procs) if zero_syst_low_neff_procs is not None else None
+        ) or None
         self.allow_negative_expectation = bool(allow_negative_expectation)
         self.sparse = bool(sparse)
         self.dtype = np.dtype(dtype)
@@ -2205,15 +2220,15 @@ class SimpleTensorWriter:
         if not np.all(np.isfinite(syst)):
             raise RuntimeError("NaN or Inf values encountered in systematic!")
         if stype == "log_normal":
-            return np.asarray(
-                _vk.tensor_writer_logk_log_normal(
-                    jnp.asarray(syst, dtype=jnp.float64),
-                    jnp.asarray(norm, dtype=jnp.float64),
-                    float(kfac),
-                    float(self.logkepsilon),
-                ),
-                dtype=self.dtype,
+            response = _vk.tensor_writer_logk_log_normal(
+                jnp.asarray(syst, dtype=jnp.float64),
+                jnp.asarray(norm, dtype=jnp.float64),
+                float(kfac),
+                float(self.logkepsilon),
             )
+            if self.clip is not None:
+                response = _vk.tensor_writer_clip_response(response, self.clip)
+            return np.asarray(response, dtype=self.dtype)
         elif stype == "normal":
             return np.asarray(
                 _vk.tensor_writer_logk_normal(
@@ -2407,6 +2422,39 @@ class SimpleTensorWriter:
             natural_sort(self.systsstandard)
         )
 
+    def _zero_low_neff_systematics(self) -> None:
+        """Clear variations (including replicas) without changing yields or sumw2."""
+        if not self.zeroSystLowNeff:
+            return
+        counts = {}
+        for channel, processes in self.dict_norm.items():
+            for name, nominal in processes.items():
+                if self.zeroSystLowNeffProcs is not None and name not in self.zeroSystLowNeffProcs:
+                    continue
+                variance = self.dict_sumw2[channel][name]
+                low = np.asarray(_vk.tensor_writer_low_neff(
+                    jnp.asarray(nominal, dtype=jnp.float64),
+                    jnp.asarray(variance, dtype=jnp.float64),
+                    self.zeroSystLowNeff,
+                ))
+                if not low.any():
+                    continue
+                counts[name] = counts.get(name, 0) + int(low.sum())
+                for table in (self.dict_logkavg, self.dict_logkhalfdiff):
+                    variations = table[channel][name]
+                    for key, value in variations.items():
+                        result = value.copy()
+                        result[low] = 0.
+                        variations[key] = result
+                folded = self._folded.get((channel, name))
+                if folded is not None:
+                    for key, value in folded.variations.items():
+                        result = value.copy()
+                        result[:, low] = 0.
+                        folded.variations[key] = result
+        logger.info("Zeroed systematic responses below %g effective events by process: %s",
+                    self.zeroSystLowNeff, counts)
+
     def write(
         self,
         outfolder: Union[str, Path] = "./",
@@ -2418,6 +2466,7 @@ class SimpleTensorWriter:
                 f"Processes '{self.signals.intersection(self.bkgs)}' found as signal and background"
             )
 
+        self._zero_low_neff_systematics()
         procs = sorted(list(self.signals)) + sorted(list(self.bkgs))
         nproc = len(procs)
         systs = self.get_systs()

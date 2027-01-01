@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 178 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 180 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2121,6 +2121,24 @@ def log_sinhc(t):
     return _v27
 
 
+def tensor_writer_clip_response(response, limit):
+    _v2 = (-limit)
+    _v3 = jnp.clip(response, _v2, limit)
+    return _v3
+
+
+def tensor_writer_low_neff(sumw, sumw2, threshold):
+    _v3 = 0.0
+    _v4 = (sumw > _v3)
+    _v5 = (sumw2 > _v3)
+    _v6 = (_v4 & _v5)
+    _v7 = jnp.square(sumw)
+    _v8 = (_v7 / jnp.where(_v6, sumw2, 1.0))
+    _v9 = (_v8 < threshold)
+    _v10 = (_v6 & _v9)
+    return _v10
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2300,4 +2318,6 @@ __all__ = [
     "insitu_rational_hinge",
     "insitu_softplus_hinge",
     "log_sinhc",
+    "tensor_writer_clip_response",
+    "tensor_writer_low_neff",
 ]
