@@ -43,6 +43,7 @@ from . import _verified_kernels as _vk
 from . import loo_writer as _folds
 from . import writer_covariance as _writer_covariance
 from . import writer_external as _external_writer
+from . import writer_sparse as _sp
 from . import _verus_native as _vn
 
 try:
@@ -1950,12 +1951,12 @@ class SimpleTensorWriter:
 
         self.dict_data_obs: dict[str, np.ndarray] = {}
         self.dict_data_var: dict[str, np.ndarray] = {}
-        self.dict_norm: dict[str, dict[str, np.ndarray]] = {}
-        self.dict_sumw2: dict[str, dict[str, np.ndarray]] = {}
+        self.dict_norm: dict[str, dict[str, Union[np.ndarray, sp_sparse.csr_array]]] = {}
+        self.dict_sumw2: dict[str, dict[str, Union[np.ndarray, sp_sparse.csr_array]]] = {}
         # Masked destination -> observed source -> process -> response matrix.
         self.dict_beta_variations: dict[str, dict[str, dict[str, np.ndarray]]] = {}
-        self.dict_logkavg: dict[str, dict[str, dict[str, np.ndarray]]] = {}
-        self.dict_logkhalfdiff: dict[str, dict[str, dict[str, np.ndarray]]] = {}
+        self.dict_logkavg: dict[str, dict[str, dict[str, Union[np.ndarray, sp_sparse.csr_array]]]] = {}
+        self.dict_logkhalfdiff: dict[str, dict[str, dict[str, Union[np.ndarray, sp_sparse.csr_array]]]] = {}
         self.pseudodata_names: list[str] = []
         self.dict_pseudodata: dict[str, dict[str, np.ndarray]] = {}
         self.auxiliary: list[AuxiliaryBundle] = []
@@ -1976,7 +1977,9 @@ class SimpleTensorWriter:
         if name in self.channels:
             raise ValueError(f"Duplicate channel {name!r}")
         axes_list = list(axes)
-        nbins = int(np.prod([a.extent if flow else a.size for a in axes_list]))
+        nbins = math.prod(int(a.extent if flow else a.size) for a in axes_list)
+        if nbins > np.iinfo(np.int64).max:
+            raise OverflowError("Channel exceeds int64")
         self.channels[name] = {"axes": axes_list, "masked": bool(masked), "flow": bool(flow)}
         self.nbinschan[name] = nbins
         self.dict_norm[name] = {}
@@ -2011,9 +2014,14 @@ class SimpleTensorWriter:
                         or axis.traits.overflow != ref.traits.overflow))):
                 raise ValueError(f"Histogram axis {i} differs from channel {channel!r}")
 
-    def _flat_vals_vars(self, h: Any, channel: str) -> tuple[np.ndarray, np.ndarray]:
+    def _flat_vals_vars(self, h: Any, channel: str, *, keep_sparse=False):
         info = self.channels[channel]
         self._check_hist_axes(h, channel)
+        column = _sp.flat_column(h, self.nbinschan[channel], self.dtype, info["flow"], keep=keep_sparse)
+        if column is not None:
+            # SparseHist has one payload. Use the original counts as the
+            # Poisson variance unless the caller supplies an override.
+            return column, column
         kwargs = {"flow": True} if info["flow"] else {}
         values = h.values(**kwargs) if hasattr(h, "values") else h
         raw_var = h.variances(**kwargs) if hasattr(h, "variances") else None
@@ -2034,10 +2042,16 @@ class SimpleTensorWriter:
             )
         return vals, variances
 
-    def add_data(self, h: Any, channel: str) -> None:
-        vals, variances = self._flat_vals_vars(h, channel)
-        if not np.any(variances):
-            variances = vals.copy()
+    def add_data(self, h: Any, channel: str, variances=None) -> None:
+        if channel in self.dict_data_obs:
+            raise ValueError(f"Duplicate data in channel {channel!r}")
+        vals, stored = self._flat_vals_vars(h, channel)
+        if variances is None:
+            variances = stored if np.any(stored) else vals.copy()
+        else:
+            variances = _folds._variance_override(self, variances, channel)
+        if not np.all(np.isfinite(vals)) or not np.all(np.isfinite(variances)) or np.any(variances < 0):
+            raise ValueError(f"Invalid data or variance in channel {channel!r}")
         self.dict_data_obs[channel] = vals
         self.dict_data_var[channel] = variances
 
@@ -2073,12 +2087,18 @@ class SimpleTensorWriter:
         if fold_axis is not None:
             vals, variances, folded = _folds.book_nominal(self, h, name, channel, fold_axis, variances)
         else:
-            vals, stored = self._flat_vals_vars(h, channel)
-            variances = stored if variances is None else _folds._variance_override(self, variances, channel)
-        if not np.all(np.isfinite(vals)):
+            vals, stored = self._flat_vals_vars(h, channel, keep_sparse=self.sparse)
+            variances = stored if variances is None else _folds._variance_override(
+                self, variances, channel, keep_sparse=self.sparse,
+            )
+        layout, contents = _sp.support(vals)
+        _, var = _sp.support(variances)
+        if not np.all(np.isfinite(var)) or np.any(var < 0):
+            raise ValueError(f"Invalid process variance for {name!r} in channel {channel!r}")
+        if not np.all(np.isfinite(contents)):
             raise ValueError(f"Non-finite expectation for '{name}' in channel '{channel}'")
         if not self.allow_negative_expectation:
-            vals = np.maximum(vals, 0.0)
+            vals = _sp.pack(np.maximum(contents, 0.0), layout)
         if signal:
             self.signals.add(name)
         else:
@@ -2271,6 +2291,7 @@ class SimpleTensorWriter:
         noi: bool = False,
         groups: Optional[Sequence[str]] = None,
         add_to_data_covariance: bool = False,
+        layout=None,
     ) -> tuple[np.ndarray, str]:
         var_name_out = name
         up_j = jnp.asarray(logkup, dtype=jnp.float64)
@@ -2292,7 +2313,7 @@ class SimpleTensorWriter:
                 var_name_diff, constrained=constrained, noi=noi, groups=groups,
                 add_to_data_covariance=add_to_data_covariance,
             )
-            self.dict_logkavg[channel][process][var_name_diff] = logkdiff_proc
+            self.dict_logkavg[channel][process][var_name_diff] = _sp.pack(logkdiff_proc, layout)
         else:
             if add_to_data_covariance:
                 raise RuntimeError("add_to_data_covariance requires symmetric uncertainties")
@@ -2302,7 +2323,7 @@ class SimpleTensorWriter:
             logkhalfdiff_proc = np.asarray(
                 _vk.asym_syst_halfdiff(up_j, dn_j, 1.0), dtype=self.dtype
             )
-            self.dict_logkhalfdiff[channel][process][name] = logkhalfdiff_proc
+            self.dict_logkhalfdiff[channel][process][name] = _sp.pack(logkhalfdiff_proc, layout)
         return logkavg_proc, var_name_out
 
     def add_norm_systematic(
@@ -2346,7 +2367,7 @@ class SimpleTensorWriter:
         kind = "normal" if add_to_data_covariance else self.systematic_type
         for p, u in zip(process_list, unc_list):
             var_name_out = name
-            norm = self.dict_norm[channel][p]
+            layout, norm = _sp.support(self.dict_norm[channel][p])
             if isinstance(u, (list, tuple, np.ndarray)):
                 if len(u) != 2:
                     raise RuntimeError(
@@ -2360,6 +2381,7 @@ class SimpleTensorWriter:
                     name,
                     p,
                     channel,
+                    layout=layout,
                     symmetrize=symmetrize,
                     constrained=constrained,
                     noi=noi,
@@ -2372,7 +2394,7 @@ class SimpleTensorWriter:
                 var_name_out, constrained=constrained, noi=noi, groups=groups,
                 add_to_data_covariance=add_to_data_covariance,
             )
-            self.dict_logkavg[channel][p][var_name_out] = logkavg
+            self.dict_logkavg[channel][p][var_name_out] = _sp.pack(logkavg, layout)
 
     def add_systematic(
         self,
@@ -2403,22 +2425,41 @@ class SimpleTensorWriter:
                 raise ValueError("Expected exactly one up/down pair")
         elif not mirror:
             raise RuntimeError("Only one histogram given but mirror=False")
-        norm = self.dict_norm[channel][process]
-        if as_difference:
-            def absolute(item):
-                return norm + self._flat_vals_vars(item, channel)[0]
-            h = [absolute(item) for item in h] if isinstance(h, (list, tuple)) else absolute(h)
-        if isinstance(h, (list, tuple)):
-            syst_up, _ = self._flat_vals_vars(h[0], channel)
-            syst_dn, _ = self._flat_vals_vars(h[1], channel)
-            logkup = self.get_logk(syst_up, norm, kfac=kfactor, systematic_type=kind)
-            logkdn = -self.get_logk(syst_dn, norm, kfac=kfactor, systematic_type=kind)
+        layout, norm = _sp.support(self.dict_norm[channel][process])
+        pair = isinstance(h, (list, tuple))
+        items = h if pair else (h,)
+        columns = [
+            self._flat_vals_vars(item, channel, keep_sparse=self.sparse)[0]
+            for item in items
+        ]
+        # Sparse differences are zero outside the union of their supports.
+        # Keep absolute variations on nominal support even when an implicit
+        # zero there represents a sign change.
+        if layout is None and self.sparse and any(sp_sparse.issparse(c) for c in columns):
+            if as_difference and all(sp_sparse.issparse(c) for c in columns):
+                bins = (np.union1d(columns[0].indices, columns[1].indices)
+                        if pair else columns[0].indices)
+            else:
+                bins = (np.union1d(np.flatnonzero(norm), np.concatenate([_sp._entries(c)[0] for c in columns]))
+                        if add_to_data_covariance else np.flatnonzero(norm))
+            layout, norm = (bins, len(norm)), norm[bins]
+
+        def shift(column):
+            values = _sp.take(column, layout[0]) if layout is not None else column
+            if as_difference:
+                values = norm + values
+            return self.get_logk(values, norm, kfac=kfactor, systematic_type=kind)
+
+        logkup = shift(columns[0])
+        if pair:
+            logkdn = -shift(columns[1])
             logkavg, var_name_out = self._compute_asym_syst(
                 logkup,
                 logkdn,
                 name,
                 process,
                 channel,
+                layout=layout,
                 symmetrize=symmetrize,
                 constrained=constrained,
                 noi=noi,
@@ -2426,15 +2467,13 @@ class SimpleTensorWriter:
                 add_to_data_covariance=add_to_data_covariance,
             )
         else:
-            syst_up, _ = self._flat_vals_vars(h, channel)
-            logkup = self.get_logk(syst_up, norm, kfac=kfactor, systematic_type=kind)
             logkavg = logkup
             var_name_out = name
         self.book_systematic(
             var_name_out, constrained=constrained, noi=noi, groups=groups,
             add_to_data_covariance=add_to_data_covariance,
         )
-        self.dict_logkavg[channel][process][var_name_out] = logkavg
+        self.dict_logkavg[channel][process][var_name_out] = _sp.pack(logkavg, layout)
 
     MCSTAT_MOMENT_VARIANCES = ("bb_inflated", "bare")
 
@@ -2479,6 +2518,12 @@ class SimpleTensorWriter:
                 if self.zeroSystLowNeffProcs is not None and name not in self.zeroSystLowNeffProcs:
                     continue
                 variance = self.dict_sumw2[channel][name]
+                layout, nominal = _sp.support(nominal)
+                if layout is not None:
+                    variance = _sp.take(variance, layout[0])
+                elif sp_sparse.issparse(variance):
+                    layout, variance = _sp.support(variance)
+                    nominal = nominal[layout[0]]
                 low = np.asarray(_vk.tensor_writer_low_neff(
                     jnp.asarray(nominal, dtype=jnp.float64),
                     jnp.asarray(variance, dtype=jnp.float64),
@@ -2487,17 +2532,16 @@ class SimpleTensorWriter:
                 if not low.any():
                     continue
                 counts[name] = counts.get(name, 0) + int(low.sum())
+                bins = np.flatnonzero(low) if layout is None else layout[0][low]
                 for table in (self.dict_logkavg, self.dict_logkhalfdiff):
                     variations = table[channel][name]
                     for key, value in variations.items():
-                        result = value.copy()
-                        result[low] = 0.
-                        variations[key] = result
+                        variations[key] = _sp.clear(value, bins)
                 folded = self._folded.get((channel, name))
                 if folded is not None:
                     for key, value in folded.variations.items():
                         result = value.copy()
-                        result[:, low] = 0.
+                        result[:, bins] = 0.
                         folded.variations[key] = result
         logger.info("Zeroed systematic responses below %g effective events by process: %s",
                     self.zeroSystLowNeff, counts)
@@ -2678,8 +2722,7 @@ class SimpleTensorWriter:
             if precision is not None:
                 write_flat_in_chunks(precision, f, "hdata_cov_inv", maxChunkBytes=self.chunkSize)
             if self.sparse:
-                from . import writer_sparse
-                writer_sparse.write(self, f, ordered_channels, procs, systs)
+                _sp.write(self, f, ordered_channels, procs, systs)
             else:
                 write_flat_in_chunks(sumw, f, "hsumw", maxChunkBytes=self.chunkSize)
                 write_flat_in_chunks(sumw2, f, "hsumw2", maxChunkBytes=self.chunkSize)

@@ -11,6 +11,71 @@ from scipy import sparse
 from . import _verified_kernels as vk
 
 
+def flat_column(h, size, dtype, flow, *, keep):
+    """Return a canonical CSR row for a sparse template, or None for dense input.
+
+    Raw SciPy inputs use the channel layout directly. WUMS stores flow bins
+    even for channels that drop them. Always own the CSR before coalescing
+    duplicates so callers can safely reuse the same histogram.
+    """
+    from .writer_external import is_sparse_hist
+
+    if sparse.issparse(h):
+        if math.prod(h.shape) != size:
+            raise ValueError(f"Sparse histogram shape {h.shape} does not match {size} bins")
+        coo = h.tocoo(copy=False)
+        cols = np.ravel_multi_index(coo.coords, h.shape)
+        row = sparse.csr_array(
+            (np.array(coo.data, dtype=dtype, copy=True),
+             np.array(cols, copy=True), np.array([0, len(cols)], dtype=np.int64)),
+            shape=(1, size),
+        )
+    elif is_sparse_hist(h):
+        row = h.to_flat_csr(dtype, flow=flow)
+        if row.shape != (1, size):
+            raise ValueError(f"Sparse histogram shape {row.shape} does not match {size} bins")
+    else:
+        return None
+    row.check_format(full_check=True)
+    row.sum_duplicates()
+    row.eliminate_zeros()
+    if not np.all(np.isfinite(row.data)):
+        raise ValueError("Non-finite sparse histogram")
+    if keep:
+        return row
+    result = np.zeros(size, dtype=dtype)
+    result[row.indices] = row.data
+    return result
+
+
+def support(column):
+    """Return an optional (active bins, channel size) and the active values."""
+    if sparse.issparse(column):
+        return (column.indices, column.shape[1]), column.data
+    return None, column
+
+
+def pack(values, layout):
+    if layout is None:
+        return values
+    indices, size = layout
+    nz = np.flatnonzero(values)
+    return sparse.csr_array(
+        (values[nz], indices[nz], np.array([0, len(nz)], dtype=indices.dtype)),
+        shape=(1, size),
+    )
+
+
+def clear(column, bins):
+    """Zero selected response bins without inserting explicit CSR zeros."""
+    if sparse.issparse(column):
+        keep = ~np.isin(column.indices, bins, assume_unique=True)
+        return pack(column.data[keep], (column.indices[keep], column.shape[1]))
+    result = column.copy()
+    result[bins] = 0.
+    return result
+
+
 def _entries(column):
     """Nonzeros in increasing local bin order, including variance-only bins."""
     if sparse.issparse(column):

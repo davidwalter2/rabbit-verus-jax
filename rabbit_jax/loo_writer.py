@@ -68,8 +68,16 @@ def _retained(folds):
     return out[::-1]
 
 
-def _variance_override(writer, values, channel):
+def _variance_override(writer, values, channel, *, keep_sparse=False):
+    from . import writer_sparse as sp
+
     writer._check_hist_axes(values, channel)
+    column = sp.flat_column(values, writer.nbinschan[channel], writer.dtype,
+                            writer.channels[channel]["flow"], keep=keep_sparse)
+    if column is not None:
+        if np.any(sp.support(column)[1] < 0):
+            raise ValueError("Invalid process variance override")
+        return column
     if hasattr(values, "variances"):
         values = values.variances(flow=writer.channels[channel]["flow"])
     result = np.asarray(values, dtype=writer.dtype).reshape(-1)

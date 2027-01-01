@@ -6,6 +6,7 @@ import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 
 from . import _verified_kernels as vk
+from .writer_sparse import support
 
 
 def precision(writer, channels, data_var):
@@ -40,7 +41,9 @@ def precision(writer, channels, data_var):
             if mc:
                 diag = np.arange(i, j)
                 for variance in writer.dict_sumw2[key].values():
-                    cov[diag, diag] += variance
+                    layout, values = support(variance)
+                    idx = diag if layout is None else diag[layout[0]]
+                    cov[idx, idx] += values
             i = j
 
     width = max(1, min(128, (32 << 20) // (n * 8)))
@@ -51,7 +54,9 @@ def precision(writer, channels, data_var):
             for process in writer.dict_logkavg[key].values():
                 for col, name in enumerate(chunk):
                     if name in process:
-                        shifts[rows, col] += process[name]
+                        layout, values = support(process[name])
+                        idx = rows if layout is None else layout[0].astype(np.int64) + rows.start
+                        shifts[idx, col] += values
         for i in range(0, n, 1024):
             left = slice(i, i + 1024)
             for j in range(0, i + 1, 1024):
