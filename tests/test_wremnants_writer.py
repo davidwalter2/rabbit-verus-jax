@@ -49,14 +49,19 @@ def test_refuse_incomplete_or_duplicate_templates(tmp_path):
         w.write(tmp_path)
 
 
-def test_covariance_requests_fail_before_booking():
-    with pytest.raises(NotImplementedError, match="add_bin_by_bin_stat_to_data_cov"):
-        TensorWriter(add_bin_by_bin_stat_to_data_cov=True)
-    w = TensorWriter()
+def test_unsupported_covariance_combinations_fail_before_booking():
+    w = TensorWriter(add_bin_by_bin_stat_to_data_cov=True)
     _book(w)
-    with pytest.raises(NotImplementedError, match="add_to_data_covariance"):
-        w.add_systematic(np.ones(2), "s", "sig", "ch0", add_to_data_covariance=True)
+    kw = dict(process="sig", channel="ch0", add_to_data_covariance=True)
+    with pytest.raises(ValueError, match="nuisance of interest"):
+        w.add_systematic(np.ones(2), "s", noi=True, **kw)
+    with pytest.raises(ValueError, match="both"):
+        w.add_systematic(np.ones(2), "scale", **kw)
+    with pytest.raises(RuntimeError, match="symmetric uncertainties"):
+        w.add_systematic([np.ones(2), np.zeros(2)], "s", symmetrize=None, **kw)
     assert w.get_systs() == ["scale"]
+    assert not w.systscovariance
+    assert set(w.dict_logkavg["ch0"]["sig"]) == {"scale"}
 
 
 @pytest.mark.parametrize("signed", [False, True])

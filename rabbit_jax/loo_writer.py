@@ -154,6 +154,10 @@ def book_variation(writer, h, name, process, channel, fold_axis, *, mirror,
             shared |= np.any(retained * selected <= 0, axis=0)
         full.append(projected)
         replicas.append(selected)
+    if options.get("add_to_data_covariance", False):
+        # A fixed shift has no replica column. Use its full sample response.
+        return writer.add_systematic(full if pair else full[0], name, process, channel,
+                                     mirror=mirror, symmetrize=symmetrize, kfactor=kfactor, **options)
     split = _responses(writer, retained, replicas, name, symmetrize, kfactor)
     common = _responses(writer, nominal, full, name, symmetrize, kfactor)
     updates = {}

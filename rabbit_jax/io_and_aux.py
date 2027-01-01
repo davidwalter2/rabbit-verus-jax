@@ -41,6 +41,7 @@ from scipy import sparse as sp_sparse
 
 from . import _verified_kernels as _vk
 from . import loo_writer as _folds
+from . import writer_covariance as _writer_covariance
 from . import _verus_native as _vn
 
 try:
@@ -1908,10 +1909,9 @@ class SimpleTensorWriter:
         zero_syst_low_neff: float = 0.0,
         zero_syst_low_neff_procs: Optional[Sequence[str]] = None,
     ):
-        if add_bin_by_bin_stat_to_data_cov:
-            raise NotImplementedError(
-                "add_bin_by_bin_stat_to_data_cov=True requires data covariance support"
-            )
+        self.add_bin_by_bin_stat_to_data_cov = bool(add_bin_by_bin_stat_to_data_cov)
+        self.data_covariance = None
+        self.systscovariance: set[str] = set()
         self.clipSystVariations = float(clip_syst_variations or 0.)
         self.zeroSystLowNeff = float(zero_syst_low_neff or 0.)
         if not math.isfinite(self.clipSystVariations) or self.clipSystVariations < 0.:
@@ -2039,6 +2039,11 @@ class SimpleTensorWriter:
             variances = vals.copy()
         self.dict_data_obs[channel] = vals
         self.dict_data_var[channel] = variances
+
+    def add_data_covariance(self, cov: Any) -> None:
+        """Set the fixed observed-bin covariance, excluding masked channels."""
+        values = cov.values() if hasattr(cov, "values") else cov
+        self.data_covariance = np.array(values, dtype=self.dtype, copy=True)
 
     def add_pseudodata(
         self, h: Any, name: Optional[str] = None, channel: str = "ch0"
@@ -2192,14 +2197,26 @@ class SimpleTensorWriter:
                     result[spans[dest], spans[source], columns[proc]] = response
         return result, indices
 
+    def _check_covariance_booking(self, name, covariance, noi):
+        if covariance and noi:
+            raise ValueError(f"Cannot absorb nuisance of interest {name!r} into data covariance")
+        if (covariance and (name in self.systsstandard or name in self.systsnoconstraint)
+                or not covariance and name in self.systscovariance):
+            raise ValueError(f"Cannot use {name!r} as both a nuisance and a covariance term")
+
     def book_systematic(
         self,
         name: str,
         *,
+        add_to_data_covariance: bool = False,
         constrained: bool = True,
         noi: bool = False,
         groups: Optional[Sequence[str]] = None,
     ) -> None:
+        self._check_covariance_booking(name, add_to_data_covariance, noi)
+        if add_to_data_covariance:
+            self.systscovariance.add(name)
+            return
         if constrained:
             self.systsstandard.add(name)
         else:
@@ -2252,6 +2269,7 @@ class SimpleTensorWriter:
         constrained: bool = True,
         noi: bool = False,
         groups: Optional[Sequence[str]] = None,
+        add_to_data_covariance: bool = False,
     ) -> tuple[np.ndarray, str]:
         var_name_out = name
         up_j = jnp.asarray(logkup, dtype=jnp.float64)
@@ -2268,11 +2286,16 @@ class SimpleTensorWriter:
             )
             var_name_out = name + "SymAvg"
             var_name_diff = name + "SymDiff"
-            self.dict_logkavg[channel][process][var_name_diff] = logkdiff_proc
+            self._check_covariance_booking(var_name_out, add_to_data_covariance, noi)
             self.book_systematic(
-                var_name_diff, constrained=constrained, noi=noi, groups=groups
+                var_name_diff, constrained=constrained, noi=noi, groups=groups,
+                add_to_data_covariance=add_to_data_covariance,
             )
+            self.dict_logkavg[channel][process][var_name_diff] = logkdiff_proc
         else:
+            if add_to_data_covariance:
+                raise RuntimeError("add_to_data_covariance requires symmetric uncertainties")
+            self._check_covariance_booking(name, False, noi)
             self.symmetric_tensor = False
             logkavg_proc = np.asarray(_vk.asym_syst_avg(up_j, dn_j), dtype=self.dtype)
             logkhalfdiff_proc = np.asarray(
@@ -2288,6 +2311,7 @@ class SimpleTensorWriter:
         channel: str,
         uncertainty: Any,
         *,
+        add_to_data_covariance: bool = False,
         constrained: bool = True,
         noi: bool = False,
         groups: Optional[Sequence[str]] = None,
@@ -2318,16 +2342,17 @@ class SimpleTensorWriter:
         if len(unc_list) == 1:
             unc_list = unc_list * len(process_list)
 
-        var_name_out = name
+        kind = "normal" if add_to_data_covariance else self.systematic_type
         for p, u in zip(process_list, unc_list):
+            var_name_out = name
             norm = self.dict_norm[channel][p]
             if isinstance(u, (list, tuple, np.ndarray)):
                 if len(u) != 2:
                     raise RuntimeError(
                         f"lnN uncertainty can only be a scalar or a 2-element list, got {len(u)}"
                     )
-                logkup = self.get_logk(norm * float(u[0]), norm)
-                logkdown = -self.get_logk(norm * float(u[1]), norm)
+                logkup = self.get_logk(norm * float(u[0]), norm, systematic_type=kind)
+                logkdown = -self.get_logk(norm * float(u[1]), norm, systematic_type=kind)
                 logkavg, var_name_out = self._compute_asym_syst(
                     logkup,
                     logkdown,
@@ -2338,14 +2363,15 @@ class SimpleTensorWriter:
                     constrained=constrained,
                     noi=noi,
                     groups=groups,
+                    add_to_data_covariance=add_to_data_covariance,
                 )
             else:
-                logkavg = self.get_logk(norm * float(u), norm)
+                logkavg = self.get_logk(norm * float(u), norm, systematic_type=kind)
+            self.book_systematic(
+                var_name_out, constrained=constrained, noi=noi, groups=groups,
+                add_to_data_covariance=add_to_data_covariance,
+            )
             self.dict_logkavg[channel][p][var_name_out] = logkavg
-
-        self.book_systematic(
-            var_name_out, constrained=constrained, noi=noi, groups=groups
-        )
 
     def add_systematic(
         self,
@@ -2364,15 +2390,12 @@ class SimpleTensorWriter:
         as_difference: bool = False,
         fold_axis: Optional[Union[str, int]] = None,
     ) -> None:
-        if add_to_data_covariance:
-            raise NotImplementedError(
-                "add_to_data_covariance=True requires data covariance support"
-            )
+        kind = "normal" if add_to_data_covariance else self.systematic_type
         if fold_axis is not None:
             return _folds.book_variation(
                 self, h, name, process, channel, fold_axis, kfactor=kfactor, mirror=mirror,
                 symmetrize=symmetrize, as_difference=as_difference, constrained=constrained,
-                noi=noi, groups=groups,
+                noi=noi, groups=groups, add_to_data_covariance=add_to_data_covariance,
             )
         if isinstance(h, (list, tuple)):
             if len(h) != 2:
@@ -2387,8 +2410,8 @@ class SimpleTensorWriter:
         if isinstance(h, (list, tuple)):
             syst_up, _ = self._flat_vals_vars(h[0], channel)
             syst_dn, _ = self._flat_vals_vars(h[1], channel)
-            logkup = self.get_logk(syst_up, norm, kfac=kfactor)
-            logkdn = -self.get_logk(syst_dn, norm, kfac=kfactor)
+            logkup = self.get_logk(syst_up, norm, kfac=kfactor, systematic_type=kind)
+            logkdn = -self.get_logk(syst_dn, norm, kfac=kfactor, systematic_type=kind)
             logkavg, var_name_out = self._compute_asym_syst(
                 logkup,
                 logkdn,
@@ -2399,16 +2422,18 @@ class SimpleTensorWriter:
                 constrained=constrained,
                 noi=noi,
                 groups=groups,
+                add_to_data_covariance=add_to_data_covariance,
             )
         else:
             syst_up, _ = self._flat_vals_vars(h, channel)
-            logkup = self.get_logk(syst_up, norm, kfac=kfactor)
+            logkup = self.get_logk(syst_up, norm, kfac=kfactor, systematic_type=kind)
             logkavg = logkup
             var_name_out = name
-        self.dict_logkavg[channel][process][var_name_out] = logkavg
         self.book_systematic(
-            var_name_out, constrained=constrained, noi=noi, groups=groups
+            var_name_out, constrained=constrained, noi=noi, groups=groups,
+            add_to_data_covariance=add_to_data_covariance,
         )
+        self.dict_logkavg[channel][process][var_name_out] = logkavg
 
     def add_auxiliary(self, name: str, datasets: dict[str, Any]) -> None:
         if any(b.name == name for b in self.auxiliary):
@@ -2537,6 +2562,7 @@ class SimpleTensorWriter:
                 )
             ibin += nb
 
+        precision = _writer_covariance.precision(self, ordered_channels, data_var)
         # A zero nominal has no row in the sparse representation either.
         logk[norm == 0] = 0.0
         os.makedirs(str(outfolder), exist_ok=True)
@@ -2624,6 +2650,8 @@ class SimpleTensorWriter:
                 "hpseudodata",
                 maxChunkBytes=self.chunkSize,
             )
+            if precision is not None:
+                write_flat_in_chunks(precision, f, "hdata_cov_inv", maxChunkBytes=self.chunkSize)
             write_flat_in_chunks(sumw, f, "hsumw", maxChunkBytes=self.chunkSize)
             write_flat_in_chunks(sumw2, f, "hsumw2", maxChunkBytes=self.chunkSize)
 

@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 180 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 181 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2141,6 +2141,13 @@ def tensor_writer_low_neff(sumw, sumw2, threshold):
     return _v12
 
 
+def writer_covariance_update(covariance, left, right):
+    _v3 = right.T
+    _v4 = jnp.matmul(left, _v3)
+    _v5 = (covariance + _v4)
+    return _v5
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2322,4 +2329,5 @@ __all__ = [
     "log_sinhc",
     "tensor_writer_clip_response",
     "tensor_writer_low_neff",
+    "writer_covariance_update",
 ]
