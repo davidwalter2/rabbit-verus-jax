@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 172 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 173 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2033,6 +2033,16 @@ def mcstat_loo_shared_additive(retained, positive_full, k_val, response):
     return _v12
 
 
+def poisson_response_nll(nexp, nobs):
+    _v2 = 0.0
+    _v3 = (nexp > _v2)
+    _v4 = jnp.log(jnp.where(_v3, nexp, 1.0))
+    _v5 = (nobs * _v4)
+    _v6 = (nexp - _v5)
+    _v7 = jnp.sum(_v6)
+    return _v7
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2206,4 +2216,5 @@ __all__ = [
     "mcstat_loo_profile_correction",
     "mcstat_loo_underpopulated",
     "mcstat_loo_shared_additive",
+    "poisson_response_nll",
 ]

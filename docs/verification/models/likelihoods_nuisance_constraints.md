@@ -2,7 +2,7 @@
 
 # Likelihoods & Nuisance Constraints — `Rabbit (Profile Likelihood Fits)`
 
-> **12 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **13 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 > **Recorded parity note:** Baker-Cousins saturated NLL matches TF2 to 1e-12; delta m_W = 1.4e-5 MeV (topic-level snapshot, commit `6da9753`)
 
 **Symbols:** $n_{\mathrm{exp}}$: Expected bin yield · $n_{\mathrm{obs}}$: Observed bin count · $\sigma_{\mathrm{obs}}^2$: Observed bin variance · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
@@ -136,3 +136,14 @@ $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_gaussian_lognorm_from_logdet`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `poisson_response_nll`
+*Poisson part depending on the parameters at fixed beta.*
+
+$$
+f(n_{\mathrm{exp}}, n_{\mathrm{obs}}) = \sum \left(n_{\mathrm{exp}} - n_{\mathrm{obs}} \cdot \ln\!\left(n_{\mathrm{exp}}\right)\right)
+$$
+
+- **Edge-case / AD guards:** when $n_{\mathrm{exp}} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_poisson_response_nll`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`

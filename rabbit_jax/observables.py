@@ -933,7 +933,10 @@ class ObservableUncertaintyMixin:
             return float(c2), int(ndf)
 
         # Postfit: use exact fit-response covariance (unless regularized/constrained/external)
-        if not self._regularizers and self.regularizer is None and not self.constraints and not self.external_terms:
+        if not (
+            self._regularizers or self.regularizer is not None or self.constraints
+            or self.external_terms or self.mcstat_debias_active or getattr(self, "unbinned_terms", None)
+        ):
             need_procs = bool(getattr(mapping, "need_processes", False))
             x_j = jnp.asarray(self.x, dtype=self.dtype)
             nobs_j, lognobs_j, varnobs_j, _, beta0_j, mt = self._current_args()

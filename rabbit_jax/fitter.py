@@ -62,9 +62,6 @@ from .diagnostics import (
     JaxBlinding,
     check_limit_covariance,
     check_profile_unblinded,
-    chi2_fit_response,
-    chi2_pseudo_inverse,
-    compute_fit_response_terms_jax,
     compute_gaussian_limit,
     compute_likelihood_limit,
     saturated_snapshot_path,
@@ -4641,40 +4638,10 @@ class JaxFitter(ObservableUncertaintyMixin):
         ndf_reduction: int = 0,
         rtol: float = 1e-10,
     ) -> dict[str, Any]:
-        """Compute postfit mapping chi2 via exact JAX fit-response scores & rank-reduced pseudo-inverse."""
-        if mapping_fn is None:
-            mapping_fn = lambda xv: self.expected_yield(xv, profile=True, full=False)
-        if obs_fn is None:
-            obs_fn = lambda nv: nv
-
-        x_j = jnp.asarray(self.x, dtype=self.dtype)
-        nobs_j, lognobs_j, varnobs_j, x0_j, beta0_j, mt = self._current_args()
-
-        def _res_fn(xv, nobs_v):
-            return mapping_fn(xv) - obs_fn(nobs_v)
-
-        def _nll_fn(xv, nobs_v, x0_v):
-            ln_v = jnp.log(jnp.where(nobs_v > 0.0, nobs_v, 1.0))
-            return self._compute_nll_jax(xv, nobs_v, ln_v, varnobs_j, x0_v, beta0_j, mt, profile=True, full_nll=False)
-
-        terms = compute_fit_response_terms_jax(_res_fn, _nll_fn, x_j, nobs_j, x0_j)
-        var_n = (
-            np.asarray(varnobs_j, dtype=np.float64)
-            if varnobs_j is not None
-            else np.maximum(self.nobs_np, 0.0)
-        )
-        var_x0 = np.where(self.cw_np > 0.0, 1.0 / np.where(self.cw_np > 0.0, self.cw_np, 1.0), 0.0)
-        return chi2_fit_response(
-            res=terms["res"],
-            res_n=terms["res_n"],
-            score_n=terms["score_n"],
-            var_n=None if self.covarianceFit else var_n,
-            data_cov_inv=np.asarray(self.data_cov_inv_j, dtype=np.float64) if self.covarianceFit else None,
-            score_x0=terms["score_x0"],
-            var_x0=var_x0,
-            floating_mask=~self.frozen_mask,
-            ndf_reduction=ndf_reduction,
-            rtol=rtol,
+        """Compute postfit mapping chi2 including local BB score directions."""
+        from ._fitter_helpers import chi2_mapping_response
+        return chi2_mapping_response(
+            self, mapping_fn, obs_fn=obs_fn, ndf_reduction=ndf_reduction, rtol=rtol,
         )
 
     def run_projected_saturated_fit(

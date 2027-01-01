@@ -367,42 +367,74 @@ def chi2_mapping_response(
     fitter: Any,
     mapping_fn: Optional[Callable[[jax.Array], jax.Array]] = None,
     *,
+    obs_fn: Optional[Callable[[jax.Array], jax.Array]] = None,
     ndf_reduction: int = 0,
     rtol: float = 1e-10,
 ) -> dict[str, Any]:
-    """Compute postfit mapping chi2 via exact JAX fit-response scores & rank-reduced pseudo-inverse."""
-    if mapping_fn is None:
-        mapping_fn = lambda xv: fitter.expected_yield(xv, profile=True, full=False)
+    """Compute a postfit residual test in the joint parameter and BB score space."""
+    x = jnp.asarray(fitter.x, dtype=fitter.dtype)
+    n, logn, var, x0, beta0, mt = fitter._current_args()
 
-    x_j = jnp.asarray(fitter.x, dtype=fitter.dtype)
-    nobs_j, lognobs_j, varnobs_j, x0_j, beta0_j = fitter._current_args()
+    def _yields(xv, nv, beta, profile=False):
+        norm = fitter._expected_norm_jax(xv, mt, full=False)
+        return fitter.bbstat.profile_and_apply(
+            jnp.sum(norm, axis=-1), norm, nv, var, logn,
+            profile=profile, full=False, fixed_beta=beta, add_ubeta=False, beta0=beta0,
+        )
 
-    def _res_fn(xv, nobs_v):
-        return mapping_fn(xv) - nobs_v
+    prediction, _, beta_hat = _yields(x, n, None, profile=True)
+    prediction = prediction[:fitter.nbins]
+    expected = prediction if mapping_fn is None else mapping_fn(x)
 
-    def _nll_fn(xv, nobs_v, x0_v):
-        ln_v = jnp.log(jnp.where(nobs_v > 0.0, nobs_v, 1.0))
-        return fitter._compute_nll_jax(xv, nobs_v, ln_v, varnobs_j, x0_v, beta0_j, True, False)
+    def _residual(xv, nv):
+        # At fixed x and beta only the observed side changes. Projecting
+        # out the score directions below accounts for refitting both.
+        observed = nv if obs_fn is None else obs_fn(nv)
+        return jnp.ravel(expected) - jnp.ravel(observed)
 
-    terms = compute_fit_response_terms_jax(_res_fn, _nll_fn, x_j, nobs_j, x0_j)
-    var_n = (
-        np.asarray(varnobs_j, dtype=np.float64)
-        if varnobs_j is not None
-        else np.maximum(fitter.nobs_np, 0.0)
-    )
-    var_x0 = np.asarray(
-        _vk.inv_precision_to_var(jnp.asarray(fitter.cw_np, dtype=fitter.dtype)),
-        dtype=np.float64,
-    )
+    def _constraint(beta):
+        return fitter.bbstat.lbeta(beta, full_nll=False, beta0=beta0)
+
+    def _loss(xv, nv, x0v, beta=beta_hat):
+        pred, _, _ = _yields(xv, nv, beta)
+        pred = pred[:fitter.nbins]
+        value = _vk.gaussian_constraint_nll(fitter._to_physical_x(xv), x0v, fitter.cw)
+        if beta is not None:
+            value = value + _constraint(beta)
+        if fitter.chisqFit or fitter.covarianceFit:
+            return value + fitter._data_nll_scalar(pred, nv, var)
+        return value + _vk.poisson_response_nll(pred, nv)
+
+    terms = compute_fit_response_terms_jax(_residual, _loss, x, n, x0)
+    if beta_hat is not None:
+        def _beta_score(nv):
+            return jax.grad(_loss, argnums=3)(x, nv, x0, beta_hat)
+
+        if fitter.covarianceFit:
+            score = _beta_score(n)
+            mixed = jax.jacrev(_beta_score)(n)
+            terms["score_beta"] = np.asarray(score)
+        else:
+            # In the absence of data covariance each beta couples to at
+            # most one observation, so one directional derivative suffices.
+            score, mixed = jax.jvp(_beta_score, (n,), (jnp.ones_like(n),))
+        if fitter.bbstat.binByBinStatType == "gamma":
+            pinned = (beta0 == 0.) & (beta_hat == 0.) & (score > 0.)
+            mixed = jnp.where(pinned[..., None] if fitter.covarianceFit else pinned, 0., mixed)
+        _, curv = jax.jvp(jax.grad(_constraint), (beta_hat,), (jnp.ones_like(beta_hat),))
+        terms["score_beta_n"] = np.asarray(mixed)
+        terms["curv_beta"] = np.asarray(curv)
+
     return chi2_fit_response(
-        res=terms["res"],
-        res_n=terms["res_n"],
-        score_n=terms["score_n"],
-        var_n=None if fitter.covarianceFit else var_n,
-        data_cov_inv=np.asarray(fitter.data_cov_inv_j, dtype=np.float64) if fitter.covarianceFit else None,
-        score_x0=terms["score_x0"],
-        var_x0=var_x0,
+        **terms,
+        var_n=None if fitter.covarianceFit else np.asarray(prediction if var is None else var),
+        data_cov_inv=np.asarray(fitter.data_cov_inv_j) if fitter.covarianceFit else None,
+        var_x0=np.asarray(_vk.inv_precision_to_var(fitter.cw)),
         floating_mask=~fitter.frozen_mask,
+        poi_x=np.asarray(fitter.blinding.apply_poi(x[:fitter.npoi]))
+        if fitter.blinding.enabled else np.asarray(x[:fitter.npoi]),
+        npoi=fitter.npoi,
+        allow_negative_param=fitter.allowNegativeParam,
         ndf_reduction=ndf_reduction,
         rtol=rtol,
     )

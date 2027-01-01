@@ -38,7 +38,7 @@ from rabbit_jax import _verified_kernels as vk  # noqa: E402
 def test_verified_kernels_match_verus_emitter_byte_for_byte():
     gen_py = _PY_ROOT / "rabbit_jax" / "_verified_kernels.py"
     assert gen_py.is_file(), f"Missing generated kernels file: {gen_py}"
-    assert len(vk.__all__) == 172
+    assert len(vk.__all__) == 173
     bin_path = _REPO_ROOT / "verus" / "build" / "emit_rabbit_jax"
     if not bin_path.is_file():
         bin_path = _REPO_ROOT / "verus_jax" / "build" / "emit_rabbit_jax"
@@ -420,3 +420,12 @@ def test_newly_verified_extended_rabbit_kernels_86_to_162():
     assert np.isclose(float(vk.trust_region_radius_update(2.0, 1.0, 0.1, 10.0)), 0.5)
     corr = vk.cov_to_corr_matrix(jnp.array([[4.0, 3.0], [3.0, 9.0]], dtype=jnp.float64))
     assert np.allclose(corr, jnp.array([[1.0, 0.5], [0.5, 1.0]], dtype=jnp.float64))
+
+
+def test_poisson_response_observation_derivatives():
+    mu = jnp.array([0., 10., 10.])
+    n = jnp.array([0., 0., 8.])
+    score = jax.grad(vk.poisson_response_nll)
+    mixed = jax.jacfwd(score, argnums=1)(mu, n)
+    np.testing.assert_allclose(score(mu, n), [1., 1., .2])
+    np.testing.assert_allclose(mixed, np.diag([0., -.1, -.1]))
