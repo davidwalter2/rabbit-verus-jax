@@ -294,3 +294,15 @@ def _write_folds(writer, f, blocks, norm, systs):
             if np.count_nonzero(delta):
                 off = (r * n + start) * width
                 ds[off:off + delta.size] = delta.ravel()
+
+
+def gather(column, bins):
+    """Gather arbitrary, possibly repeated bin indices from a canonical column."""
+    if not sparse.issparse(column):
+        return column[bins]
+    pos = np.searchsorted(column.indices, bins)
+    active = np.flatnonzero(pos < column.nnz)
+    active = active[column.indices[pos[active]] == bins[active]]
+    result = np.zeros(len(bins), dtype=column.dtype)
+    result[active] = column.data[pos[active]]
+    return result

@@ -2417,9 +2417,18 @@ class SimpleTensorWriter:
         add_to_data_covariance: bool = False,
         as_difference: bool = False,
         fold_axis: Optional[Union[str, int]] = None,
+        syst_axes: Optional[Sequence[str]] = None,
     ) -> None:
+        from . import writer_stack
+
         kind = "normal" if add_to_data_covariance else self.systematic_type
         if fold_axis is not None:
+            if syst_axes is not None and len(syst_axes):
+                raise ValueError("The fold axis must be the only extra systematic axis")
+            if any(_external_writer.is_sparse_hist(item) for item in (
+                h if isinstance(h, (list, tuple)) else (h,)
+            )):
+                raise NotImplementedError("Folded systematics require hist.Hist input")
             return _folds.book_variation(
                 self, h, name, process, channel, fold_axis, kfactor=kfactor, mirror=mirror,
                 symmetrize=symmetrize, as_difference=as_difference, constrained=constrained,
@@ -2430,6 +2439,12 @@ class SimpleTensorWriter:
                 raise ValueError("Expected exactly one up/down pair")
         elif not mirror:
             raise RuntimeError("Only one histogram given but mirror=False")
+        if writer_stack.dispatch(
+            self, h, name, process, channel, syst_axes, mirror=mirror, symmetrize=symmetrize,
+            kfactor=kfactor, as_difference=as_difference, constrained=constrained, noi=noi,
+            groups=groups, add_to_data_covariance=add_to_data_covariance,
+        ):
+            return
         layout, norm = _sp.support(self.dict_norm[channel][process])
         pair = isinstance(h, (list, tuple))
         items = h if pair else (h,)
@@ -2440,12 +2455,14 @@ class SimpleTensorWriter:
         # Sparse differences are zero outside the union of their supports.
         # Keep absolute variations on nominal support even when an implicit
         # zero there represents a sign change.
-        if layout is None and self.sparse and any(sp_sparse.issparse(c) for c in columns):
-            if as_difference and all(sp_sparse.issparse(c) for c in columns):
-                bins = (np.union1d(columns[0].indices, columns[1].indices)
-                        if pair else columns[0].indices)
-            else:
-                bins = np.flatnonzero(norm)
+        if self.sparse and as_difference and all(sp_sparse.issparse(c) for c in columns):
+            bins = (np.union1d(columns[0].indices, columns[1].indices)
+                    if pair else columns[0].indices)
+            active = _sp.gather(self.dict_norm[channel][process], bins)
+            keep = active != 0.
+            layout, norm = (bins[keep], self.nbinschan[channel]), active[keep]
+        elif layout is None and self.sparse and any(sp_sparse.issparse(c) for c in columns):
+            bins = np.flatnonzero(norm)
             layout, norm = (bins, len(norm)), norm[bins]
 
         def shift(column):
