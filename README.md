@@ -51,6 +51,18 @@ weights, no finite profile exists. The profile returns NaN. On a non-finite
 postfit curvature failure the fitter reports the first affected full-sample
 bin indices in the flattened observed array, starting at zero.
 
+For folded fits, postfit histogram errors propagate the full-sample
+bin-by-bin statistical uncertainty once. At fixed parameters, independent
+data and MC with variances `D` and `V` give a conditional prediction
+variance `D V / (D + V)` in the Gaussian limit. A masked bin without data
+retains its prior variance. Repartitioning the MC cannot shrink either
+uncertainty. This differs deliberately from TensorFlow Rabbit at
+`180879f1`. There the auxiliary shift only enters the full-sample term
+of the jackknife, multiplying its curvature by the fold count. Propagating
+that inverse curvature alone understates the conditional contribution to
+postfit covariance and affects histogram impacts. The parameter fit,
+its covariance and likelihood scans are separate.
+
 The one-dimensional `--scan` output includes `nll_scan_<parameter>` for
 `rabbit_plot_likelihood_scan.py`. Its `scan` axis stores the grid coordinates
 as strings and its values are signed differences in negative log likelihood.
