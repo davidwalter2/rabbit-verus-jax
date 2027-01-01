@@ -1096,7 +1096,7 @@ def _run_single_jax_dataset(
                 variances_rep.fill(np.nan)
             else:
                 missing = ~fitter.external_cov_mask
-                changed = fitter.frozen_mask & (np.diag(cov_raw) != 0.)
+                changed = fitter._external_covariance_conflicts()
                 if np.any(missing | changed):
                     write_cov = False
                     variances_rep[missing | changed] = np.nan

@@ -192,7 +192,7 @@ class ObservableUncertaintyMixin:
             # supplied C for the scan targets. Check *all* floating rows here.
             if self.external_cov_mask is None or not np.all(self.external_cov_mask[~self.frozen_mask]):
                 raise ValueError(f"Incomplete external covariance for {output}")
-            if np.any(np.diag(self.cov)[self.frozen_mask] != 0.):
+            if np.any(self._external_covariance_conflicts()):
                 raise ValueError(f"{output} requires the same frozen parameters as the saved fit")
             if response is None:
                 if not self._postfit_plan().use_sandwich_cov:
@@ -1070,6 +1070,9 @@ class ObservableUncertaintyMixin:
             cov_tot = np.asarray(cov_exp, dtype=np.float64) + np.asarray(cov_obs, dtype=np.float64)
             c2, ndf = chi2_pseudo_inverse(res, cov_tot, ndf_reduction=ndf_red)
             return float(c2), int(ndf)
+
+        if self.external_cov_loaded and np.any(self._external_covariance_conflicts()):
+            raise ValueError("Postfit histogram chi2 needs compatible saved variances and frozen parameters")
 
         # Postfit: use exact fit-response covariance (unless regularized/constrained/external)
         if not (

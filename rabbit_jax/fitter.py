@@ -916,6 +916,16 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Diagonal prefit covariance matrix."""
         return np.diag(self.prefit_variance(unconstrained_err=unconstrained_err))
 
+    def _external_covariance_conflicts(self) -> np.ndarray:
+        """Flag saved variances inconsistent with the current free parameters."""
+        variance = np.diag(self.cov)
+        changed = self.frozen_mask & (variance != 0.)
+        if not self.constraints:
+            # A hard constraint can pin a floating parameter exactly.
+            # Otherwise a zero saved row cannot describe a free direction.
+            changed |= ~self.frozen_mask & (variance == 0.)
+        return changed | ~np.isfinite(variance) | (variance < 0.)
+
     def _clear_external_covariance(self) -> None:
         self.external_cov_loaded = False
         self.external_cov_mask = None

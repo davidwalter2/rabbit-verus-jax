@@ -750,3 +750,50 @@ def test_reload_impact_consistency(debias, mode, cov_mode, tmp_path, monkeypatch
         saved["cov"] = original.cov[:1, :1]
     with pytest.raises(ValueError, match="complete postfit covariance"):
         run(["--externalPostfit", str(path), "--noFit", "--scan", "sig", "--scanPoints", "1"])
+
+
+def test_saved_frozen_parameter_cannot_be_released_without_refit(tmp_path, monkeypatch, caplog):
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    path = tmp_path / "frozen.h5"
+    monkeypatch.setattr(cli, "_save_observed_hists", lambda *a: None)
+    monkeypatch.setattr(cli, "_add_expected_hists_to_bucket", lambda *a, **kw: None)
+
+    class Bins(_Identity):
+        def get_data(self, counts, **kwargs):
+            return counts, counts, np.diag(counts)
+
+    def run(freeze, flags):
+        fit = _debiased(4, "lite", batch=None)
+        fit.covMode = "fisher"
+        if freeze:
+            fit.freeze_params("tilt")
+        args = cli.make_parser().parse_args([
+            "input.hdf5", "--saveHists", "--covMode", "fisher", "--mcStatDebias", "kfold",
+            "--mcStatDebiasCov", "sandwich", *flags,
+        ])
+        return cli._run_single_jax_dataset(
+            fit, fit.indata, args, dataset_kind="data", nobs=fit.indata.data_obs,
+            varnobs=None, do_blinding=False, mappings=[Bins()],
+        )
+
+    original = run(True, [])
+    assert original["cov"][1, 1] == 0.
+    io_tools.write_fitresults_hdf5(path, {"results": original}, {})
+    restore = ["--externalPostfit", str(path), "--noFit"]
+    same = run(True, restore)
+    np.testing.assert_array_equal(same["cov"], original["cov"])
+    assert same["mappings"]["bins"]["chi2"] == pytest.approx(
+        original["mappings"]["bins"]["chi2"], rel=1.e-10)
+    released = run(False, restore)
+    assert "chi2" not in released["mappings"]["bins"]
+    assert "frozen parameters" in caplog.text
+    assert released["cov"] is None and released["covstatus"] == 0
+    assert np.isnan(released["variances"][1])
+    with pytest.raises(ValueError, match="complete postfit covariance"):
+        run(False, restore + ["--globalImpacts"])
+    refit = run(False, ["--externalPostfit", str(path)])
+    assert refit["covstatus"] == 3 and refit["cov"][1, 1] > 0.
+    assert np.isfinite(refit["mappings"]["bins"]["chi2"])

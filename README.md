@@ -76,8 +76,9 @@ the minimum, reported parameter covariance and saturated test unchanged.
 
 The mixed derivatives are evaluated in batches once per output dataset
 with eligible mappings. For a saved sandwich covariance, use the same
-curvature mode and frozen parameters as in the original fit. The fitter
-recovers inverse curvature at the saved point. A partial covariance may
+curvature mode and frozen parameters as in the original fit. This applies in both directions. A zero saved variance
+cannot represent a newly floating parameter in a fit without hard
+constraints. The fitter recovers inverse curvature at the saved point. A partial covariance may
 cover a scan target yet be incomplete for a histogram. If required rows
 or curvature are unavailable, the program warns and omits the affected
 histogram χ². A parameter-only snapshot with `--noFit` needs both Hessian
