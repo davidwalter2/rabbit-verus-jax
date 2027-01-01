@@ -1177,7 +1177,11 @@ class ZGammaLineshape:
             y = y * k
         return y
 
-    def fold_fsr(self, y_born):
+    def cf_operands(self):
+        """Large FSR tables passed as dynamic inputs to the fit and its derivatives."""
+        return {} if self.fsr is None else {"fsr_matrix": self._fsr_mat}
+
+    def fold_fsr(self, y_born, *, fsr_matrix=None):
         """Apply the multiplicative FSR kernel, Born grid -> output grid.
 
         ``p_post(m_i) = sum_j w_j p_born(m_i / r_j) / r_j``, with ``p_born``
@@ -1186,9 +1190,9 @@ class ZGammaLineshape:
         """
         if self.fsr is None:
             return y_born
-        return self._fsr_mat @ y_born
+        return (self._fsr_mat if fsr_matrix is None else fsr_matrix) @ y_born
 
-    def pdf(self, values=None, **kw):
+    def pdf(self, values=None, *, fsr_matrix=None, **kw):
         """Normalised, window-truncated lineshape on :attr:`m_grid`.
 
         Born spectrum -> acceptance -> FSR fold -> window truncation ->
@@ -1199,7 +1203,7 @@ class ZGammaLineshape:
         ``sum_k pdf_k * dm == 1`` exactly (the outermost nodes are zero, so the
         trapezoid weight of every interior node is ``dm``).
         """
-        y = self.fold_fsr(self.born_pdf(values, **kw)) * self._edge
+        y = self.fold_fsr(self.born_pdf(values, **kw), fsr_matrix=fsr_matrix) * self._edge
         return y / (jnp.sum(y) * self.npdt(self.dm))
 
     def dsigma_dm_np(self, mz=None, gz=None, sin2=None, in_pb=True):
@@ -1212,14 +1216,15 @@ class ZGammaLineshape:
         re, im = self.cf_tab_ext(values)
         return re[1:], im[1:]
 
-    def cf_tab_ext(self, values):
+    def cf_tab_ext(self, values, *, fsr_matrix=None):
         """Evaluate phi on [-dtau] + tau_tab, shared across one NLL call.
 
         MassCFTerm passes this table to the candidate and normalization
         loops. Keeping traced arrays local permits independent JIT and AD
         transforms, including repeated evaluations at new parameters.
         """
-        p = self.pdf(values) if self.vpow is None else self.pdf_v(values)
+        density = self.pdf if self.vpow is None else self.pdf_v
+        p = density(values, fsr_matrix=fsr_matrix)
         if self._npad:
             p = jnp.concatenate([p, jnp.zeros([self._npad], self.dtype)], axis=0)
         f = jnp.fft.rfft(p)[: self.ntau]

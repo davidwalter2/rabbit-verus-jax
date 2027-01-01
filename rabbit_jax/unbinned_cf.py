@@ -342,6 +342,16 @@ class MassCFTerm:
         self.corr_coeff_max, self.corr_a_max = float(corr_coeff_max), float(corr_a_max)
         self.corr_clip = float(corr_clip)
         self.vpow = None if vpow is None else float(vpow)
+        if isinstance(self.kernel, TabulatedLineshapeKernel):
+            from rabbit.lineshapes import ZGammaLineshape
+
+            provider = self.kernel.provider
+            if isinstance(provider, ZGammaLineshape) and provider.vpow != self.vpow:
+                raise ValueError("ZGammaLineshape and MassCFTerm must use the same vpow")
+            if self.n and type(provider) is ZGammaLineshape:
+                # A production FSR table can approach 1 GiB. Keep it out of
+                # the compiled program even if JAX was imported before Rabbit.
+                aux["lineshape"] = provider.cf_operands()
         self.jensen_mode, self.jensen_scale = jensen_mode, float(jensen_scale)
         self.jensen_disc_floor = float(jensen_disc_floor)
         self.norm_window = norm_window
@@ -632,14 +642,10 @@ class MassCFTerm:
             raise ValueError(f"Expected {self.nparams} parameters for unbinned term {self.name}")
         values = {name: params[i] for i, name in enumerate(self.param_names)}
         rows, aux = self.operands() if buffers is None else buffers
-        if self.n and isinstance(self.kernel, TabulatedLineshapeKernel):
-            from rabbit.lineshapes import ZGammaLineshape
-
-            provider = self.kernel.provider
-            if type(provider) is ZGammaLineshape:
-                # Compute the FFT once per call. Do not retain tracers in
-                # the provider or modify the fitter's shared buffers.
-                aux = dict(aux, kernel_table=provider.cf_tab_ext(values))
+        if "lineshape" in aux:
+            # Keep the shared FFT local to this call, outside the chunk loop.
+            table = self.kernel.provider.cf_tab_ext(values, **aux["lineshape"])
+            aux = dict(aux, kernel_table=table)
         if "jac" in aux:
             ids, coeff = aux["jac"]
             theta = jnp.stack([values[p] for p in self.jac_params])

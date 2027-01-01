@@ -92,3 +92,50 @@ def test_wide_and_transformed():
 def test_invalid_overrides(opts):
     with pytest.raises(ValueError):
         cf.bind([], PARAMS, **opts)
+
+
+@pytest.mark.parametrize("case", ["material", "breitwigner", "vpow"])
+def test_stored_form_switch(tmp_path, case):
+    """Switch the same card repeatedly and compare with construction in the target form."""
+    import jax
+    from .test_cf_material import sample
+
+    cls = cf.MassCFTerm
+    if case == "material":
+        cls = cf.MaterialCFTerm
+        kw = sample()
+        ds = {k: kw[k] for k in ("grp_ptr", "grp_id", "group_units", "hit_units",
+                                  "tgrid", "mobs", "sigma")}
+        ds.update(zip(("hit_ptr", "hit_cls", "hit_v", "vg_other"), kw["hit_share"]))
+        family = kw["group_families"][0]
+        for field, key in (("Sg_re", "re"), ("Sg_im", "im"), ("Sgfix_re", "fix_re")):
+            ds[field + "_mat"] = family[key]
+    else:
+        ds = dict(DATA)
+        kw = dict(ds, families=CONFIG["families"])
+        if case == "breitwigner":
+            kw["kernel"] = cf.BreitWignerKernel("gamma", width_unit=.01)
+        else:
+            ds["corr_mass"] = DATA["mobs"] + CONFIG["m_ref"]
+            kw.update(vpow=.5, corr_mass=ds["corr_mass"])
+    ds["a_res"] = np.linspace(-.012, .01, len(ds["mobs"]))
+    kw.update(a_res=ds["a_res"], m_ref=CONFIG["m_ref"])
+    original = cls(case, **kw, corr_form="fluctuation")
+    writer = TensorWriter()
+    writer.add_dummy_channel()
+    writer.add_unbinned_term(case, original.config(), original.param_names, ds)
+    record = FitInputData(writer.write(tmp_path)).unbinned_terms[0]
+    x = np.full(len(original.param_names), .02 if case == "material" else 1.)
+    for override in ("auto", "off", "residual", "fluctuation"):
+        expected = "fluctuation"
+        if (case == "material" and override == "auto") or (case != "vpow" and override == "residual"):
+            expected = "residual"
+        ref = cls(case, **kw, corr_form=expected, corr_a_max=.009)
+        term, indices = cf.bind([record], original.param_names, delta_form=override,
+                                corr_a_max=.009)[0]
+        assert type(term) is cls and term.corr_form == expected
+        assert record.config()["corr_form"] == "fluctuation"
+        np.testing.assert_array_equal(indices, np.arange(len(x)))
+        for got, want in zip(jax.value_and_grad(term.nll)(x), jax.value_and_grad(ref.nll)(x)):
+            assert np.isfinite(got).all()
+            np.testing.assert_allclose(got, want, atol=2.e-12, rtol=2.e-12)

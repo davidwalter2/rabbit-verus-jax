@@ -86,9 +86,9 @@ def test_window_shares_table_in_checkpointed_loop(monkeypatch):
     original = provider.cf_tab_ext
     calls = []
 
-    def count(values):
+    def count(values, **kwargs):
         calls.append(True)
-        return original(values)
+        return original(values, **kwargs)
 
     monkeypatch.setattr(provider, "cf_tab_ext", count)
     monkeypatch.setattr(cf_window, "_VECTOR_LIMIT", 1)
@@ -136,3 +136,48 @@ def test_fail_closed_and_parameter_order():
     with pytest.raises(ValueError, match="disagree"):
         cf.TabulatedLineshapeKernel(param_names=["Gamma_Z", "m_Z"],
                                    provider={"type":"zgamma", "nm":128})
+
+
+@pytest.mark.parametrize("power, grid", [(None, .5), (.5, None), (.5, .4)])
+def test_incompatible_coordinate_systems(power, grid):
+    provider = ZGammaLineshape(nm=128, vpow=grid)
+    kernel = cf.TabulatedLineshapeKernel(provider=provider.config())
+    with pytest.raises(ValueError, match="same vpow"):
+        cf.MassCFTerm(
+            "z", kernel=kernel, tgrid=np.linspace(0., 2., 8),
+            families=[], sigma=np.ones(2), mobs=np.zeros(2), m_ref=91.,
+            vpow=power, corr_form="fluctuation", corr_mass=np.full(2, 91.),
+        )
+
+
+@pytest.mark.parametrize("mode", ["running", "window"])
+def test_radiation_table_is_runtime_operand(mode):
+    term, x = sample(cf, mode)
+    rows, aux = term.operands()
+    original = term.kernel.provider._fsr_mat
+    assert aux["lineshape"]["fsr_matrix"] is original
+
+    def loss(point, buffers):
+        return term.nll(point, buffers=buffers)
+
+    traced = jax.make_jaxpr(jax.value_and_grad(loss))(x, (rows, aux))
+    assert all(getattr(a, "shape", ()) != original.shape for a in traced.consts)
+    run = jax.jit(jax.value_and_grad(loss))
+    v, g = run(x, (rows, aux))
+    ref = jax.value_and_grad(term.nll)(x)
+    np.testing.assert_allclose(v, ref[0], atol=2.e-12)
+    np.testing.assert_allclose(g, ref[1], atol=2.e-12)
+    # The same executable must evaluate changed operands and leave
+    # the original provider untouched.
+    other = dict(aux, lineshape=dict(fsr_matrix=jnp.roll(original, 3, axis=0)))
+    shifted, _ = run(x, (rows, other))
+    assert np.isfinite(shifted) and abs(shifted - v) > 1.e-4
+    assert term.kernel.provider._fsr_mat is original
+
+
+def test_card_construction_exports():
+    from rabbit import unbinned as public
+    assert public.FBKG_UNIT == public.ALPHA_UNIT == .001
+    assert public.SIGMA_FLOOR == .2 and public.FLOOR_SCALE == 1.e-9
+    assert issubclass(public.TabulatedLineshapeKernel, public.PhysicsKernel)
+    assert issubclass(public.BernsteinBackground, public.BackgroundPdf)

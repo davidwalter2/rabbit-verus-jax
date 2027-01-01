@@ -6,10 +6,12 @@ from rabbit_jax.unbinned_io import (
 )
 
 from rabbit_jax.unbinned_cf import (
-    BernsteinBackground, BreitWignerKernel, DeltaKernel, MassCFTerm, MaterialCFTerm,
-    TabulatedLineshapeKernel, UniformBackground,
+    ALPHA_UNIT, FBKG_UNIT, FLOOR_SCALE, SIGMA_FLOOR,
+    BackgroundPdf, BernsteinBackground, BreitWignerKernel, DeltaKernel, MassCFTerm,
+    MaterialCFTerm, PhysicsKernel, TabulatedLineshapeKernel, UniformBackground,
 )
 
 __all__ = ["MassCFTerm", "MaterialCFTerm", "DeltaKernel", "BreitWignerKernel", "TabulatedLineshapeKernel",
-           "BernsteinBackground", "UniformBackground",
+           "PhysicsKernel", "BackgroundPdf", "BernsteinBackground", "UniformBackground",
+           "ALPHA_UNIT", "FBKG_UNIT", "FLOOR_SCALE", "SIGMA_FLOOR",
            "declare_params", "read_unbinned_terms_from_h5", "write_unbinned_terms_group"]
