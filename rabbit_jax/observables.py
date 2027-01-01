@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from . import _verified_kernels as vk
 from .diagnostics import chi2_pseudo_inverse
 
 logger = logging.getLogger(__name__)
@@ -822,6 +823,7 @@ class ObservableUncertaintyMixin:
         profile: bool = True,
         compute_chi2: bool = False,
         cov: Optional[np.ndarray] = None,
+        _residual_modes: Optional[Callable[[], np.ndarray]] = None,
     ) -> tuple[np.ndarray, list[Any]]:
         """High-level mapping evaluation matching upstream `Fitter.expected_events` 1:1."""
         if compute_variations and (
@@ -889,7 +891,9 @@ class ObservableUncertaintyMixin:
 
         if compute_chi2:
             try:
-                chi2_val, ndf = self.mapping_chi2(mapping, profile=profile, cov=cov)
+                chi2_val, ndf = self.mapping_chi2(
+                    mapping, profile=profile, cov=cov, _residual_modes=_residual_modes,
+                )
             except Exception as exc:
                 logger.warning(f"Failed to compute chi2 for mapping '{mapping.key}': {exc}")
                 chi2_val, ndf = None, None
@@ -901,12 +905,57 @@ class ObservableUncertaintyMixin:
 
         return exp, aux
 
+    def _residual_template_modes(self, cov: np.ndarray) -> np.ndarray:
+        """Factor the part of the de-biased covariance missing from the input response.
+
+        Let D be the mixed derivative of the score w.r.t. (x0, data, beta0)
+        and V their independent covariance blocks. The response to these
+        sources already accounts for C D V D^T C^T, with C the reported
+        parameter covariance. Stock Rabbit retains the positive eigenspace
+        of the difference in parameter space, before mapping to observables.
+        """
+        from scipy.linalg import eigh
+
+        cov = np.asarray(cov, dtype=np.float64)
+        if not np.any(cov):
+            return np.empty((self.npar, 0), dtype=np.float64)
+
+        @jax.jit
+        def score_rows(x, rows, nobs, lognobs, varnobs, x0, beta0, mt):
+            # Form D V D^T in bounded blocks. Neither mixed Jacobian is
+            # materialized, including for full per-process BB templates.
+            del lognobs
+            pull = self._build_grad_vars_vjp(x, nobs, varnobs, x0, beta0, mt)
+            _, push = jax.vjp(pull, jnp.zeros_like(x))
+            vx = vk.inv_precision_to_var(self.cw)
+            vn = nobs if varnobs is None else varnobs
+            vb = self.bbstat.residuals_beta0_variance(beta0) if beta0 is not None else None
+
+            def apply(row):
+                dx, dn, db = pull(row)
+                stat = (jnp.linalg.solve(self.data_cov_inv_j, dn)
+                        if self.covarianceFit else vn * dn)
+                return push((vx * dx, stat, None if db is None else vb * db))[0]
+
+            return jax.vmap(apply)(rows)
+
+        x = jnp.asarray(self.x, dtype=self.dtype)
+        middle = self._assemble_hessian_chunked(
+            score_rows, x, self._current_args(), block=np.arange(self.npar), extra_factor=2.,
+        )
+        missing = cov - (cov @ middle) @ cov.T
+        del middle
+        values, vectors = eigh(0.5 * (missing + missing.T), overwrite_a=True, driver="evd")
+        keep = values > 0.
+        return vectors[:, keep] * np.sqrt(values[keep])
+
     def mapping_chi2(
         self,
         mapping: Any,
         *,
         profile: bool = True,
         cov: Optional[np.ndarray] = None,
+        _residual_modes: Optional[Callable[[], np.ndarray]] = None,
     ) -> tuple[float, int]:
         """Compute prefit or postfit linear chi2/ndf for a mapping (1:1 with upstream `Fitter.chi2`)."""
         ndf_red = int(getattr(mapping, "ndf_reduction", 0))
@@ -975,6 +1024,10 @@ class ObservableUncertaintyMixin:
         x_j = jnp.asarray(self.x, dtype=self.dtype)
         nobs_j, _, varnobs_j, x0_j, beta0_j, mt = self._current_args()
         cov_use = np.asarray(self.cov if cov is None else cov, dtype=np.float64)
+        # Build the shared factor before recording any mapping-specific AD tape.
+        modes = None
+        if self.mcstat_debias_active and not self._mcstat_debias_suspended:
+            modes = self._residual_template_modes(cov_use) if _residual_modes is None else _residual_modes()
         vjp_grad = self._build_grad_vars_vjp(x_j, nobs_j, varnobs_j, x0_j, beta0_j, mt)
         vmap_vjp_grad = jax.vmap(vjp_grad)
         has_bb = bool(self.bbstat.enabled and beta0_j is not None)
@@ -1016,7 +1069,7 @@ class ObservableUncertaintyMixin:
         ch_x0, ch_nobs, ch_b0 = vmap_vjp_grad(u_mat)
         drdx0 = pdndx0 + np.asarray(ch_x0, dtype=np.float64)
         drdnobs = pdndnobs + np.asarray(ch_nobs, dtype=np.float64)
-        var_x0 = np.where(self.cw_np > 0.0, 1.0 / np.where(self.cw_np > 0.0, self.cw_np, 1.0), 0.0)
+        var_x0 = np.asarray(vk.inv_precision_to_var(self.cw), dtype=np.float64)
         res_cov = (drdx0 * var_x0[None, :]) @ drdx0.T
         if self.covarianceFit and self.data_cov_inv_j is not None:
             res_cov += drdnobs @ np.linalg.solve(np.asarray(self.data_cov_inv_j, dtype=np.float64), drdnobs.T)
@@ -1025,9 +1078,11 @@ class ObservableUncertaintyMixin:
             res_cov += (drdnobs * vn[None, :]) @ drdnobs.T
         if has_bb and pdndb0 is not None and ch_b0 is not None:
             drdb0 = (pdndb0 + np.asarray(ch_b0, dtype=np.float64)).reshape((m, -1))
-            vb0 = self._varbeta0_np()
-            assert vb0 is not None
+            vb0 = np.asarray(self.bbstat.residuals_beta0_variance(beta0_j), dtype=np.float64)
             res_cov += (drdb0 * vb0.reshape(-1)[None, :]) @ drdb0.T
+        if modes is not None:
+            projected = pdndx @ modes
+            res_cov += projected @ projected.T
         c2, ndf = chi2_pseudo_inverse(np.asarray(res_j, dtype=np.float64), res_cov, ndf_reduction=ndf_red)
         return float(c2), int(ndf)
 

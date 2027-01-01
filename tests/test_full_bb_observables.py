@@ -130,3 +130,27 @@ def test_fold_covariance_from_fluctuations(k):
     )
     np.testing.assert_allclose(variances[2], var[2].sum(), atol=1.e-11)
     np.testing.assert_allclose(actual, expected, atol=1.e-11)
+
+
+@pytest.mark.parametrize("k", [2, 4, 8])
+def test_masked_lite_gamma_fold_variance(k):
+    """In the masked channel no data update can shrink the template error."""
+    means = np.array([80., 120., 36.])
+    norm = means[:, None]
+    card = FitInputData.from_arrays(
+        procs=["sig"], signals=["sig"], norm=norm, sumw2=norm, data_obs=means[:2],
+    )
+    card.norm_folds = np.repeat(norm[None] / k, k, axis=0)
+    card.sumw2_folds = card.norm_folds.copy()
+    card.mcstat_fold_k = k
+    card.mcstat_fold_logk = "leave_one_out"
+    fit = JaxFitter(card, Mu(card), _default_options(
+        mcStatDebias="kfold", binByBinStatMode="lite", binByBinStatType="gamma",
+    ))
+    fit.set_nobs(means[:2])
+    for profile, expected in [(False, means), (True, [40., 60., 36.])]:
+        _, var, cov, *_ = fit.expected_with_variance(
+            lambda x, y: y, profile=profile, full=True, compute_cov=True, cov=np.zeros((1, 1)),
+        )
+        np.testing.assert_allclose(var, expected, atol=1.e-11, rtol=1.e-12)
+        np.testing.assert_allclose(cov, np.diag(expected), atol=1.e-11, rtol=1.e-12)

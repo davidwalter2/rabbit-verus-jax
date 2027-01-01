@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import functools
 import logging
 import logging.handlers
 import os
@@ -676,6 +677,11 @@ def _save_hists(
     prefit: bool,
     profile: bool,
 ) -> None:
+    # All mappings here refer to this one fit. Never cache across fits or toys.
+    @functools.cache
+    def residual_modes():
+        return fitter._residual_template_modes(fitter.cov)
+
     has_mcstat_extra = bool(
         (not prefit)
         and getattr(fitter, "mcstat_debias_active", False)
@@ -692,6 +698,7 @@ def _save_hists(
                 compute_variance=bool(args.computeHistErrors),
                 compute_cov=bool(args.computeHistCov),
                 compute_chi2=(not bool(args.noChi2)) and bool(getattr(mapping, "has_data", True)),
+                _residual_modes=residual_modes,
                 compute_global_impacts=bool(args.computeHistImpacts),
                 compute_gaussian_global_impacts=bool(args.computeHistGaussianImpacts),
                 profile=profile,

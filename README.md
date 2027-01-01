@@ -63,6 +63,15 @@ that inverse curvature alone understates the conditional contribution to
 postfit covariance and affects histogram impacts. The parameter fit,
 its covariance and likelihood scans are separate.
 
+For a postfit histogram χ² with MC-stat de-biasing, the residual covariance
+includes simulation noise beyond the response to the data, priors and
+bin-by-bin statistical constraint centres. As in Rabbit, the fitter takes
+the positive part of the difference between the reported parameter
+covariance and the propagated covariance in parameter space, then maps it
+to each histogram. The mixed derivatives are evaluated in batches.
+This extra calculation runs once per output dataset with eligible mappings.
+Use `--noChi2` to omit these tests. The nominal fit is unchanged.
+
 The one-dimensional `--scan` output includes `nll_scan_<parameter>` for
 `rabbit_plot_likelihood_scan.py`. Its `scan` axis stores the grid coordinates
 as strings and its values are signed differences in negative log likelihood.
