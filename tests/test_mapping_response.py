@@ -1377,3 +1377,84 @@ def test_declared_external_covariance_settings(tmp_path, source):
         fit.mapping_chi2(_Identity())
     load({"mcStatDebias": "kfold", "mcStatDebiasCov": "sandwich"})
     fit._check_external_response()
+
+
+@pytest.mark.parametrize("with_cov", [True, False])
+@pytest.mark.parametrize("target", ["--scan", "--significance", "--globalAsymImpacts",
+                                    "--computeSaturatedProjectionTests"])
+def test_saved_profile_rejects_changed_frozen_set(tmp_path, target, with_cov):
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_loo_parity import _card
+
+    cli = _load_rabbit_fit_module()
+    card = _card(4)
+    path = tmp_path / "fit.h5"
+
+    def run(fixed, *opts):
+        flags = ["--freezeParameters", "tilt"] if fixed else []
+        args = cli.make_parser().parse_args([
+            "input.h5", "--noBinByBinStat", "--allowNegativeParam", "--scanPoints", "1",
+            *flags, *opts,
+        ])
+        fit = JaxFitter(card, Mu(card, allowNegativeParam=True), args)
+        return cli._run_single_jax_dataset(
+            fit, card, args, dataset_kind="data", nobs=card.data_obs,
+            varnobs=None, do_blinding=False,
+        )
+
+    for frozen in (True, False):
+        result = run(frozen)
+        assert result["status"] == 0
+        if not with_cov:
+            result.update(cov=None, covstatus=0, variances=np.full(2, np.nan))
+        io_tools.write_fitresults_hdf5(path, {"results": result},
+                                       {"frozen_parameters": ["tilt"] if frozen else []})
+        load = ["--externalPostfit", str(path), "--noFit"]
+        with pytest.raises(ValueError, match="same frozen parameters"):
+            run(not frozen, *load, target)
+
+
+def test_freeze_layout_survives_parameter_snapshots(tmp_path):
+    import h5py
+    from types import SimpleNamespace
+    from rabbit_jax.fitter import _FitterCallback
+    from tests.test_loo_parity import _card
+
+    card = _card(4)
+    path = tmp_path / "checkpoint.h5"
+    fit = JaxFitter(card, Mu(card), _default_options(freezeParameters=["tilt"]))
+    fit.set_nobs(card.data_obs)
+    fit.snapshot_file = str(path)
+    fit.minimize(method="trust-exact")
+    assert fit.status == 0
+    released = JaxFitter(card, Mu(card), _default_options())
+
+    def check(reason):
+        with h5py.File(path) as f:
+            assert f.attrs["reason"] == reason
+            np.testing.assert_array_equal(f["frozen_mask"][...], [False, True])
+        fit.load_fitresult(path)
+        assert fit._external_point_complete
+        released.load_fitresult(path)
+        assert not released._external_point_complete
+        np.testing.assert_array_equal(released._external_frozen_mask, [False, True])
+
+    check("converged")
+    cb = _FitterCallback(fit.x, snapshot_file=str(path), snapshot_interval_hours=.1,
+                         parms=fit.parms, frozen_mask=fit.frozen_mask)
+    cb._last_snap_t -= 400.
+    cb(SimpleNamespace(x=fit.x, fun=0.))
+    check("periodic")
+
+    with h5py.File(path, "w") as f:
+        f["x"], f["parms"] = fit.x[::-1], np.asarray(fit.parms[::-1], dtype="S")
+        f["frozen_mask"] = np.array([True, False])
+    fit.load_fitresult(path)
+    assert fit._external_point_complete
+    np.testing.assert_array_equal(fit._external_frozen_mask, [False, True])
+    with h5py.File(path, "w") as f:
+        f["x"], f["parms"] = fit.x, np.asarray(fit.parms, dtype="S")
+        f["frozen_mask"] = np.array([True])
+    with pytest.raises(ValueError, match="frozen mask"):
+        fit.load_fitresult(path)

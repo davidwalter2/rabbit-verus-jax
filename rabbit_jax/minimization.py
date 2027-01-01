@@ -29,6 +29,7 @@ def _write_snapshot_h5(
     parms: Sequence[Any],
     *,
     reason: str = "periodic",
+    frozen_mask: Optional[np.ndarray] = None,
 ) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -40,6 +41,8 @@ def _write_snapshot_h5(
         dt = h5py.special_dtype(vlen=str)
         ds = hf.create_dataset("parms", (len(names),), dtype=dt)
         ds[...] = names
+        if frozen_mask is not None:
+            hf.create_dataset("frozen_mask", data=np.asarray(frozen_mask, dtype=bool))
     os.replace(str(tmp), str(p))
 
 
@@ -55,6 +58,7 @@ class _FitterCallback:
         snapshot_file: Optional[str] = None,
         snapshot_interval_hours: float = 0.0,
         parms: Optional[Sequence[Any]] = None,
+        frozen_mask: Optional[np.ndarray] = None,
     ) -> None:
         self.iiter = 0
         self.xval = np.asarray(x_init, dtype=np.float64).copy()
@@ -64,6 +68,7 @@ class _FitterCallback:
         self.snapshot_file = snapshot_file
         self.snapshot_interval_s = max(0.0, float(snapshot_interval_hours) * 3600.0)
         self.parms = parms
+        self.frozen_mask = frozen_mask
         self.loss_history: list[float] = []
         self.time_history: list[float] = []
         self.t0 = time.perf_counter()
@@ -103,7 +108,8 @@ class _FitterCallback:
             and (time.perf_counter() - self._last_snap_t) >= self.snapshot_interval_s
         ):
             try:
-                _write_snapshot_h5(self.snapshot_file, self.xval, self.parms, reason="periodic")
+                _write_snapshot_h5(self.snapshot_file, self.xval, self.parms, reason="periodic",
+                                   frozen_mask=self.frozen_mask)
                 self._last_snap_t = time.perf_counter()
             except Exception as exc:
                 logger.warning(f"Failed to write periodic snapshot: {exc}")
@@ -228,7 +234,7 @@ class UnconstrainedMinimizerMixin:
                         _expand(z_cur), early_stopping=self.earlyStopping,
                         stall_rel_tol=self.stallRelTol, expand=_expand,
                         snapshot_file=self.snapshot_file, snapshot_interval_hours=self.snapshot_interval,
-                        parms=self.parms,
+                        parms=self.parms, frozen_mask=self.frozen_mask,
                     )
                     logger.info("Starting Gauss-Newton warm start (maxiter=%d, gtol=%g)", steps, tol)
                     try:
@@ -280,7 +286,7 @@ class UnconstrainedMinimizerMixin:
                 expand=_expand,
                 snapshot_file=self.snapshot_file,
                 snapshot_interval_hours=self.snapshot_interval,
-                parms=self.parms,
+                parms=self.parms, frozen_mask=self.frozen_mask,
             )
 
             try:
@@ -454,7 +460,8 @@ class UnconstrainedMinimizerMixin:
                 del res.hess_inv
         if self.snapshot_file:
             try:
-                _write_snapshot_h5(self.snapshot_file, self.x, self.parms, reason="converged")
+                _write_snapshot_h5(self.snapshot_file, self.x, self.parms, reason="converged",
+                                   frozen_mask=self.frozen_mask)
             except Exception as exc:
                 logger.warning(f"Failed to write converged snapshot: {exc}")
         return res

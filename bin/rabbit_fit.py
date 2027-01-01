@@ -1143,12 +1143,15 @@ def _run_single_jax_dataset(
         if missing:
             raise ValueError(f"External covariance missing for scan parameters {missing}")
     sig_targets = profile_targets(args.significance)
-    if args.noFit and (scan_targets or sig_targets or args.computeSaturatedProjectionTests):
+    if args.noFit and (scan_targets or sig_targets or args.computeSaturatedProjectionTests
+                       or args.globalAsymImpacts):
+        if ((fitter._external_frozen_mask is not None
+             and not np.array_equal(fitter._external_frozen_mask, fitter.frozen_mask))
+                or (fitter.external_cov_loaded
+                    and np.any(fitter.external_cov_mask & fitter._external_covariance_conflicts()))):
+            raise ValueError("A saved profile requires compatible variances and the same frozen parameters. "
+                             "Refit before profiling with a different selection.")
         fitter._check_external_response()
-    if (args.noFit and (scan_targets or sig_targets) and fitter.external_cov_loaded
-            and np.any(fitter.external_cov_mask & fitter._external_covariance_conflicts())):
-        raise ValueError("A saved profile requires compatible variances and the same frozen parameters. "
-                         "Refit before scanning or computing significance.")
     syst_names = all_names[npoi + npou :]
 
     prefit_var = np.where(fitter.cw_np > 0.0, 1.0 / np.where(fitter.cw_np > 0.0, fitter.cw_np, 1.0), 0.0)

@@ -116,8 +116,13 @@ settings, reuse the original `--covMode`, `--mcStatDebias` and active
 settings. A transfer of predictions with `--noFit --saveHists --noChi2`
 can still use a saved covariance directly and preserves its settings.
 
-Keep the same frozen parameters as in the original fit. This applies
-in both directions. A zero saved variance
+Keep the same frozen parameters as in the original fit. Refit after
+freezing or releasing a parameter before requesting a scan, significance,
+asymmetric impacts or a saturated projection. New JAX parameter snapshots
+record the frozen set even without a covariance. Older snapshots without
+this information require you to check the selection yourself.
+
+A zero saved variance
 cannot represent a newly floating parameter in a fit without hard
 constraints. The fitter recovers inverse curvature at the saved point. A partial covariance may
 cover a scan target yet be incomplete for a histogram. If required rows

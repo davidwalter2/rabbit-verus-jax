@@ -973,7 +973,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         variance = np.diag(self.cov)
         changed = self.frozen_mask & (variance != 0.)
         if self._external_frozen_mask is not None:
-            changed |= self.external_cov_mask & (self._external_frozen_mask != self.frozen_mask)
+            changed |= self._external_frozen_mask != self.frozen_mask
         if not self.constraints:
             # A hard constraint can pin a floating parameter exactly.
             # Otherwise a zero saved row cannot describe a free direction.
@@ -1078,6 +1078,10 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                     [s.decode("utf-8") if isinstance(s, bytes) else str(s) for s in raw_p],
                     dtype=str,
                 )
+                if "frozen_mask" in fext:
+                    saved_frozen = np.asarray(fext["frozen_mask"][...])
+                    if saved_frozen.dtype != np.bool_ or saved_frozen.shape != parms_ext.shape:
+                        raise ValueError("Snapshot frozen mask must have one boolean per parameter")
                 if "cov" in fext.keys():
                     cov_ext = np.asarray(fext["cov"][...], dtype=np.float64)
             else:
@@ -1152,6 +1156,12 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 f"Loaded {int(idxs.size)}/{int(parms_cur.size)} parameter values from {fitresult_file}"
             )
 
+        # A parameter-only checkpoint can also invalidate the profile if
+        # the fixed set changed. Compare only parameters present in the file.
+        if saved_frozen is not None:
+            self._external_frozen_mask = self.frozen_mask.copy()
+            self._external_frozen_mask[idxs] = saved_frozen[idxs_ext]
+
         # A parameter-only snapshot can support a profiled score test.
         # An incomplete transfer cannot substitute defaults for fitted values.
         self._external_point_complete = bool(
@@ -1174,11 +1184,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             mask = np.zeros(parms_cur.size, dtype=bool)
             mask[idxs] = True
             self.external_cov_mask = mask
-            if saved_frozen is not None:
+            if prior_rows is not None:
                 fixed = idxs[prior_rows[idxs_ext]]
                 self.cov[fixed, fixed] = 0.
-                self._external_frozen_mask = np.zeros_like(mask)
-                self._external_frozen_mask[idxs] = saved_frozen[idxs_ext]
 
         if profile and self.bbstat.enabled:
             self._profile_beta()
