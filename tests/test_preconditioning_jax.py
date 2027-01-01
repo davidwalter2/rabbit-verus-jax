@@ -59,7 +59,7 @@ def test_selection_and_no_reference_for_empty_scope(monkeypatch):
 def test_reference_restores_observations_on_failure(monkeypatch, chisq):
     fit = _fit(preconditionFrom="gaussnewton", chisqFit=chisq)
     saved = fit.nobs_np.copy()
-    pred = np.asarray(fit.expected_yield())
+    pred = np.asarray(fit.expected_yield(profile=False))
     assert not np.allclose(saved, pred)
     loss, gradient = fit.loss_val_grad()
 
@@ -98,6 +98,8 @@ def test_physical_fit_and_snapshot(method, source, transform, grouping, tmp_path
     np.testing.assert_allclose(fit.cov, ref.cov, atol=1.e-7)
     np.testing.assert_array_equal(res.x, fit.x)
     np.testing.assert_allclose(res.jac, fit.loss_val_grad()[1], atol=1.e-13)
+    if method == "jax-trust-exact":
+        assert res.optimality == np.max(np.abs(res.jac))
     with h5py.File(snap) as f:
         np.testing.assert_array_equal(f["x"][...], fit.x)
 
@@ -147,6 +149,8 @@ def test_constraint_hessian_and_postfit_in_fit_coordinates():
         np.testing.assert_allclose(result["multipliers"], [17.75], rtol=0., atol=1.e-6)
     np.testing.assert_allclose(a["x"], b["x"], atol=1.e-5)
     np.testing.assert_allclose(b["hess"], h, atol=1.e-12)
+    kkt = b["grad"] + np.array([b["multipliers"][0], 0.])
+    np.testing.assert_allclose(b["optimality"], np.max(np.abs(kkt)), atol=1.e-14)
     np.testing.assert_allclose(a["multipliers"], b["multipliers"], atol=1.e-4)
 
 
@@ -159,3 +163,54 @@ def test_public_cli_precondition(tmp_path):
     subprocess.run(cmd, check=True)
     result = io_tools.get_fitresult(tmp_path / "fitresults.hdf5", result="asimov")
     assert abs(result["nllvalreduced"]) < 1.e-12
+
+
+@pytest.mark.parametrize("mode", ["lite", "full"])
+@pytest.mark.parametrize("chisq", [False, True])
+def test_gaussnewton_uses_auxiliary_observations(monkeypatch, mode, chisq):
+    fit = _fit(preconditionFrom="gaussnewton", binByBinStatMode=mode, chisqFit=chisq)
+    point = fit.x.copy()
+    point[1] = 0.  # no prior gradient
+    pred = np.asarray(fit.expected_yield(point, profile=False))
+    var = fit.varnobs_np
+    fit.set_nobs(pred, var)
+    expected = fit.loss_hess(point)
+    previous = fit.bbstat.beta0 * 1.7
+    fit.bbstat.beta = previous
+    hess = fit.loss_hess
+
+    def check_asimov(x):
+        np.testing.assert_allclose(fit.nobs_np, pred, atol=1.e-12)
+        np.testing.assert_allclose(fit.loss_val_grad(x)[1], 0., atol=1.e-9)
+        return hess(x)
+
+    monkeypatch.setattr(fit, "loss_hess", check_asimov)
+    for scale in (.4, 2.):
+        observed = pred * scale
+        fit.set_nobs(observed, var)
+        got = pc.reference_matrix(fit, point, "gaussnewton")
+        np.testing.assert_allclose(got, expected, atol=1.e-10)
+        np.testing.assert_array_equal(fit.nobs_np, observed)
+        np.testing.assert_array_equal(fit.bbstat.beta, previous)
+        if chisq:
+            np.testing.assert_array_equal(fit.varnobs_np, var)
+
+
+def test_singular_frozen_rows_still_whiten_active_hessian(monkeypatch):
+    from rabbit_jax import fitter
+    fit = _fit()
+    fit.frozen_mask[1] = True
+    p = fit._build_preconditioner()
+    expected = p.hess_to_internal(np.diag([5., 0.]))[0, 0]
+    assert not np.isclose(expected, 5.)
+    monkeypatch.setattr(fit, "_build_preconditioner", lambda *a: p)
+    monkeypatch.setattr(fit, "loss_hess", lambda *a, **kw: np.array([[5., np.nan], [np.nan, np.nan]]))
+
+    def check(fun, x, **kw):
+        np.testing.assert_allclose(kw["hess"](x), [[expected]], atol=1.e-14)
+        raise RuntimeError("checked Hessian")
+
+    monkeypatch.setenv("RABBIT_SCIPY_TRUST_EXACT", "1")
+    monkeypatch.setattr(fitter.scipy.optimize, "minimize", check)
+    with pytest.raises(RuntimeError, match="checked Hessian"):
+        fit.minimize(method="trust-exact")

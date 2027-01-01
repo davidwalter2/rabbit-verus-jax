@@ -1947,6 +1947,14 @@ def solve_trust_constr(
     else:
         multipliers = np.zeros(0, dtype=np.float64)
 
+    if preconditioner is not None:
+        # Report the same physical KKT residual as an untransformed fit.
+        lagrangian = g_final
+        if has_constraints and multipliers.size:
+            _, jac = eval_c_val_jac(x_curr)
+            lagrangian = lagrangian + jac.T @ multipliers
+        optimality = float(np.max(np.abs(lagrangian), initial=0.))
+
     out: dict[str, Any] = {
         "method": str(method),
         "x": x_curr,

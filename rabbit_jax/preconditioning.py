@@ -19,9 +19,16 @@ def reference_matrix(fit, point, source):
         return fit.loss_hess(point)
     if source != "gaussnewton":
         raise ValueError(f"Unknown preconditioning source {source!r}")
-    nobs, variances = fit.nobs_np, fit.varnobs_np
+    nobs = fit.nobs_np.copy()
+    variances = None if fit.varnobs_np is None else fit.varnobs_np.copy()
+    # Use the auxiliary observation at the reference point, independent
+    # of the observed data and any previously loaded postfit beta values.
+    asimov = fit._expected_yield_at(
+        jnp.asarray(point, dtype=fit.dtype), profile=False, full=False,
+        fixed_beta=fit.bbstat.beta0 if fit.bbstat.enabled else None,
+    )
     try:
-        fit.set_nobs(fit.expected_yield(point), variances)
+        fit.set_nobs(asimov, variances)
         return fit.loss_hess(point)
     finally:
         fit.set_nobs(nobs, variances)

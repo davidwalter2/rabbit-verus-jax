@@ -1384,7 +1384,8 @@ class JaxFitter(ObservableUncertaintyMixin):
         return nexp
 
     def _expected_yield_at(
-        self, xv: jax.Array, *, profile: bool = True, full: bool = False
+        self, xv: jax.Array, *, profile: bool = True, full: bool = False,
+        fixed_beta: Optional[jax.Array] = None,
     ) -> jax.Array:
         mt = self._model_tensors()
         norm = self._expected_norm_jax(xv, mt, full=full)
@@ -1398,6 +1399,7 @@ class JaxFitter(ObservableUncertaintyMixin):
                 self._lognobs_j,
                 profile=profile,
                 full=full,
+                fixed_beta=fixed_beta,
             )
         return nexp
 
@@ -3787,8 +3789,15 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         def _hess(z: np.ndarray) -> np.ndarray:
             h = np.asarray(self.loss_hess(_expand(z), return_jax=False), dtype=np.float64)
-            if pc is not None and np.all(np.isfinite(h)):
-                h = pc.hess_to_internal(h)
+            if pc is not None:
+                if not all_active:
+                    # Frozen directions can be singular at a boundary. They
+                    # must never change the coordinates of the active block.
+                    h = h.copy()
+                    h[self.frozen_mask, :] = 0.
+                    h[:, self.frozen_mask] = 0.
+                if np.all(np.isfinite(h)):
+                    h = pc.hess_to_internal(h)
             ha = h[np.ix_(active, active)]
             if not np.all(np.isfinite(ha)):
                 # Trial step landed outside the domain (where _fun_and_grad returned inf);
@@ -4028,6 +4037,8 @@ class JaxFitter(ObservableUncertaintyMixin):
             # Keep public results and snapshots in the original coordinates.
             res.x = self.x[active].copy()
             res.jac = self.loss_val_grad(self.x)[1][active]
+            if hasattr(res, "optimality"):
+                res.optimality = float(np.max(np.abs(res.jac), initial=0.))
             if hasattr(res, "hess"):
                 del res.hess
             if hasattr(res, "hess_inv"):
