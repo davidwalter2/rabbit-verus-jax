@@ -222,7 +222,10 @@ def test_releasing_redundant_bound():
     assert fit["release_dnll_joint"] == pytest.approx(.5 * (9. * 14.))
 
 
-def test_close_faces_with_nonuniform_curvature():
+@pytest.mark.parametrize("precision", ["native", "float64"])
+def test_close_faces_with_nonuniform_curvature(precision, monkeypatch):
+    if precision == "float64":
+        monkeypatch.setattr("rabbit_jax.constraints._FACE_DTYPE", np.float64)
     # Exact binary inputs. The common tangent is independent of eps.
     eps = 2.**-26
     a = np.array([1., 2., 3.])
@@ -326,3 +329,38 @@ def test_parallel_bounds_with_a_tangent_score(sign, powers, precision, monkeypat
     g = rows.T @ [16., -1.] + tangent
     active, _, _ = active_faces(g, lo, rows, lo, hi, np.arange(3), 1.e-5)
     np.testing.assert_array_equal(active, [0])
+
+
+def test_normal_basis_cancellation(monkeypatch):
+    from rabbit_jax import constraints
+
+    monkeypatch.setattr(constraints, "_FACE_DTYPE", np.float64)
+    # Whichever pair is summed first, one of the combinations loses
+    # the middle term with a plain binary64 dot product.
+    small = 2.**-60
+    rotation = np.array([[1., small, -1.], [1., -1., small], [small, 1., -1.]])
+    rows = np.tile([1., -2., 4., -8.], (3, 1))
+    np.testing.assert_array_equal(constraints._face_product(rotation, rows), small * rows)
+
+
+@pytest.mark.parametrize("precision", ["native", "float64"])
+def test_three_nearly_parallel_bounds(precision, monkeypatch):
+    from rabbit_jax import constraints
+
+    if precision == "float64":
+        monkeypatch.setattr(constraints, "_FACE_DTYPE", np.float64)
+    # Dyadic rows with a common tangent (1, 1, 1, 1). Each independent
+    # constraint has a known multiplier even at a displaced point.
+    a = np.array([-5., 4., 4., -3.])
+    delta = 2.**-34
+    rows = np.stack((a, a + delta * np.array([-4., -2., -5., 11.]),
+                     a + delta * np.array([0., -3., 2., 1.])))
+    rows *= np.array([1.25, 1.875, .375])[:, None]
+    mu = np.array([2., -3., 1.])
+    lo, hi = [0., -np.inf, 0.], [np.inf, 0., np.inf]
+    for sign in [-1., 1.]:
+        g = rows.T @ mu + sign * 2.**-10
+        active, measured, _ = constraints.active_faces(
+            g, np.zeros(3), rows, lo, hi, np.arange(4), 1.e-5)
+        np.testing.assert_array_equal(active, np.arange(3))
+        np.testing.assert_allclose(measured, mu, rtol=0., atol=1.e-4)

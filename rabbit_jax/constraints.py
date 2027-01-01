@@ -998,11 +998,16 @@ def _face_product(weights, faces, offset=None):
         return np.ldexp(np.trunc(frac * 2.**24), power - 24)
 
     w, a = high(weights), high(faces)
-    if offset is not None and np.finfo(_FACE_DTYPE).eps == np.finfo(float).eps:
+    binary64 = np.finfo(_FACE_DTYPE).eps == np.finfo(float).eps
+    if binary64 and (offset is not None or len(a) > 2):
         from math import fsum
-        # On platforms without extra precision, include the score in
-        # the accurately summed leading products of each residual.
-        rows = np.array([fsum([g, *(row * a)]) for g, row in zip(offset, w, strict=True)])
+        # Without extended precision the leading products can lose a
+        # small term before the other terms cancel. Sum them accurately
+        # both for a new basis of normals and for a score residual.
+        if offset is None:
+            rows = np.array([[fsum(row * col) for col in a.T] for row in w])
+        else:
+            rows = np.array([fsum([g, *(row * a)]) for g, row in zip(offset, w, strict=True)])
     else:
         rows = np.matmul(w, a, dtype=_FACE_DTYPE)
         if offset is not None:
