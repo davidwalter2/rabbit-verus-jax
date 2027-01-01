@@ -201,3 +201,77 @@ def test_response_count_rejects_nonunique_rows(monkeypatch):
     monkeypatch.setattr(writer_sparse, "_responses", broken)
     with pytest.raises(ValueError, match="Duplicate sparse response row"):
         writer_sparse._ordered_responses(TensorWriter(sparse=True), [], {"s": 0}, 2)
+
+
+@pytest.mark.parametrize("dtype,kind", [(np.float32, "log_normal"), (np.float64, "log_normal"),
+                                        (np.float32, "normal"), (np.float64, "normal")])
+@pytest.mark.parametrize("k,n,as_difference,calls", [
+    (2, 682, False, [2046]), (2, 683, True, [683, 1366]),
+    (3, 16384, True, [65536]), (3, 16385, False, [16385, 49155]),
+    (9, 8193, True, [8193, 73737]),
+])
+def test_folded_mirror_reuses_projected_response(dtype, kind, k, n, as_difference, calls, monkeypatch):
+    """Both sides of each tile boundary agree with separate full and replica evaluations."""
+    from rabbit_jax import _verified_kernels as vk, loo_writer
+
+    x = SimpleAxis(name="x", size=n)
+    fold = SimpleAxis(name="f", size=k)
+    raw = (8. + np.arange(n * k).reshape(n, k) % 19).astype(dtype)
+    raw[::29] = 0.
+    raw[1::29] = .01
+    shift = raw.copy()
+    shift[:, 0] *= 1.06
+    shift[2::29, -1] *= -20.
+    supplied = shift - raw if as_difference else shift
+    writer = TensorWriter(sparse=True, dtype=dtype, systematic_type=kind, clip_syst_variations=.31)
+    writer.add_channel([x])
+    writer.add_process(Sample([x, fold], raw), "p", fold_axis="f")
+    proc = writer._folded["ch0", "p"]
+    nominal = writer.dict_norm["ch0"]["p"]
+    retained = loo_writer._retained(proc.nominal)
+    inputs = supplied.T.copy()
+    full, split = inputs.sum(axis=0), loo_writer._retained(inputs)
+    if as_difference:
+        full, split = nominal + full, retained + split
+    common = writer.get_logk(full, nominal, kfac=1.25)
+    varied = writer.get_logk(split, retained, kfac=1.25)
+    shared = proc.shared.copy()
+    fallback = common
+    if kind == "log_normal":
+        shared |= np.any(retained * split <= 0., axis=0)
+    else:
+        fallback = vk.mcstat_loo_shared_additive(retained, nominal, k, common)
+    expected = np.where(nominal == 0., 0., np.where(shared, fallback, varied)).astype(dtype)
+    original = writer.get_logk
+    sizes = []
+
+    def count(values, *args, **kwargs):
+        sizes.append(values.size)
+        return original(values, *args, **kwargs)
+
+    monkeypatch.setattr(writer, "get_logk", count)
+    writer.add_systematic(Sample([x, fold], supplied), "s", "p", "ch0", fold_axis=-1,
+                          as_difference=as_difference, kfactor=1.25, groups=["g"], noi=True)
+    assert sizes == calls
+    full_result = writer.dict_logkavg["ch0"]["p"]["s"]
+    split_result = proc.variations["s", 0]
+    assert full_result.dtype == split_result.dtype == dtype
+    assert full_result.base is None or full_result.base.nbytes == full_result.nbytes
+    np.testing.assert_array_equal(full_result, common)
+    np.testing.assert_array_equal(split_result, expected)
+    assert writer.dict_systgroups["g"] == {"s"} and "s" in writer.systsnoi
+
+
+def test_sparse_mirror_rejects_bad_sizes_and_conflicts_before_booking():
+    x, fold = SimpleAxis(name="x", size=4), SimpleAxis(name="f", size=2)
+    writer = TensorWriter(sparse=True)
+    writer.add_channel([x])
+    h = Sample([x, fold], np.ones((4, 2)))
+    writer.add_process(h, "p", fold_axis="f")
+    with pytest.raises(ValueError, match="size"):
+        writer.add_systematic(Sample([x, fold], np.ones((1, 2))), "bad", "p", "ch0", fold_axis="f")
+    writer.add_systematic(h, "cov", "p", "ch0", fold_axis="f", add_to_data_covariance=True)
+    with pytest.raises(ValueError, match="covariance"):
+        writer.add_systematic(h, "cov", "p", "ch0", fold_axis="f")
+    assert not writer.systsstandard
+    assert not writer._folded["ch0", "p"].variations

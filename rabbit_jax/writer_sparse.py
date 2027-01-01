@@ -12,6 +12,15 @@ from scipy import sparse
 from . import _verified_kernels as vk
 
 
+def _tile_width(count):
+    return 2048 if count <= 2048 else 65536
+
+
+def share_response_tile(a, b):
+    """Can both inputs use a single existing tile without increasing its width?"""
+    return a + b <= _tile_width(max(a, b))
+
+
 @lru_cache(maxsize=8)
 def _compiled(kernel):
     return jax.jit(kernel)
@@ -34,7 +43,7 @@ def pointwise(kernel, a, b, *params, dtype):
     count = a.size
     result = np.empty(count, dtype=dtype)
     if count:
-        width = 2048 if count <= 2048 else 65536
+        width = _tile_width(count)
         run = _compiled(kernel)
         # Slice contiguous arrays as views. Slicing ndarray.flat always
         # copies, even for full tiles already in the JAX input layout.

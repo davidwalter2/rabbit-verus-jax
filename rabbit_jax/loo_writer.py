@@ -50,6 +50,8 @@ def _read(writer, h, channel, axis, *, variance=False):
     arr = (arr[start:start + a.size] if writer.channels[channel]["flow"]
            else np.moveaxis(read(), i, 0))
     arr = np.array(arr, dtype=writer.dtype, order="C").reshape(a.size, -1)
+    if arr.shape[1] != writer.nbinschan[channel]:
+        raise ValueError("Fold histogram size differs from the channel")
     if not np.isfinite(arr).all() or (variance and np.any(arr < 0)):
         raise ValueError("Invalid MC-stat fold values or variances")
     return a, arr
@@ -132,6 +134,22 @@ def _responses(writer, nominal, variations, name, symmetrize, kfactor):
     return {(name, 0): avg, (name, 1): diff}
 
 
+def _sparse_mirror(writer, nominal, full, retained, variations, kfactor):
+    """Compute both responses once, on the host between calls to the verified kernels."""
+    from .writer_sparse import share_response_tile
+
+    if share_response_tile(nominal.size, retained.size):
+        # Pointwise shifts use identical arguments for every row. Keep the
+        # temporary concatenation bounded even for very wide or many-fold cards.
+        values = np.concatenate((full[None, :], variations))
+        centers = np.concatenate((nominal[None, :], retained))
+        combined = writer.get_logk(values, centers, kfac=kfactor)
+        # Only the first row is kept as-is. Do not retain the replica buffer.
+        return combined[0].copy(), combined[1:]
+    return (writer.get_logk(full, nominal, kfac=kfactor),
+            writer.get_logk(variations, retained, kfac=kfactor))
+
+
 def book_variation(writer, h, name, process, channel, fold_axis, *, mirror,
                    symmetrize, kfactor, as_difference, **options):
     key = channel, process
@@ -166,8 +184,13 @@ def book_variation(writer, h, name, process, channel, fold_axis, *, mirror,
         # A fixed shift has no replica column. Use its full sample response.
         return writer.add_systematic(full if pair else full[0], name, process, channel,
                                      mirror=mirror, symmetrize=symmetrize, kfactor=kfactor, **options)
-    split = _responses(writer, retained, replicas, name, symmetrize, kfactor)
-    common = _responses(writer, nominal, full, name, symmetrize, kfactor)
+    sparse_mirror = writer.sparse and not pair
+    if sparse_mirror:
+        projected, varied = _sparse_mirror(writer, nominal, full[0], retained, replicas[0], kfactor)
+        common, split = {(name, 0): projected}, {(name, 0): varied}
+    else:
+        split = _responses(writer, retained, replicas, name, symmetrize, kfactor)
+        common = _responses(writer, nominal, full, name, symmetrize, kfactor)
     updates = {}
     for idx, response in split.items():
         fallback = common[idx]
@@ -176,8 +199,14 @@ def book_variation(writer, h, name, process, channel, fold_axis, *, mirror,
             fallback = vk.mcstat_loo_shared_additive(retained, eligible, k, fallback)
         result = np.where(shared, fallback, response)
         updates[idx] = np.where(nominal == 0, 0.0, result).astype(writer.dtype)
-    writer.add_systematic(full if pair else full[0], name, process, channel,
-                          mirror=mirror, symmetrize=symmetrize, kfactor=kfactor, **options)
+    if sparse_mirror:
+        # Folded nominal columns always span the channel. A mirrored shift
+        # needs no additional symmetrization or sparse projection here.
+        writer.book_systematic(name, **options)
+        writer.dict_logkavg[channel][process][name] = common[name, 0]
+    else:
+        writer.add_systematic(full if pair else full[0], name, process, channel,
+                              mirror=mirror, symmetrize=symmetrize, kfactor=kfactor, **options)
     proc.variations.update(updates)
 
 
