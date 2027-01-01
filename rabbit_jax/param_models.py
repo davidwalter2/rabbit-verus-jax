@@ -3358,6 +3358,51 @@ def _model_module(name: str) -> str:
     return aliases.get(name, name)
 
 
+def _set_signal_coordinates(model: Any, requests) -> None:
+    """Make the requested starts effective even if parse_args ignored them.
+
+    Composites may contain other composites. Resolve by name in each, since
+    the combined coordinate order groups POIs before model nuisances.
+    Models with special coordinates may implement expect_signal_coordinate.
+    """
+    names = [_decode_name(p) for p in model.params]
+    starts = np.asarray(model.xparamdefault, dtype=np.float64).copy()
+    if isinstance(model, CompositeParamModel):
+        children = model.param_models
+        owners = {}
+        for child in children:
+            for param in child.params:
+                owners.setdefault(_decode_name(param), []).append(child)
+    for param, value in requests:
+        key = _decode_name(param)
+        if names.count(key) != 1:
+            raise ValueError(f"Expected one match for --expectSignal {key!r}")
+        index = names.index(key)
+        value = float(value)
+        if not np.isfinite(value):
+            raise ValueError(f"Non-finite --expectSignal {key!r}")
+        if isinstance(model, CompositeParamModel):
+            if len(owners.get(key, [])) != 1:
+                raise ValueError(f"Expected one submodel for --expectSignal {key!r}")
+            child = owners[key][0]
+            _set_signal_coordinates(child, [(key, value)])
+            idx = [_decode_name(p) for p in child.params].index(key)
+            starts[index] = float(child.xparamdefault[idx])
+        elif hasattr(model, "expect_signal_coordinate"):
+            starts[index] = model.expect_signal_coordinate(index, value)
+        elif (isinstance(model, (SaturatedProjectModel, AxisNormModel))
+              or (index < model.npoi and not model.allowNegativeParam)):
+            if value < 0:
+                raise ValueError(f"--expectSignal {key!r} requires a nonnegative value")
+            starts[index] = float(_vk.positivity_sqrt_init(jnp.asarray(value, dtype=model.indata.dtype)))
+        else:
+            # Model nuisance parameters and signed POIs are raw coordinates.
+            starts[index] = value
+        if not np.isfinite(starts[index]):
+            raise ValueError(f"Invalid coordinate for --expectSignal {key!r}")
+    model.xparamdefault = jnp.asarray(starts, dtype=model.indata.dtype)
+
+
 def load_model(name: str, indata: Any, *args: Any, **kwargs: Any) -> JaxParamModel:
     """Instantiate a baseline or dotted-path param model from CLI tokens."""
     if "." in name:
@@ -3375,20 +3420,8 @@ def load_model(name: str, indata: Any, *args: Any, **kwargs: Any) -> JaxParamMod
             )
         cls = BASELINE_MODELS[name]
     model = cls.parse_args(indata, *args, **kwargs)
-    # These models store log amplitudes, polynomial coefficients or ABCD
-    # factors directly in their fit coordinates. They may start from an
-    # auxiliary bundle, so replace only the named entries.
-    if kwargs.get("expectSignal") and isinstance(
-        model, (AxisExpModel, ABCD, ExtendedABCD, SmoothABCD, SmoothExtendedABCD)
-    ):
-        starts = np.asarray(model.xparamdefault, dtype=np.float64).copy()
-        names = [_decode_name(p) for p in model.params]
-        for param, value in kwargs["expectSignal"]:
-            key = _decode_name(param)
-            if names.count(key) != 1:
-                raise ValueError(f"Expected one match for --expectSignal {key!r}")
-            starts[names.index(key)] = float(value)
-        model.xparamdefault = jnp.asarray(starts, dtype=indata.dtype)
+    if kwargs.get("expectSignal"):
+        _set_signal_coordinates(model, kwargs["expectSignal"])
     return model
 
 

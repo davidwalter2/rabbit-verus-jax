@@ -4,7 +4,7 @@ import pytest
 
 from rabbit.param_models.helpers import load_model, load_models
 from rabbit_jax.fitter import JaxFitter, _default_options
-from rabbit_jax.param_models import Mu
+from rabbit_jax.param_models import CompositeParamModel, JaxParamModel, Mu
 from tests.test_david_report_fixes import _load_rabbit_fit_module
 from tests.test_loo_parity import _card
 
@@ -101,3 +101,41 @@ def test_single_axis_norm_keeps_its_internal_sqrt(tmp_path):
     model = load_models([spec], data, expectSignal=[(first, 4.), ("syst_0", .15)])
     assert model.xparamdefault[0] == 2.
     assert model._expect_signal_names == {first}
+
+
+class RawModel(JaxParamModel):
+    def __init__(self, data, **kwargs):
+        super().__init__(data)
+        self.params = np.array([b"log_rate", b"slope"])
+        self.npou = 2
+        self.xparamdefault = np.array([.1, -.15])
+        self.prior_means = np.array([.2, -.05])
+
+
+class Nested(CompositeParamModel):
+    @classmethod
+    def parse_args(cls, data, **kwargs):
+        # External composite constructors may ignore the expectSignal kwarg.
+        return cls([RawModel(data), Mu(data)])
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_nested_external_coordinates_and_child_defaults(multi):
+    data = _card(2)
+    specs = [[f"{__name__}.Nested"]]
+    if multi:
+        specs.insert(0, ["SharedMu", "bkg"])
+    model = load_models(specs, data, expectSignal=[("slope", -.25), ("sig", 4.)])
+    owner = model.param_models[1] if multi else model
+    np.testing.assert_allclose(owner.xparamdefault, [2., .1, -.25])
+    np.testing.assert_allclose(owner.param_models[0].xparamdefault, [.1, -.25])
+    np.testing.assert_allclose(owner.param_models[0].prior_means, [.2, -.05])
+    np.testing.assert_allclose(owner.param_models[1].xparamdefault, [2.])
+    np.testing.assert_equal(model.xparamdefault[list(model.params).index(b"slope")].item(), -.25)
+
+
+def test_invalid_signal_coordinate():
+    with pytest.raises(ValueError, match="nonnegative"):
+        load_models([["Mu"]], _card(2), expectSignal=[("sig", -2.)])
+    with pytest.raises(ValueError, match="Non-finite"):
+        load_models([[f"{__name__}.Nested"]], _card(2), expectSignal=[("slope", np.nan)])
