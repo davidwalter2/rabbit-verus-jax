@@ -183,6 +183,10 @@ def common_parser() -> argparse.ArgumentParser:
     parser.add_argument("--snapshotFile", default=None, type=str)
     parser.add_argument("--snapshotInterval", default=0.0, type=float)
     parser.add_argument("--hvpBatch", default=None, type=int)
+    parser.add_argument("--unbinnedChunk", default=0, type=int,
+                        help="Candidates per unbinned block (0 keeps the card setting)")
+    parser.add_argument("--unbinnedChunkMode", default="graph", choices=["graph", "eager"],
+                        help="Trace one graph loop or unroll chunks in Python")
     parser.add_argument(
         "--hvpMethod",
         default="fwdrev",

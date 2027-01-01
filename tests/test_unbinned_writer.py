@@ -54,8 +54,7 @@ def test_roundtrip(tmp_path, sparse):
     alt = load_model("rabbit.param_models.unbinned_params.UnbinnedParams",
                      data, "terms:one", "poi:alpha")
     np.testing.assert_array_equal(alt.params, [b"alpha", b"width"])
-    with pytest.raises(NotImplementedError, match="Unbinned"):
-        JaxFitter(data, pm)
+    assert len(JaxFitter(data, pm).unbinned_terms) == 2
     with pytest.raises(ValueError, match="unknown|not among"):
         load_model("UnbinnedParams", data, "poi:missing")
     with pytest.raises(ValueError, match="no unbinned term"):

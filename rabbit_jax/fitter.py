@@ -40,6 +40,7 @@ from . import _verified_kernels as _vk
 from . import loo as _loo
 from . import sparse_loo as _sparse_loo
 from . import direct_loo as _direct_loo
+from . import unbinned_cf as _cf
 from . import packed_hessian as _packed_hessian
 from . import response_shards as _shards
 from .direct_hessian import can_use_gauss_newton, gauss_newton_surrogate
@@ -194,8 +195,6 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         regularizers: Optional[Sequence[Any]] = None,
     ) -> None:
         self.indata = indata
-        if getattr(indata, "unbinned_terms", None):
-            raise NotImplementedError("Unbinned terms require a supported likelihood evaluator")
         self.param_model = param_model
         self.options = _default_options() if options is None else options
         _shards.check_placement(self.options)
@@ -275,6 +274,19 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             for s in getattr(indata, "systs", [])
         ]
         self.parms = np.array(pm_names + syst_names, dtype=object)
+        self.unbinned_terms = _cf.bind(
+            getattr(indata, "unbinned_terms", None), self.parms,
+            chunk=getattr(self.options, "unbinnedChunk", 0),
+            mode=getattr(self.options, "unbinnedChunkMode", "graph"),
+        )
+        if self.unbinned_terms:
+            if getattr(self.options, "forceLinear", False):
+                raise ValueError("--forceLinear is incompatible with unbinned terms")
+            # The binned kernels do not contain the event likelihood. Keep
+            # one tangent per pass to bound the memory used by candidate AD.
+            self.use_direct_hessian = False
+            self.hvp_batch = 1
+            self._unbinned_buffers = tuple(t.operands() for t, _ in self.unbinned_terms)
         self._parm_to_idx = {nm: i for i, nm in enumerate(self.parms)}
 
         # Constraint weights cw over [ParamModel params | systs]
@@ -752,6 +764,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 and (not self._has_logk or (self.symmetric_tensor and self.systematic_type == "normal"))
                 and (self.chisqFit or self.covarianceFit)
                 and self.bbstat.is_linear
+                and not self.unbinned_terms
                 and not self._fold_debias_active()
             )
         )
@@ -1128,6 +1141,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         )
         if self._tail_plan is not None:
             mt = (*mt, self._tail_buffers)
+        if self.unbinned_terms:
+            mt = (*mt, self._unbinned_buffers)
         self._cached_mt = mt
         return mt
 
@@ -1595,6 +1610,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         # gradient, HVP and curvature methods.
         ext = compute_external_nll(ext_terms, x, dtype=self.dtype, full_nll=full_nll)
         total = data_and_bb + lc + (ext if ext is not None else 0.0)
+        if self.unbinned_terms:
+            total = total + _cf.compute_unbinned_nll(self.unbinned_terms, x_phys, mt[-1])
         if self.regularizer is not None:
             total = total + self.regularizer(x_phys)
         if self._regularizers:
@@ -1733,6 +1750,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             self.external_terms if debiased else self.external_terms_non_mcstat)
         ext = compute_external_nll(ext_terms, x, dtype=self.dtype, full_nll=False)
         total = s_gn + lc + (ext if ext is not None else 0.0)
+        if self.unbinned_terms:
+            total = total + _cf.compute_unbinned_nll(self.unbinned_terms, x_phys, model_tensors[-1])
         if self.regularizer is not None:
             total = total + self.regularizer(x_phys)
         if self._regularizers:
@@ -3154,13 +3173,17 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         hv_np[self.frozen_mask] = 0.0
         return float(v), g_np, hv_np
 
+    def _use_small_hessian(self) -> bool:
+        return (self.npar <= 32 and not self._mcstat_debias_suspended
+                and not self._force_bin_dgemm and not self.unbinned_terms)
+
     def loss_val_grad_hess(
         self, x: Optional[Any] = None, *, return_jax: bool = False
     ) -> tuple[float, np.ndarray, np.ndarray | jax.Array]:
         x_np = np.asarray(self.x if x is None else x, dtype=np.float64).ravel()
         xv = jnp.asarray(x_np, dtype=self.dtype)
         args = self._current_args()
-        if self.npar <= 32 and not self._mcstat_debias_suspended and not self._force_bin_dgemm:
+        if self._use_small_hessian():
             v, g, h = self._jit_val_grad_hess(xv, *args)
             g_np = np.asarray(g, dtype=np.float64).copy()
             g_np[self.frozen_mask] = 0.0
@@ -3184,7 +3207,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
     ) -> np.ndarray | jax.Array:
         """Assemble the exact `[npar, npar]` Hessian at `x` without re-evaluating `loss_val_grad`."""
         x_np = np.asarray(self.x if x is None else x, dtype=np.float64).ravel()
-        if self.npar <= 32 and not self._mcstat_debias_suspended and not self._force_bin_dgemm:
+        if self._use_small_hessian():
             return self.loss_val_grad_hess(x_np, return_jax=return_jax)[2]
         return self._assemble_loss_hess(
             x_np, jnp.asarray(x_np, dtype=self.dtype), self._current_args(), return_jax

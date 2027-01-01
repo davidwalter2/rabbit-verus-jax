@@ -5,4 +5,11 @@ from rabbit_jax.unbinned_io import (
     write_unbinned_terms_group,
 )
 
-__all__ = ["declare_params", "read_unbinned_terms_from_h5", "write_unbinned_terms_group"]
+from rabbit_jax.unbinned_cf import (
+    BernsteinBackground, BreitWignerKernel, DeltaKernel, MassCFTerm,
+    TabulatedLineshapeKernel, UniformBackground,
+)
+
+__all__ = ["MassCFTerm", "DeltaKernel", "BreitWignerKernel", "TabulatedLineshapeKernel",
+           "BernsteinBackground", "UniformBackground",
+           "declare_params", "read_unbinned_terms_from_h5", "write_unbinned_terms_group"]

@@ -2269,8 +2269,9 @@ def cf_jensen_disc(delta, mass, variance, lower):
     _v11 = (_v9 - _v10)
     _v12 = (_v7 * _v11)
     _v13 = (_v5 + _v12)
-    _v14 = jnp.maximum(_v13, lower)
-    return _v14
+    _v14 = (_v13 < lower)
+    _v15 = jnp.where(_v14, lower, _v13)
+    return _v15
 
 
 def cf_jensen_residual(disc, mass, tail):

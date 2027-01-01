@@ -22,7 +22,7 @@ $$
 
 - **Edge-case / AD guards:** when $n_{\mathrm{obs}} \le 0$, returns $1$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar output; 2 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_poisson_saturated_nll`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_poisson_saturated_nll`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `chisq_nll`
 
@@ -31,7 +31,7 @@ f(n_{\mathrm{exp}}, n_{\mathrm{obs}}, \sigma_{\mathrm{obs}}^2) = \frac{1}{2} \cd
 $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar output; 3 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_chisq_nll`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_chisq_nll`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `covariance_nll`
 
@@ -40,7 +40,7 @@ f(n_{\mathrm{exp}}, n_{\mathrm{obs}}, \mathrm{data}_{\mathrm{cov\_inv}}) = \frac
 $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar output; 3 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_covariance_nll`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_covariance_nll`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `gaussian_constraint_nll`
 
@@ -49,7 +49,7 @@ f(x_{\mathrm{phys}}, x_0, w_c) = \frac{1}{2} \cdot \sum \left(w_c \cdot \left(x_
 $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar output; 3 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_gaussian_constraint_nll`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_gaussian_constraint_nll`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `gaussian_constraint_full_offset`
 
@@ -59,7 +59,7 @@ $$
 
 - **Edge-case / AD guards:** when $w_c \le 0$, returns $0$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar output; 1 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_gaussian_constraint_full_offset`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_gaussian_constraint_full_offset`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `poisson_nll_d1`
 *exact `dL/dnexp` of saturated Poisson NLL.*
@@ -70,7 +70,7 @@ $$
 
 - **Edge-case / AD guards:** when $n_{\mathrm{obs}} \le 0$, returns $0$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; vec1d array output; 2 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_poisson_nll_d1`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_poisson_nll_d1`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `poisson_nll_d2`
 *exact `d^2L/dnexp^2` of saturated Poisson NLL.*
@@ -80,7 +80,7 @@ f(n_{\mathrm{exp}}, n_{\mathrm{obs}}) = \begin{cases} \frac{n_{\mathrm{obs}}}{\l
 $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; vec1d array output; 2 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_poisson_nll_d2`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_poisson_nll_d2`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `chisq_nll_d1`
 *`(nexp - nobs) / varnobs`.*
@@ -90,7 +90,7 @@ f(n_{\mathrm{exp}}, n_{\mathrm{obs}}, \sigma_{\mathrm{obs}}^2) = \frac{n_{\mathr
 $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; vec1d array output; 3 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_chisq_nll_d1`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_chisq_nll_d1`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `chisq_nll_d2`
 *`1 / varnobs`.*
@@ -100,7 +100,7 @@ f(\sigma_{\mathrm{obs}}^2) = \frac{1}{\sigma_{\mathrm{obs}}^2}
 $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; vec1d array output; 1 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_chisq_nll_d2`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_chisq_nll_d2`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `gaussian_profile_qmu`
 *.*
@@ -114,7 +114,7 @@ $$
 
 - **Edge-case / AD guards:** when $\mathrm{xobs}_{\mathrm{err}} = 0$, returns $1$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_gaussian_profile_qmu`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_gaussian_profile_qmu`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `gaussian_asimov_q`
 *`((mu - mu0) / xerr)^2`.*
@@ -125,7 +125,7 @@ $$
 
 - **Edge-case / AD guards:** when $\mathrm{xerr} = 0$, returns $0$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_gaussian_asimov_q`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_gaussian_asimov_q`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `gaussian_lognorm_from_logdet`
 *`0.5 * (k * log(2*pi) - logdet)`.*
@@ -135,7 +135,7 @@ f(k_{\mathrm{dim}}, \mathrm{logdet}) = \frac{1}{2} \cdot \left(k_{\mathrm{dim}} 
 $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_gaussian_lognorm_from_logdet`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_gaussian_lognorm_from_logdet`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
 
 ## `poisson_response_nll`
 *Poisson part depending on the parameters at fixed beta.*
@@ -146,4 +146,4 @@ $$
 
 - **Edge-case / AD guards:** when $n_{\mathrm{exp}} \le 0$, returns $1$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar output; 2 inputs
-- **Navigate:** [`verus/src/kernels.rs::build_poisson_response_nll`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+- **Navigate:** [`verus/src/kernels.rs::build_poisson_response_nll`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`

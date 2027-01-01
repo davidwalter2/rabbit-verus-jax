@@ -5385,7 +5385,9 @@ pub fn build_cf_jensen_disc() -> (k: Kernel)
     let raw = b.sub(r, shift);
     let term = b.mul(four, raw);
     let disc = b.add(one, term);
-    let out = b.max(disc, lower);
+    // The exact clamp takes the derivative of disc at equality.
+    let below = b.lt(disc, lower);
+    let out = b.where_(below, lower, disc);
     b.finish(out, Rank::Any)
 }
 
