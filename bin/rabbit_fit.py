@@ -955,9 +955,7 @@ def _fit_datasets(args, indata):
             for name, obs, var in columns:
                 suffix = "" if name is None else f"_{name}"
                 if t == -1:
-                    # Named Asimov data and their statistical variances come
-                    # from the model, independent of the selected observation.
-                    yield "results_asimov" + suffix, "asimov", obs, var if name is None else None, None
+                    yield "results_asimov" + suffix, "asimov", obs, None, None
                 elif t == 0:
                     yield "results" + suffix, "data", obs, var, None
                 else:
@@ -1058,12 +1056,9 @@ def _run_single_jax_dataset(
 
     if dataset_kind == "asimov":
         asimov_obs = np.asarray(fitter.expected_yield(profile=False, full=False), dtype=np.float64)
-        asimov_var = (
-            varnobs
-            if (varnobs is not None)
-            else (fitter.mc_variance_np if args.chisqVariance == "mc" else asimov_obs)
-        )
-        fitter.set_nobs(asimov_obs, asimov_var if fitter.chisqFit else None)
+        # The generated data carry no observed sum of squared weights.
+        # set_nobs uses the expectation, or MC variances when requested.
+        fitter.set_nobs(asimov_obs, None)
     else:
         fitter.set_nobs(nobs, varnobs)
         if dataset_kind == "toy":

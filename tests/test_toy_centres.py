@@ -181,3 +181,44 @@ def test_result_label_conflict_before_first_fit(collider):
     )
     with pytest.raises(ValueError, match="Duplicate fit result"):
         next(cli._fit_datasets(args, data))
+
+
+@pytest.mark.parametrize("variance", ["data", "mc"])
+def test_asimov_chi2_variance_is_independent_of_stored_data(tmp_path, variance):
+    import h5py
+    import hist
+    from rabbit import io_tools
+    from rabbit.tensorwriter import TensorWriter
+
+    cli = _load_rabbit_fit_module()
+    w = TensorWriter()
+    w.add_channel([hist.axis.Integer(0, 2, name="bin", flow=False)], "ch0")
+    nominal = np.array([100., 150.])
+    mc = np.array([29., 52.])
+    observed = np.array([235., 480.])
+    w.add_process(nominal, "rate", signal=True, variances=mc)
+    w.add_data(nominal, "ch0", variances=observed)
+    w.add_pseudodata(nominal, "column", "ch0")
+    card = str(w.write(tmp_path))
+
+    def run(label, *extra):
+        dest = tmp_path / label
+        assert cli.main([card, "-o", str(dest), "--chisqFit", "--chisqVariance", variance,
+                         "--allowNegativeParam", "--noBinByBinStat", "--unblind", ".*",
+                         "-t", "0", "-1", *extra]) == 0
+        with h5py.File(dest / "fitresults.hdf5") as f:
+            return {key: float(io_tools.get_fitresult(f, result)["parms"].get().variances()[0])
+                    for key, result in (("obs", "column" if extra else None),
+                                        ("model", "asimov_column" if extra else "asimov"))}
+
+    plain = run("unnamed")
+    named = run("named", "--pseudoData", "column")
+    # For a linear rate and independent Gaussian bins, the precision is
+    # the sum of squared prediction derivatives divided by bin variance.
+    def expected(v):
+        return 1. / np.sum(nominal**2 / v)
+
+    target = expected(mc if variance == "mc" else nominal)
+    assert plain["obs"] == pytest.approx(expected(mc if variance == "mc" else observed), rel=1.e-11)
+    assert named["model"] == pytest.approx(target, rel=1.e-11)
+    assert plain["model"] == pytest.approx(target, rel=1.e-11)

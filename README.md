@@ -54,6 +54,10 @@ Request each of `-1`, `0` and a positive count at most once. For example,
 `-t 0 -1 2` runs the observed fit, the Asimov fit and two toys for each
 selected column. The output key contains only that column's name.
 
+For `--chisqFit`, an Asimov fit uses the expected bin yields as variances.
+With `--chisqVariance mc` it uses the MC variances. The stored observation
+variances apply to the observed fit with `--chisqVariance data`.
+
 For Poisson fits with full gamma bin-by-bin statistics, every observed bin
 needs a nonnegative total rate, even when its count is zero. For example,
 if only negative yields contribute and their gamma centres require positive
