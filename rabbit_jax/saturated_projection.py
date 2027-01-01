@@ -212,9 +212,13 @@ def _stationary(fit, block, spectral=None):
         try:
             step, failed = cg(operator, gradient, maxiter=min(512, max(64, 2 * len(active))),
                               atol=0., rtol=1.e-7)
-            if failed or not np.isfinite(step).all():
+            if failed:
                 logger.warning("Matrix-free stationarity check failed (CG status %s). "
-                               "Retry with the postfit Hessian enabled.", failed)
+                               "If a dense Hessian fits in memory, try --minimizerMethod trust-exact.",
+                               failed)
+                return False
+            if not np.isfinite(step).all():
+                logger.warning("Matrix-free stationarity check returned a non-finite step.")
                 return False
             if np.linalg.norm(apply(step) - gradient) > 1.e-6 * np.linalg.norm(gradient):
                 logger.warning("Matrix-free stationarity check failed the residual test.")

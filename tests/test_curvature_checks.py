@@ -137,6 +137,13 @@ def test_matrix_free_stationarity(monkeypatch, caplog):
                         lambda op, g, **kw: (np.zeros_like(g), kw["maxiter"]))
     assert not _stationary(fit, None)
     assert "CG status 320" in caplog.text
+    assert "--minimizerMethod trust-exact" in caplog.text
+    assert "postfit Hessian enabled" not in caplog.text
+    caplog.clear()
+    monkeypatch.setattr("scipy.sparse.linalg.cg", lambda op, g, **kw: (np.full_like(g, np.nan), 0))
+    assert not _stationary(fit, None)
+    assert "non-finite step" in caplog.text
+    assert "CG status 0" not in caplog.text
     monkeypatch.setattr("scipy.sparse.linalg.cg", lambda op, g, **kw: (np.zeros_like(g), 0))
     assert not _stationary(fit, None)
     assert "failed the residual test" in caplog.text
