@@ -78,3 +78,67 @@ def test_stream(tmp_path, kind, folded, empty, monkeypatch):
                 slopes = slopes * (4. / 3.)
             want = slopes[:, :, pick] - responses[None, :, pick]
             np.testing.assert_allclose(read_h5_array(b["hlogk_folds_delta"]), want, atol=1.e-13)
+
+
+def wide_input(kind, n, width, k, dtype=np.float64):
+    """Synthetic active rows with real dense and CSR reference columns."""
+    from scipy.sparse import csr_array
+    from rabbit_jax.loo_writer import FoldedProcess
+    from rabbit_jax.writer_sparse import Block
+
+    writer = TensorWriter(sparse=True, systematic_type=kind, dtype=dtype)
+    writer._fold_count = k
+    systs = [f"s{i}" for i in range(width)]
+    bins = np.arange(n)
+    nominal = np.ones((k, n), dtype=dtype)
+    proc = FoldedProcess(None, nominal, nominal, None)
+    # Make a wide table without replicating all the source arrays in memory.
+    refs = np.array([np.where((bins + j) % 4, j + .125, 0.) for j in range(5)], dtype=dtype)
+    data = np.asarray((np.arange(k)[:, None] + .5) * (1 + bins[None, :] % 13), dtype=dtype)
+    cols = [csr_array(v[None, :]) if j == 1 else v for j, v in enumerate(refs)]
+    for s in systs:
+        proc.variations[s, 0] = data
+    writer._folded = {("x", "A"): proc}
+    writer.dict_logkavg = {"x": {"A": {s: cols[i % 5] for i, s in enumerate(systs)}}}
+    args = ([Block("x", "A", bins, bins)], nominal.sum(axis=0), systs)
+    return writer, args, data, refs
+
+
+@pytest.mark.parametrize("kind", ["normal", "log_normal"])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_wide_folds(tmp_path, kind, dtype, monkeypatch):
+    from rabbit_jax import writer_sparse as ws
+
+    n, width, k = 123, 2700, 3
+    writer, args, data, refs = wide_input(kind, n, width, k, dtype)
+    # The last work tile is short. Even a small HDF5 chunk must not force
+    # a fresh walk over all 2700 columns per few active rows.
+    writer.chunkSize = 64 * 1024
+    monkeypatch.setattr(ws, "_FOLD_TILE_BYTES", 103 * width * writer.dtype.itemsize)
+    scale_calls = []
+    orig = ws.vk.mcstat_loo_rescale
+
+    def count_scale(value, folds):
+        scale_calls.append(np.shape(value))
+        return orig(value, folds)
+
+    monkeypatch.setattr(ws.vk, "mcstat_loo_rescale", count_scale)
+    visits = []
+
+    class CountVisits(dict):
+        def items(self):
+            visits.append(1)
+            return super().items()
+
+    proc = writer._folded["x", "A"]
+    proc.variations = CountVisits(proc.variations)
+    with h5py.File(tmp_path / "wide.hdf5", "w") as f:
+        ws._write_folds(writer, f, *args)
+        ds = f["hlogk_folds_delta"]
+        assert ds.chunks[0] == writer.chunkSize // writer.dtype.itemsize
+        values = ds[:].reshape(k, n, width)
+        factor = k / (k - 1) if kind == "normal" else 1.
+        expected = factor * data[:, :, None] - refs[np.arange(width) % 5].T
+        np.testing.assert_array_equal(values, expected)
+    assert scale_calls == ([()] if kind == "normal" else [])
+    assert len(visits) == k * 2

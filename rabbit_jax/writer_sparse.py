@@ -4,7 +4,6 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import jax.numpy as jnp
 import numpy as np
 from scipy import sparse
 
@@ -231,6 +230,11 @@ def write(writer, f, channels, procs, systs):
         _write_folds(writer, f, blocks, norm, systs)
 
 
+# A work tile can span many compressed on-disk chunks. Coupling the two
+# budgets would repeat the Python variation loop for every tiny chunk.
+_FOLD_TILE_BYTES = 256 << 20
+
+
 def _write_folds(writer, f, blocks, norm, systs):
     from .io_and_aux import write_flat_in_chunks
 
@@ -264,7 +268,10 @@ def _write_folds(writer, f, blocks, norm, systs):
     ds = dataset(writer, f, "hlogk_folds_delta", (k, n, width))
     # A replica may have a response even if its average is zero. Work on
     # nominal support and bound temporary space by one tile or one wide row.
-    step = max(1, min(8 << 20, writer.chunkSize) // (max(1, width) * writer.dtype.itemsize))
+    step = max(1, _FOLD_TILE_BYTES // (max(1, width) * writer.dtype.itemsize))
+    # All additive columns share one scalar coefficient. Compute it once
+    # with the verified kernel and keep the template buffers on the host.
+    scale = np.asarray(vk.mcstat_loo_rescale(1., k), dtype=writer.dtype) if additive else None
     by_tile = {}
     for bl, proc in active:
         if not proc.variations:
@@ -288,12 +295,13 @@ def _write_folds(writer, f, blocks, norm, systs):
                         raise ValueError(f"Unsupported sparse folded response {s!r}")
                     values = data[r, bins]
                     if additive:
-                        values = np.asarray(vk.mcstat_loo_rescale(jnp.asarray(values), k))
-                    ref = take(common[s], bins) if s in common else 0.
+                        values = values * scale
+                    ref = gather(common[s], bins) if s in common else 0.
                     delta[entries, packed[s]] = values - ref
             if np.count_nonzero(delta):
                 off = (r * n + start) * width
                 ds[off:off + delta.size] = delta.ravel()
+            del delta
 
 
 def gather(column, bins):
