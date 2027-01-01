@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Optional
 
 import jax
@@ -67,23 +68,25 @@ def _sparse_windows(indptr, nproc, rows):
     return tuple(windows)
 
 
-def _stream_sparse(arrays, spec, vector, *, transpose=False):
+# Fitter setup also calls this outside the loss JIT. Pass COO arrays
+# explicitly at that boundary so the scan never captures a multi-GiB constant.
+@partial(jax.jit, static_argnames=("windows", "shape", "transpose"))
+def _stream_entries(data, columns, rows, windows, vector, shape, *, transpose=False):
     """Multiply by the packed residual or its transpose, one tile at a time.
 
     Recompute tile-local gathers in the reverse pass. Keeping the scan
     residuals for every window would reintroduce the card-sized scratch.
     """
-    data, columns, _, rows = arrays[2:6]
-    windows = jnp.asarray(spec.sparse_windows, dtype=jnp.int32)
-    limit = max(stop - start for _, start, stop in spec.sparse_windows)
-    shape = (spec.k_dim,) if transpose else (spec.n_rows, spec.nproc)
+    limit = max(stop - start for _, start, stop in windows)
+    idx_type = jnp.int64 if data.size > np.iinfo(np.int32).max else jnp.int32
+    windows = jnp.asarray(windows, dtype=idx_type)
 
     def step(i, acc):
         proc, start, stop = windows[i]
         # The final slice may overlap its predecessor. Ignore any padding,
         # including elements belonging to a different process.
-        base = jnp.minimum(start, jnp.int32(spec.s_nnz - limit))
-        index = base + jnp.arange(limit, dtype=jnp.int32)
+        base = jnp.minimum(start, idx_type(data.size - limit))
+        index = base + jnp.arange(limit, dtype=idx_type)
         valid = (index >= start) & (index < stop)
         val, col, row = (jax.lax.dynamic_slice_in_dim(a, base, limit)
                          for a in (data, columns, rows))
@@ -92,9 +95,26 @@ def _stream_sparse(arrays, spec, vector, *, transpose=False):
         return acc.at[row, proc].add(jnp.where(valid, val * vector[col], 0.))
 
     return jax.lax.fori_loop(
-        0, len(spec.sparse_windows), jax.checkpoint(step, prevent_cse=False),
+        0, len(windows), jax.checkpoint(step, prevent_cse=False),
         jnp.zeros(shape, dtype=vector.dtype),
     )
+
+
+def _stream_sparse(arrays, spec, vector, *, transpose=False):
+    data, columns, _, rows = arrays[2:6]
+    shape = (spec.k_dim,) if transpose else (spec.n_rows, spec.nproc)
+    return _stream_entries(
+        data, columns, rows, spec.sparse_windows, vector, shape, transpose=transpose,
+    )
+
+
+def coo_matvec(arrays, vector, n_rows):
+    """Contract a sparse card on nominal support without a full-size gather."""
+    data, columns, rows = arrays
+    if data.size < _STREAM_NNZ:
+        return jnp.zeros(n_rows, dtype=vector.dtype).at[rows].add(data * vector[columns])
+    windows = _sparse_windows((0, data.size), 1, 1)
+    return _stream_entries(data, columns, rows, windows, vector, (n_rows, 1))[:, 0]
 
 
 def build_hybrid_logk_from_host(

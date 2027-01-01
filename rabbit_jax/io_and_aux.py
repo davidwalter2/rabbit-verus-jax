@@ -1438,7 +1438,11 @@ class JaxFitInputData:
             if self.logk_folds is None:
                 self.logk_folds = read_h5_array(f["hlogk_folds"])
         if delta:
-            self.logk_folds_delta = read_h5_array(f["hlogk_folds_delta"])
+            from . import fold_input
+            ds = f["hlogk_folds_delta"]
+            self.logk_folds_delta = fold_input.read(ds, shape("hlogk_folds_delta"), self._fold_read_mode)
+            if self.logk_folds_delta is None:
+                self.logk_folds_delta = read_h5_array(ds)
 
     def _load_h5(
         self,

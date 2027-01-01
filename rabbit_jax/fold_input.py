@@ -45,7 +45,7 @@ class FoldBlocks:
 
     tiles: tuple
     rows_per_tile: int
-    bins: range
+    bins: range | np.ndarray
     tail: tuple
     codec: str
 
@@ -69,9 +69,23 @@ class FoldBlocks:
         raise TypeError("Read fold blocks by row. Use fold_read_mode='dense' for NumPy arrays.")
 
     def select(self, rows):
-        return replace(self, bins=self.bins[rows])
+        """Select increasing support indices without expanding any data tile."""
+        if isinstance(rows, slice):
+            if rows.step is not None and rows.step <= 0:
+                raise ValueError("Expected increasing fold bins")
+            return replace(self, bins=self.bins[rows])
+        ids = np.asarray(rows)
+        if (ids.ndim != 1 or ids.dtype.kind not in "iu" or np.any(ids < 0)
+                or np.any(ids >= len(self.bins)) or np.any(ids[1:] <= ids[:-1])):
+            raise ValueError("Invalid sparse fold row indices")
+        chosen = np.asarray(self.bins, dtype=np.int64)[ids]
+        chosen.setflags(write=False)
+        return replace(self, bins=chosen)
 
     def matrix(self, k, n, p, width):
+        if self.ndim == 3 and p == 1 and self.shape == (k, n, width):
+            # A sparse row already denotes a single (bin, process).
+            return replace(self, tail=(1, width))
         if self.shape[:3] != (k, n, p) or math.prod(self.shape[3:]) != width:
             raise ValueError("Inconsistent packed fold dimensions")
         return replace(self, tail=(p, width))
@@ -91,18 +105,28 @@ class FoldBlocks:
                     from lz4 import block
                     buf = block.decompress(buf)
             chunk = np.frombuffer(buf, dtype=np.float64).reshape(-1, *self.tail)
-            take = min(len(rows) - pos, (len(chunk) - first - 1) // rows.step + 1)
-            if take <= 0:
-                raise ValueError("Invalid fold block length")
-            out[pos:pos + take] = chunk[first:first + take * rows.step:rows.step]
-            pos += take
+            if isinstance(rows, range):
+                take = min(len(rows) - pos, (len(chunk) - first - 1) // rows.step + 1)
+                if take <= 0:
+                    raise ValueError("Invalid fold block length")
+                out[pos:pos + take] = chunk[first:first + take * rows.step:rows.step]
+                pos += take
+            else:
+                # Interleaved masks and shared rows leave holes in sorted
+                # support. Group each selection by the source tile.
+                base = tile * self.rows_per_tile
+                end = int(np.searchsorted(rows, base + len(chunk)))
+                if end <= pos:
+                    raise ValueError("Invalid sparse fold block length")
+                out[pos:end] = chunk[rows[pos:end] - base]
+                pos = end
 
     def __getitem__(self, key):
         fold, rows = key
         if not isinstance(rows, slice):
             raise TypeError("Select a contiguous or strided bin range")
         chosen = self.bins[rows]
-        if chosen.step <= 0:
+        if rows.step is not None and rows.step <= 0:
             raise ValueError("Expected increasing fold bins")
         if fold == slice(None):
             out = np.empty((len(self.tiles), len(chosen), *self.tail))
@@ -135,7 +159,7 @@ def read(dataset, shape, mode):
         if mode == "auto":
             return None
         raise ValueError("Compact fold input requires a flat or logical-shape HDF5 dataset")
-    if len(shape) not in (4, 5) or any(n <= 0 for n in shape) or math.prod(shape) != dataset.size:
+    if len(shape) not in (3, 4, 5) or any(n <= 0 for n in shape) or math.prod(shape) != dataset.size:
         raise ValueError("Invalid compact fold shape")
     k, n, *tail = shape
     width = math.prod(tail)

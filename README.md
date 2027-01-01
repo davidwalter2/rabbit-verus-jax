@@ -44,7 +44,8 @@ To keep the CUDA driver from initializing other GPUs on shared nodes, set
 `with rabbit_jax.response_shards.placement(options):` around input and model
 construction, fitting, and diagnostics when selecting a device subset.
 
-For dense delete-one cards, `--mcStatDebias kfold` keeps fold responses of
+With `--mcStatDebias kfold` the reader stores dense fold responses and
+sparse fold differences of
 4 GiB or more in lossless host blocks by default. It reads the HDF5 dataset
 once, then decodes small ranges during protection and hybrid packing.
 The reader uses LZ4 when available and falls back to zlib. Host memory still
@@ -52,8 +53,9 @@ depends on the compressed data, full-sample response and packed buffers.
 Use `--foldReadMode dense` for the original array layout or
 `--foldReadMode compact` to use blocks for smaller cards. Python callers
 get NumPy arrays by default and can opt in via
-`FitInputData(path, fold_read_mode="auto")`. Legacy multi-group and sparse
-cards keep their existing layouts.
+`FitInputData(path, fold_read_mode="auto")`. For sparse cards the packer
+keeps only observed cells with separate fold responses. Their support is
+unchanged on disk. Legacy multi-group cards keep their existing layout.
 
 Run your existing `rabbit` commands or Python imports unchanged:
 

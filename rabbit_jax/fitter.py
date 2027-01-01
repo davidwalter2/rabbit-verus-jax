@@ -503,15 +503,13 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 lk_sp: SparseTensorData = indata.logk
                 _sparse_loo.validate_response(self, lk_sp)
                 self._logk_is_sparse = True
-                if lk_sp.values.size > 0:
-                    self._lk_rows = jnp.asarray(lk_sp.indices[:, 0], dtype=jnp.int32)
-                    self._lk_cols = jnp.asarray(lk_sp.indices[:, 1], dtype=jnp.int32)
-                    self._lk_vals = jnp.asarray(lk_sp.values, dtype=self.dtype)
-                else:
-                    self._lk_rows = jnp.zeros((0,), dtype=jnp.int32)
-                    self._lk_cols = jnp.zeros((0,), dtype=jnp.int32)
-                    self._lk_vals = jnp.zeros((0,), dtype=self.dtype)
-                self._lk_nrows = int(lk_sp.dense_shape[0])
+                # Keep large COO arrays in dynamic model inputs. Closing
+                # over them embeds multi-gigabyte constants in each trace.
+                self._sparse_logk = (
+                    jnp.asarray(lk_sp.values, dtype=self.dtype),
+                    jnp.asarray(lk_sp.indices[:, 1], dtype=jnp.int32),
+                    jnp.asarray(lk_sp.indices[:, 0], dtype=jnp.int32),
+                )
             else:
                 lk_host_raw = np.asarray(indata.logk, dtype=np.float64)
                 if not lk_host_raw.flags["C_CONTIGUOUS"]:
@@ -1133,6 +1131,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             if self._logk_hybrid_spec is not None
             else self._logk_obs_2d_j
         )
+        if self._logk_is_sparse:
+            logk_obs = self._sparse_logk
         logk_folds = (
             self._logk_folds_hybrid_j
             if self._logk_folds_hybrid_spec is not None
@@ -1231,7 +1231,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         if self.sparse:
             mta = _rabbit_half_mthetaalpha(theta, self.symmetric_tensor) if self._has_logk else None
-            return _sparse_loo.expected(self, rnorm, mta, full=full)
+            return _sparse_loo.expected(self, rnorm, mta, logk_obs_2d_j, full=full)
         if not self._has_logk:
             return norm_dense_j[:nb] * rnorm
 

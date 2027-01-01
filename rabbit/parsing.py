@@ -285,7 +285,7 @@ def common_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--foldReadMode", choices=["dense", "compact", "auto"], default="auto",
-        help="Host storage for dense delete-one responses under --mcStatDebias kfold. "
+        help="Host storage for dense and sparse delete-one responses under --mcStatDebias kfold. "
         "Auto uses lossless blocks at 4 GiB and above. Compact forces hybrid packing.",
     )
     parser.add_argument("--mcStatFoldBound", default=0.0, type=float)

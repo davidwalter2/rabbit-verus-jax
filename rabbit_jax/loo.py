@@ -108,7 +108,7 @@ def replica_norms(fit, raw, logk, split, rnorm, theta, mta):
     """Contract split variations before applying sharing masks and bounds."""
     if fit.sparse:
         from . import sparse_loo
-        return sparse_loo.replicas(fit, raw, split, rnorm, theta, mta)
+        return sparse_loo.replicas(fit, raw, logk, split, rnorm, theta, mta)
     k = raw.shape[0]
     replicas = replica_nominals(raw)
     if not fit._has_logk:

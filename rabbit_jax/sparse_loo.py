@@ -47,6 +47,37 @@ def validate_response(fit, response):
         raise ValueError("Invalid sparse systematic response coordinates")
 
 
+def _prepare_delta(fit, delta, shared):
+    """Upload only the deltas that can change an observed prediction."""
+    from .fold_input import FoldBlocks
+    from .hybrid_logk import build_hybrid_logk_from_host
+
+    obs = fit._obs_support
+    if not isinstance(delta, FoldBlocks):
+        fit._logk_folds_obs_2d_j = jnp.asarray(delta[:, obs], dtype=fit.dtype)
+        fit._logk_folds_j = fit._logk_folds_obs_2d_j
+        return
+    if fit._disable_hybrid_logk:
+        raise ValueError("Compact sparse folds require hybrid packing")
+    selected = delta.select(obs)
+    if shared.any():
+        # The bound couples folds of the same cell only. A shared cell
+        # uses the full response for every replica, so its delta is zero.
+        active = np.flatnonzero(~shared)
+        if not len(active):
+            return
+        fit._loo_delta_rows = jnp.asarray(active, dtype=jnp.int32)
+        selected = selected.select(active)
+    k, n, width = selected.shape
+    if not n or not width:
+        return
+    packed = build_hybrid_logk_from_host(
+        selected, n_folds=k, nbins=n, nproc=1, k_dim=width, force=True,
+    )
+    fit._logk_folds_hybrid_j, fit._logk_folds_hybrid_spec, fit._logk_folds_indptr_h = packed
+    fit._logk_folds_j = fit._logk_folds_hybrid_j
+
+
 def prepare(fit, data, nf, vf, min_ks, max_dev, chunk, diagnostics):
     """Protect compact entries directly, including masked entries in the diagnostics."""
     k = len(nf)
@@ -74,8 +105,6 @@ def prepare(fit, data, nf, vf, min_ks, max_dev, chunk, diagnostics):
                 or delta.shape != (k, norm.nnz, len(syst))):
             raise ValueError("Invalid sparse MC-stat fold response shape or systematic indices")
         fit._loo_syst_idx = jnp.asarray(syst, dtype=jnp.int32)
-        fit._logk_folds_obs_2d_j = jnp.asarray(delta[:, idx], dtype=fit.dtype)
-        fit._logk_folds_j = fit._logk_folds_obs_2d_j
         if max_dev > 0.:
             step = min(chunk, max(1, (128 << 20) // (k * max(1, len(syst)) * 8)))
             for start in range(0, norm.nnz, step):
@@ -90,7 +119,11 @@ def prepare(fit, data, nf, vf, min_ks, max_dev, chunk, diagnostics):
                 peak = float(np.max(dev, where=~optout[part], initial=0.))
                 diagnostics["maximum"] = max(diagnostics.get("maximum", 0.), peak)
                 shared[part] = (dev > max_dev) & ~optout[part]
-    fit._loo_shared = jnp.asarray((optout | shared)[idx])
+    observed_shared = (optout | shared)[idx]
+    fit._loo_shared = jnp.asarray(observed_shared)
+    fit._loo_delta_rows = None
+    if delta is not None:
+        _prepare_delta(fit, delta, observed_shared)
     if fit.systematic_type == "log_normal":
         # Do not subtract one dominant fold from the sum. Each result needs
         # just one bin vector and one observed support vector.
@@ -118,8 +151,9 @@ def scatter(fit, values, *, full=False):
     return jnp.zeros(shape, dtype=values.dtype).at[rows, cols].set(values, unique_indices=True)
 
 
-def contracted(fit, mta, *, full=False):
-    vals = jnp.zeros_like(fit._norm_vals).at[fit._lk_rows].add(fit._lk_vals * mta[fit._lk_cols])
+def contracted(fit, mta, logk, *, full=False):
+    from .hybrid_logk import coo_matvec
+    vals = coo_matvec(logk, mta, fit._norm_vals.size)
     return vals if full else vals[fit._obs_support]
 
 
@@ -129,27 +163,37 @@ def scale(fit, full):
     return a[0 if a.shape[0] == 1 else rows, cols]
 
 
-def expected(fit, rnorm, mta, *, full):
+def expected(fit, rnorm, mta, logk, *, full):
     rows, cols = (fit._norm_rows, fit._norm_cols) if full else (fit._obs_rows, fit._obs_cols)
     r = rnorm[rows, cols]
     values = fit._norm_vals if full else fit._norm_vals[fit._obs_support]
     if mta is None:
         out = values * r
     elif fit.systematic_type == "normal":
-        out = vk.mcstat_fold_yield_normal(values, r, contracted(fit, mta, full=full), scale(fit, full))
+        out = vk.mcstat_fold_yield_normal(values, r, contracted(fit, mta, logk, full=full), scale(fit, full))
     else:
-        out = vk.mcstat_fold_yield_log_normal(values, r, contracted(fit, mta, full=full))
+        out = vk.mcstat_fold_yield_log_normal(values, r, contracted(fit, mta, logk, full=full))
     return scatter(fit, out, full=full)
 
 
-def replicas(fit, raw, split, rnorm, theta, mta):
+def replicas(fit, raw, logk, split, rnorm, theta, mta):
     """Evaluate the coupled shifts on observed support, before the per-bin reduction."""
     reps = loo.replica_nominals(raw)
     r = rnorm[fit._obs_rows, fit._obs_cols]
     if not fit._has_logk:
         return reps * r
-    base = contracted(fit, mta)
-    varied = base if split is None else base + split @ theta[fit._loo_syst_idx]
+    base = contracted(fit, mta, logk)
+    varied = base
+    if split is not None:
+        coeff = theta[fit._loo_syst_idx]
+        if fit._logk_folds_hybrid_spec is None:
+            varied = base + split @ coeff
+        else:
+            change = fit._logk_folds_matvec(split, coeff)[..., 0]
+            if fit._loo_delta_rows is not None:
+                change = jnp.zeros_like(reps).at[:, fit._loo_delta_rows].set(
+                    change, indices_are_sorted=True, unique_indices=True)
+            varied = base + change
     additive = scale(fit, False) if fit.systematic_type == "normal" else None
     return loo.shifted_replicas(fit, reps, r, base, varied, split is not None, additive=additive)
 
