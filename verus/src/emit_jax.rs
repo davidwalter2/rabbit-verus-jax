@@ -4,7 +4,7 @@
 //!
 //! 100% inside `verus!{}`: 0 `admit`, 0 `assume`, 0 `external_body`, 0 `assume_specification`.
 //! Verus statically proves:
-//!   - Every kernel ID `0..193` maps to a total signature.
+//!   - Every kernel ID `0..196` maps to a total signature.
 //!   - `Expr::Exp(_)` is statically unreachable on AD-safe kernels (`spec_ad_safe_expr`).
 //!   - `emit_module` is total and panic-free on all well-scoped, AD-safe kernels.
 
@@ -353,7 +353,7 @@ fn kernel_sig_90_130(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
 
 fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        130 <= name_id && name_id < 193,
+        130 <= name_id && name_id < 196,
 {
     if name_id == KID_MCSTAT_SPLIT_MEAT_COV_APPLY {
         ("mcstat_split_meat_cov_apply", vec!["v_val", "u_val", "vu_val", "vsum_val"])
@@ -475,6 +475,12 @@ fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
         ("cf_window_integrand", vec!["effective_t", "frequency", "dlo", "dhi", "s_re", "s_im", "phase_re", "phase_im"])
     } else if name_id == KID_CF_CONDITIONAL_DENSITY {
         ("cf_conditional_density", vec!["signal", "probability"])
+    } else if name_id == KID_CF_FLUCT_REAL {
+        ("cf_fluct_real", vec!["slope", "quadratic", "frequency", "d1_re", "d1_im", "d1_origin_im", "d2_im"])
+    } else if name_id == KID_CF_FLUCT_IMAG {
+        ("cf_fluct_imag", vec!["slope", "quadratic", "frequency", "d1_re", "d1_im", "d1_origin_re", "d2_re"])
+    } else if name_id == KID_CF_FLUCT_DELTA {
+        ("cf_fluct_delta", vec!["delta", "half_scale", "variance", "mass_factor"])
     } else if name_id == KID_POISSON_RESPONSE_NLL {
         ("poisson_response_nll", vec!["nexp", "nobs"])
     } else if name_id == KID_MCSTAT_LOO_SHARED_ADDITIVE {
@@ -486,7 +492,7 @@ fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
 
 fn kernel_signature(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        name_id < 193,
+        name_id < 196,
 {
     if name_id < 45 {
         kernel_sig_0_45(name_id)
@@ -672,7 +678,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
             let k = #[trigger] kernels@[i];
             spec_well_scoped_kernel(k)
                 && spec_ad_safe_kernel(k)
-                && k.name_id < 193
+                && k.name_id < 196
         },
 {
     let mut out: Vec<u8> = Vec::new();
@@ -703,7 +709,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
                 let k = #[trigger] kernels@[i];
                 spec_well_scoped_kernel(k)
                     && spec_ad_safe_kernel(k)
-                    && k.name_id < 193
+                    && k.name_id < 196
             },
         decreases nk - ki,
     {

@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import _verified_kernels as vk
-from . import cf_window
+from . import cf_fluctuation, cf_window
 
 
 ALPHA_UNIT = FBKG_UNIT = 1.e-3
@@ -336,7 +336,7 @@ class MassCFTerm:
         self.corr_form = corr_form
         self.corr_coeff_max, self.corr_a_max = float(corr_coeff_max), float(corr_a_max)
         self.corr_clip = float(corr_clip)
-        self.vpow = vpow
+        self.vpow = None if vpow is None else float(vpow)
         self.jensen_mode, self.jensen_scale = jensen_mode, float(jensen_scale)
         self.jensen_disc_floor = float(jensen_disc_floor)
         self.norm_window = norm_window
@@ -345,8 +345,12 @@ class MassCFTerm:
         self.norm_fixed = []
         if norm_window is None and norm is not None:
             raise ValueError("Resolution classes require norm_window")
-        if corr_form != "residual" or vpow is not None:
-            raise NotImplementedError("Unbinned fluctuation correction is not supported")
+        if corr_form not in ("residual", "fluctuation"):
+            raise ValueError("Expected residual or fluctuation for corr_form")
+        if self.vpow is not None and (corr_form != "fluctuation" or not np.isfinite(self.vpow)):
+            raise ValueError("vpow requires a finite exponent and corr_form='fluctuation'")
+        if not np.isfinite([self.corr_a_max, self.corr_coeff_max]).all():
+            raise ValueError("Correction bounds must be finite")
         if jensen_mode not in ("off", "shift", "exact"):
             raise ValueError("Invalid jensen_mode")
         if floor not in (None, "none", "raw", "clip", "softplus"):
@@ -364,11 +368,14 @@ class MassCFTerm:
             raise ValueError("jensen_s2 must be nonnegative")
         self._jensen = (jensen_mode != "off" and self.jensen_scale != 0.
                         and jensen_s2 is not None and bool(np.any(rows["s2"])))
+        if self.corr_form == "fluctuation":
+            cf_fluctuation.prepare(self, self._jensen)
+            self._jensen = False
         if self._jensen:
             rows.setdefault("mass", mobs + self.m_ref)
             if jensen_mode == "exact" and np.any(rows["mass"] == 0.):
                 raise ValueError("Jensen correction needs nonzero masses")
-        self._dyn_sigma = (a_res is not None and self.self_consistent_sigma
+        self._dyn_sigma = (corr_form == "residual" and a_res is not None and self.self_consistent_sigma
                            and bool(np.any(rows["a_res"])))
         self.families = []
         for fam in families:
@@ -525,6 +532,8 @@ class MassCFTerm:
             bound = self.corr_clip * sigma
             return _clip(x, -bound, bound)
 
+        if "mean_scale" in rows:
+            delta = vk.cf_fluct_delta(delta, .5 * self.jensen_scale, rows["s2"], rows["mean_scale"])
         if self._jensen:
             s2 = self.jensen_scale * rows["s2"]
             mass = rows["mass"]
@@ -555,6 +564,7 @@ class MassCFTerm:
                         re = v if re is None else re + v
                     else:
                         im = v if im is None else im + v
+        wr, wi = cf_fluctuation.correction(rows, aux, re, im, gaussian)
         if "up" in aux:
             if re is not None:
                 re = re @ aux["up"].T
@@ -563,12 +573,12 @@ class MassCFTerm:
         if gaussian is not None:
             g = vk.cf_resolution_log(gaussian[:, None], aux["t"][None, :])
             re = g if re is None else re + g
-        return (0. if re is None else re), (0. if im is None else im)
+        return (0. if re is None else re), (0. if im is None else im), wr, wi
 
     def _density(self, values, rows, aux):
         delta, sigma, logjac = self._residual(values, rows)
         t = aux["t"][None, :] / sigma[:, None]
-        sr, si = self._exponent(values, rows, aux)
+        sr, si, wr, wi = self._exponent(values, rows, aux)
         kr, ki = self.kernel.log_cf(values, t)
         if kr is not None:
             sr = sr + kr
@@ -582,7 +592,7 @@ class MassCFTerm:
                 pr, pi = jnp.interp(t, freq, re), jnp.interp(t, freq, im)
         else:
             pr, pi = rows.get("phi_re", 1.), rows.get("phi_im", 0.)
-        val = vk.cf_mass_integrand(t, delta[:, None], sr, si, pr, pi, 0., 0.)
+        val = vk.cf_mass_integrand(t, delta[:, None], sr, si, pr, pi, wr, wi)
         integral = jnp.sum(aux["dt"] * (val[:, 1:] + val[:, :-1]) * .5, axis=1)
         return integral / (np.pi * sigma), logjac
 

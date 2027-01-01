@@ -2,7 +2,7 @@
 
 # Other Verified Formulas — `Rabbit (Profile Likelihood Fits)`
 
-> **121 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **124 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 
 **Symbols:** $\eta$: Rapidity evolution exponent · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
 
@@ -1371,3 +1371,33 @@ $$
 - **Edge-case / AD guards:** when $\mathrm{probability} \le 0$, returns $1$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_cf_conditional_density`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `cf_fluct_real`
+*Real CF correction from centered phase slope and real and imaginary derivatives of the resolution exponent.*
+
+$$
+f(\mathrm{slope}, \mathrm{quadratic}, \mathrm{frequency}, d1_{\mathrm{re}}, d1_{\mathrm{im}}, d1_{\mathrm{origin\_im}}, d2_{\mathrm{im}}) = \mathrm{quadratic} \cdot \mathrm{frequency} \cdot \left(d2_{\mathrm{im}} + 2 \cdot d1_{\mathrm{re}} \cdot d1_{\mathrm{im}}\right) - \mathrm{slope} \cdot \left(d1_{\mathrm{im}} - d1_{\mathrm{origin\_im}}\right)
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 7 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_fluct_real`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `cf_fluct_imag`
+*Imaginary CF correction from centered magnitude slope and real and imaginary derivatives of the resolution exponent.*
+
+$$
+f(\mathrm{slope}, \mathrm{quadratic}, \mathrm{frequency}, d1_{\mathrm{re}}, d1_{\mathrm{im}}, d1_{\mathrm{origin\_re}}, d2_{\mathrm{re}}) = \mathrm{slope} \cdot \left(d1_{\mathrm{re}} - d1_{\mathrm{origin\_re}}\right) - \mathrm{quadratic} \cdot \mathrm{frequency} \cdot \left(d2_{\mathrm{re}} + d1_{\mathrm{re}}^2 - d1_{\mathrm{im}}^2\right)
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 7 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_fluct_imag`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `cf_fluct_delta`
+*Subtract the deterministic Jensen displacement in mass or transformed mass coordinates.*
+
+$$
+f(\mathrm{delta}, \mathrm{half}_{\mathrm{scale}}, \mathrm{variance}, \mathrm{mass}_{\mathrm{factor}}) = \mathrm{delta} - \mathrm{half}_{\mathrm{scale}} \cdot \mathrm{variance} \cdot \mathrm{mass}_{\mathrm{factor}}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_fluct_delta`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`

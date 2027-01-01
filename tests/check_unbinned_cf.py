@@ -35,6 +35,14 @@ def sample(cf, mode):
         extra.update(phik=(tt, phi.real, phi.imag), norm=norm,
                      norm_window=(-2., 1.7) if pull else (89.2, 92.5), norm_tpoints=257,
                      norm_window_sigma=pull)
+    elif mode in ("fluct", "fluct_v", "fluct_v_off"):
+        extra.update(phik=(tt, phi.real, phi.imag), corr_form="fluctuation",
+                     corr_a_max=.025, corr_coeff_max=.018, upsample=2,
+                     a_res=rng.uniform(-.04, .04, n), jensen_s2=rng.uniform(0., 1.e-4, n))
+        if mode.startswith("fluct_v"):
+            extra.update(vpow=.5, corr_mass=rng.uniform(88., 94., n))
+        if mode.endswith("_off"):
+            extra.update(jensen_mode="off", self_consistent_sigma=False)
     elif mode == "grid":
         grid = t[None, :] / sig[:, None]
         extra.update(phik_grid=(np.interp(grid, tt, phi.real), np.interp(grid, tt, phi.imag)))
@@ -82,7 +90,8 @@ if __name__ == "__main__":
     assert backend in ("tf", "jax")
     fields = ("density", "nll", "gradient", "hessian")
     results = {}
-    for mode in ("none", "grid", "shift", "exact", "window", "pull_window"):
+    for mode in ("none", "grid", "shift", "exact", "window", "pull_window",
+                 "fluct", "fluct_v", "fluct_v_off"):
         for key, value in zip(fields, evaluate(backend, mode), strict=True):
             assert np.all(np.isfinite(value))
             results[f"{mode}_{key}"] = value

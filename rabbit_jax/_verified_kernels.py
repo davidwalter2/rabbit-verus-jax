@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 193 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 196 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2327,6 +2327,39 @@ def cf_conditional_density(signal, probability):
     return _v4
 
 
+def cf_fluct_real(slope, quadratic, frequency, d1_re, d1_im, d1_origin_im, d2_im):
+    _v7 = (d1_im - d1_origin_im)
+    _v8 = (slope * _v7)
+    _v9 = 2.0
+    _v10 = (_v9 * d1_re)
+    _v11 = (_v10 * d1_im)
+    _v12 = (d2_im + _v11)
+    _v13 = (quadratic * frequency)
+    _v14 = (_v13 * _v12)
+    _v15 = (_v14 - _v8)
+    return _v15
+
+
+def cf_fluct_imag(slope, quadratic, frequency, d1_re, d1_im, d1_origin_re, d2_re):
+    _v7 = (d1_re - d1_origin_re)
+    _v8 = (slope * _v7)
+    _v9 = (d1_re * d1_re)
+    _v10 = (d1_im * d1_im)
+    _v11 = (d2_re + _v9)
+    _v12 = (_v11 - _v10)
+    _v13 = (quadratic * frequency)
+    _v14 = (_v13 * _v12)
+    _v15 = (_v8 - _v14)
+    return _v15
+
+
+def cf_fluct_delta(delta, half_scale, variance, mass_factor):
+    _v4 = (half_scale * variance)
+    _v5 = (_v4 * mass_factor)
+    _v6 = (delta - _v5)
+    return _v6
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2521,4 +2554,7 @@ __all__ = [
     "cf_jensen_logjac",
     "cf_window_integrand",
     "cf_conditional_density",
+    "cf_fluct_real",
+    "cf_fluct_imag",
+    "cf_fluct_delta",
 ]
