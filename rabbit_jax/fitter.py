@@ -40,6 +40,7 @@ from . import _verified_kernels as _vk
 from . import loo as _loo
 from . import sparse_loo as _sparse_loo
 from . import direct_loo as _direct_loo
+from . import packed_hessian as _packed_hessian
 from .direct_hessian import can_use_gauss_newton, gauss_newton_surrogate
 from . import bin_dgemm as _bd
 from .bbstat import JaxBinByBinStat, saturated_offset
@@ -240,6 +241,10 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.snapshot_interval = float(getattr(self.options, "snapshotInterval", 0.0) or 0.0)
         self.precondition = bool(getattr(self.options, "precondition", False))
         self.use_direct_hessian = not bool(getattr(self.options, "noDirectHessian", False))
+        self.hessian_packing = getattr(self.options, "hessianPacking", "off")
+        if self.hessian_packing not in ("off", "compact", "channel"):
+            raise ValueError("--hessianPacking must be off, compact or channel")
+        self._packing_support = None
         self.gn_warm_start = bool(getattr(self.options, "gnWarmStart", False))
         self.gn_warm_start_gtol = float(getattr(self.options, "gnWarmStartGtol", 1.e-1))
         self.gn_warm_start_maxiter = int(getattr(self.options, "gnWarmStartMaxiter", 150))
@@ -639,6 +644,13 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         if self._has_logk and not self._logk_is_sparse and lk_host_raw is not None:
             k_dim = self._logk_k_dim
             lk_obs_view = lk_host_raw[: self.nbins]
+            if (self.hessian_packing != "off" and self.use_direct_hessian
+                    and self.symmetric_tensor and self.systematic_type == "log_normal"
+                    and _packed_hessian.large_enough(self.nbins, self.nsyst)):
+                self._packing_support = _packed_hessian.scan(
+                    lk_obs_view.reshape(self.nbins, self.nproc, self.nsyst),
+                    self.hessian_packing, getattr(indata, "channel_info", {}) or {},
+                )
             hyb_obs = (
                 None
                 if self._disable_hybrid_logk
@@ -1825,6 +1837,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self._direct_loo_builders = {}
         self._direct_penalty = None
         self._direct_loo_windows = {}
+        self._packing_plans = {}
         self._direct_loo_over_budget = set()
         def _hessp_gn(x, p, *args):
             def objective(z):

@@ -143,6 +143,11 @@ def common_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--nDevices", default=1, type=int)
     parser.add_argument("--devices", default=None, type=int, nargs="+")
+    parser.add_argument("--hessianPacking", choices=("off", "compact", "channel"), default="off",
+                        help="Pack large symmetric log-normal full-sample Hessian products. "
+                             "Can change the summation order and the minimum in nonconvex fits.")
+    parser.add_argument("--packedHessian", dest="hessianPacking", action="store_const",
+                        const="compact", help="Alias for --hessianPacking compact.")
     parser.add_argument("--gnWarmStart", action="store_true",
                         help="Use the full-sample Gauss-Newton curvature before exact trust-region minimization.")
     parser.add_argument("--gnWarmStartGtol", type=float, default=1.e-1)

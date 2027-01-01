@@ -18,6 +18,7 @@ from . import _verified_dispatch as vd
 from . import _verified_kernels as vk
 from . import bin_dgemm as bd
 from . import loo
+from . import packed_hessian as packing
 from .direct_hessian import gauss_newton_surrogate
 
 logger = logging.getLogger(__name__)
@@ -166,8 +167,8 @@ def _factory(fit, mode, split, table, cb):
         fold, ifold, fspec = bd.make_bin_chunk_materializer(fit, is_folds=True, cb=cb)
         ptr_f = _pointers(ifold, fspec, cb, n, p, k)
 
-    def project(weights, d1, correction, l0, lf, pidx, coeff, pointers, pointers_f, prior):
-        def step(i, acc):
+    def project(weights, d1, correction, l0, lf, pidx, coeff, pointers, pointers_f, prior, plan):
+        def materialize(i):
             start = jnp.int32(i * cb)
             count = jnp.minimum(n - start, jnp.int32(cb))
             obs_ptr = pointers[i, 0]
@@ -192,21 +193,51 @@ def _factory(fit, mode, split, table, cb):
                 ].add(values)
             bins = jnp.minimum(start + jnp.arange(cb), n - 1)
             w = weights[:, bins, :].transpose(1, 0, 2)
+            return design, w
+
+        def step(i, acc):
+            design, w = materialize(i)
             # All padded design rows are zero, including the model rows.
             lhs = design.reshape(-1, nlin + ns)
             rhs = (w @ design).reshape(-1, nlin + ns)
             return acc + lhs.T @ rhs
 
-        h = jax.lax.fori_loop(
-            0, (n + cb - 1) // cb, step,
-            jnp.zeros((ns + nlin, ns + nlin), dtype=weights.dtype)
-        )
+        if plan is not None:
+            h = packing.project(plan, materialize, ns + nlin, weights.dtype)
+            h = jnp.where(jnp.all(jnp.isfinite(weights)), h, jnp.nan)
+        else:
+            h = jax.lax.fori_loop(
+                0, (n + cb - 1) // cb, step,
+                jnp.zeros((ns + nlin, ns + nlin), dtype=weights.dtype)
+            )
         if mode != "split":
             h = vk.direct_hessian_add_diag_prior(h, prior.at[nlin:].add(correction))
         return h
 
     wrap = jax.jit if getattr(fit.options, "jitCompile", True) else (lambda fn: fn)
     return wrap(project), ptr, ptr_f
+
+
+def _packable(fit, mode):
+    # Replica-specific response support can extend beyond the full sample.
+    return fit._packing_support is not None and (
+        fit.mcStatDebias == "none" or mode in ("gn", "meat", "ordinary", "fisher_full")
+    )
+
+
+def _packing_plan(fit, mode, table, cb):
+    if not _packable(fit, mode):
+        return None
+    if cb not in fit._packing_plans:
+        support = packing.with_model(fit._packing_support, table)
+        plan = packing.plan(support, cb)
+        fit._packing_plans[cb] = plan
+        if plan is not None:
+            logger.info("Packed %s Hessian, %d blocks, widths %s", fit.hessian_packing,
+                        len(plan), [len(b[1]) for b in plan])
+        else:
+            logger.info("Keeping the original Hessian products (insufficient packing savings).")
+    return fit._packing_plans[cb]
 
 
 def _evaluate(fit, mode, split, table, factors, cb, mt):
@@ -219,7 +250,8 @@ def _evaluate(fit, mode, split, table, factors, cb, mt):
     if table is not None:
         _, _, lin, _, pidx, coeff = table
         prior = jnp.concatenate([fit.cw[lin], prior])
-    h = project(*factors, mt[1], mt[3] if split else None, pidx, coeff, ptr, ptr_f, prior)
+    plan = _packing_plan(fit, mode, table, cb)
+    h = project(*factors, mt[1], mt[3] if split else None, pidx, coeff, ptr, ptr_f, prior, plan)
     return h.block_until_ready()
 
 
@@ -285,8 +317,9 @@ def assemble(fit, x, mode, *, return_jax=False):
     # fits and two-replica cards without a parameter-only regularizer.
     if not fit.use_direct_hessian:
         return None
-    if not (mode == "gn" or fit.systematic_type == "normal" or fit._regularizers
-            or (fit._use_loo and fit._n_folds > 2)):
+    usual = (mode == "gn" or fit.systematic_type == "normal" or fit._regularizers
+             or (fit._use_loo and fit._n_folds > 2))
+    if not usual and not _packable(fit, mode):
         return None
     if fit.mcStatDebias == "kfold":
         if not fit._use_loo or fit._norm_folds_j is None:
@@ -330,6 +363,8 @@ def assemble(fit, x, mode, *, return_jax=False):
     # cannot shrink this allocation. Synchronize to identify its failures.
     args = fit._current_args()
     try:
+        if not usual and _packing_plan(fit, mode, table, cb) is None:
+            return None
         if mode not in fit._direct_loo_builders:
             build = _local(fit, mode, split, None if table is None else table[3])
             if getattr(fit.options, "jitCompile", True):
