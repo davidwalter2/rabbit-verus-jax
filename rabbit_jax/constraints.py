@@ -1209,6 +1209,26 @@ def face_held_group_impact(
     return np.asarray(_vk.group_impact_from_solve(_vk_f64(vg), _vk_f64(sol)), dtype=np.float64)
 
 
+def _constraint_units(jac):
+    """Power-of-two row units from the largest floating derivative."""
+    size = np.max(np.abs(jac), axis=1, initial=0.)
+    if not np.isfinite(size).all():
+        raise ValueError("Non-finite constraint Jacobian")
+    _, exponents = np.frexp(size)
+    return np.ldexp(np.ones_like(size), np.where(size > 0., exponents - 1, 0))
+
+
+def _active_tolerances(jac, released):
+    """Use a fraction of the local unconstrained width for each bound."""
+    units = _constraint_units(jac)
+    rows = jac / units[:, None]
+    widths = np.linalg.norm(rows, axis=1)
+    if released is not None:
+        var = np.einsum("ij,ij->i", rows @ released, rows)
+        widths = np.sqrt(np.where(var > 0., var, widths**2))
+    return units * (1.e-5 * widths)
+
+
 def active_faces(
     grad: np.ndarray,
     cval: np.ndarray,
@@ -1216,7 +1236,7 @@ def active_faces(
     lower: np.ndarray,
     upper: np.ndarray,
     floating: np.ndarray | Sequence[int] | Sequence[bool],
-    active_tol: float,
+    active_tol: float | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Identify active rows at a point, their multipliers ``mu``, and sides."""
     g = np.asarray(grad, dtype=np.float64).reshape(-1)
@@ -1289,7 +1309,7 @@ def face_held_covariance(
     floating_mask: np.ndarray | Sequence[int] | Sequence[bool] | None = None,
     floating: np.ndarray | Sequence[int] | Sequence[bool] | None = None,
     cov_base: np.ndarray | None = None,
-    active_tol: float = 1e-6,
+    active_tol: float | None = 1e-6,
 ) -> dict[str, Any]:
     """Face-held and released covariance, EDMs, and active-face KKT summary.
 
@@ -1297,7 +1317,8 @@ def face_held_covariance(
     1. ``face_held_covariance(grad, hess, cval, jac, constraint_hessian, lb, ub, labels, floating_mask=None, active_tol=1e-6)``
     2. Upstream ``face_held_covariance(grad, hess, cval, jac, lower, upper, labels, constraint_hessian, floating=None, cov_base=None, active_tol=1e-5)``
     and keyword arguments with either ``lb``/``ub`` or ``lower``/``upper``, and
-    ``floating_mask`` or ``floating``.
+    ``floating_mask`` or ``floating``. Pass ``active_tol=None`` to use the
+    solver's width-dependent tolerance instead of the absolute API default.
     """
     # Resolve positional arguments cleanly across both signatures
     if args:
@@ -1318,7 +1339,7 @@ def face_held_covariance(
             if len(args) > 4 and floating_mask is None and floating is None:
                 floating_mask = args[4]
             if len(args) > 5:
-                active_tol = float(args[5])
+                active_tol = None if args[5] is None else float(args[5])
         else:
             # Signature (2) upstream: (lower, upper, labels, constraint_hessian[, floating[, cov_base[, active_tol]]])
             if lb is None and lower is None:
@@ -1334,8 +1355,10 @@ def face_held_covariance(
             if len(args) > 5 and cov_base is None:
                 cov_base = args[5]
             if len(args) > 6:
-                active_tol = float(args[6])
+                active_tol = None if args[6] is None else float(args[6])
 
+    if active_tol is not None and not (np.isfinite(active_tol) and active_tol >= 0.):
+        raise ValueError("active_tol must be finite and nonnegative")
     lo_val = lb if lb is not None else lower
     up_val = ub if ub is not None else upper
     fl_val = floating_mask if floating_mask is not None else floating
@@ -1367,10 +1390,10 @@ def face_held_covariance(
         C[np.ix_(F, F)] = CF
         return C
 
-    active, mu, side = active_faces(g, c, J, lo, up, F, active_tol)
-
     gF = g[F]
     Hi = _chol_inv(H[np.ix_(F, F)])
+    tolerance = _active_tolerances(J[:, F], Hi) if active_tol is None else active_tol
+    active, mu, side = active_faces(g, c, J, lo, up, F, tolerance)
     out: dict[str, Any] = {
         "cov_released": None if Hi is None else embed(Hi),
         "edm_released": None if Hi is None else _edm_quad(gF, Hi),
@@ -1733,7 +1756,7 @@ def solve_trust_constr(
     initial_tr_radius: float | None = None,
     preconditioner: Any = None,
     max_release_rounds: int = WARM_RELEASE_ROUNDS,
-    active_tol: float = 1e-5,
+    active_tol: float | None = None,
     compute_postfit: bool = True,
     compute_hessian: bool | None = None,
     on_iterate: Callable[[np.ndarray], None] | None = None,
@@ -1759,6 +1782,8 @@ def solve_trust_constr(
       leg, takes a Newton release step along :func:`release_direction` with
       backtracking, and falls back to a cold release leg only if needed.
     """
+    if active_tol is not None and not (np.isfinite(active_tol) and active_tol >= 0.):
+        raise ValueError("active_tol must be finite and nonnegative")
     x_init = np.asarray(x0, dtype=np.float64).reshape(-1).copy()
     n = x_init.shape[0]
     fmask = _floating_bool_mask(n, floating_mask)
@@ -1884,6 +1909,26 @@ def solve_trust_constr(
         eval_c_hvp = None  # type: ignore[assignment]
         eval_c_hess = None  # type: ignore[assignment]
 
+    # A constraint written as 2**-60 * x >= 0 must not look satisfied
+    # at x = -1. Use fixed row units for the entire solve, including
+    # warm starts and releases. Report values and multipliers in the
+    # caller's units. Changing the scale during a leg would give the
+    # solver a Jacobian inconsistent with its constraint values.
+    if has_constraints:
+        _, initial_jac = eval_c_val_jac(x_init)
+        units = _constraint_units(initial_jac)
+        with np.errstate(over="raise"):
+            lower, upper = comp.lower / units, comp.upper / units
+
+        def solver_jac(x):
+            values, jac = eval_c_val_jac(x)
+            return values / units, jac / units[:, None]
+
+        def solver_hvp(x, v):
+            return eval_c_hvp(x, v / units)
+    else:
+        solver_jac = solver_hvp = None
+
     # Decide warm-start usage
     use_warm = False
     if has_constraints and warm_start_mode != "off":
@@ -1914,7 +1959,7 @@ def solve_trust_constr(
         if pc is None:
             start = x_curr
             objective, product = eval_loss_grad, eval_hessp
-            values_jac, weighted_hvp = eval_c_val_jac, eval_c_hvp
+            values_jac, weighted_hvp = solver_jac, solver_hvp
         else:
             if pc.n != n or any(not np.all(fmask[b.idx]) for b in pc.blocks):
                 raise ValueError("Preconditioner must act only on floating parameters")
@@ -1928,11 +1973,11 @@ def solve_trust_constr(
                 return pc.hessp_to_internal(p, lambda q: eval_hessp(pc.to_physical(y), q))
 
             def values_jac(y):
-                vals, jac = eval_c_val_jac(pc.to_physical(y))
+                vals, jac = solver_jac(pc.to_physical(y))
                 return vals, pc.jac_to_internal(jac)
 
             def weighted_hvp(y, v):
-                op = eval_c_hvp(pc.to_physical(y), v)
+                op = solver_hvp(pc.to_physical(y), v)
 
                 def matvec(p):
                     return pc.hessp_to_internal(p.reshape(n), op.matvec)
@@ -1947,8 +1992,8 @@ def solve_trust_constr(
                 values_jac,
                 weighted_hvp,
                 start,
-                comp.lower,
-                comp.upper,
+                lower,
+                upper,
                 comp.labels,
                 hold_feasible=(tc_start == "cold"),
             )
@@ -1969,6 +2014,11 @@ def solve_trust_constr(
         if tc_start == "warm" and warm_barrier is not None:
             opts.setdefault("initial_barrier_parameter", float(warm_barrier))
             opts.setdefault("initial_barrier_tolerance", float(warm_barrier))
+        elif scipy_cons:
+            # The default SciPy barrier may stop well inside a binding
+            # inequality before the activity tolerance is reached.
+            opts.setdefault("initial_barrier_parameter", WARM_INITIAL_BARRIER)
+            opts.setdefault("initial_barrier_tolerance", WARM_INITIAL_BARRIER)
 
         def fit_point(y: np.ndarray) -> np.ndarray:
             """Restore fitter coordinates and the original frozen values."""
@@ -2015,9 +2065,9 @@ def solve_trust_constr(
         nonlocal x_curr
         assert comp is not None and eval_c_val_jac is not None
         f0, g = eval_loss_grad(x_curr)
-        c, J = eval_c_val_jac(x_curr)
+        c, J = solver_jac(x_curr)
         rows, side, _, _, bad = classify_near_rows(
-            g, c, J, comp.lower, comp.upper, floating=floating_idx
+            g, c, J, lower, upper, floating=floating_idx
         )
         if not np.any(bad):
             return False
@@ -2038,7 +2088,7 @@ def solve_trust_constr(
         )
 
         def violation(cv: np.ndarray) -> float:
-            return float(np.max(_constraint_violation(cv, comp.lower, comp.upper)))
+            return float(np.max(_constraint_violation(cv, lower, upper)))
 
         v0 = violation(c)
         x_base = x_curr.copy()
@@ -2047,7 +2097,7 @@ def solve_trust_constr(
             cand[~fmask] = x_init[~fmask]
             ft, _ = eval_loss_grad(cand)
             ct = np.asarray(c_val_jit(jnp.asarray(cand, dtype=jnp.float64)), dtype=np.float64).reshape(-1)
-            if ft < f0 and violation(ct) <= v0:
+            if ft < f0 and violation(ct / units) <= v0:
                 x_curr = cand
                 loss_history.append(ft)
                 return True
@@ -2063,16 +2113,16 @@ def solve_trust_constr(
         warm_info = {"legs": [], "releasing": [], "barrier": None}
         for rnd in range(max_release_rounds + 1):
             _, g = eval_loss_grad(x_curr)
-            c, J = eval_c_val_jac(x_curr)
-            wb = centred_barrier(g, c, J, comp.lower, comp.upper, floating=floating_idx)
+            c, J = solver_jac(x_curr)
+            wb = centred_barrier(g, c, J, lower, upper, floating=floating_idx)
             if warm_info["barrier"] is None:
                 warm_info["barrier"] = wb
             _run_leg("warm", warm_barrier=wb)
             warm_info["legs"].append("warm")
             _, g_after = eval_loss_grad(x_curr)
-            c_after, J_after = eval_c_val_jac(x_curr)
+            c_after, J_after = solver_jac(x_curr)
             bad = releasing_rows(
-                g_after, c_after, J_after, comp.lower, comp.upper, comp.labels,
+                g_after, c_after, J_after, lower, upper, comp.labels,
                 floating=floating_idx,
             )
             if not bad:
@@ -2131,6 +2181,9 @@ def solve_trust_constr(
         multipliers = np.zeros(len(comp.lower), dtype=np.float64)
     else:
         multipliers = np.zeros(0, dtype=np.float64)
+
+    if has_constraints:
+        multipliers = multipliers / units
 
     if preconditioner is not None:
         # Report the same physical KKT residual as an untransformed fit.

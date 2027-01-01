@@ -179,7 +179,7 @@ def _default_options(**overrides: Any) -> SimpleNamespace:
         constraints=[],
         expectSignal=None,
         globalImpactsFromJVP=True,
-        activeTol=1e-6,
+        activeTol=None,
     )
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -3692,6 +3692,10 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             meat_mode = "observed"
         return value, g, bread, meat_mode
 
+    def _constraint_active_tol(self) -> Optional[float]:
+        tol = getattr(self.options, "constraintActiveTol", getattr(self.options, "activeTol", None))
+        return None if tol is None else float(tol)
+
     def compute_postfit_covariances(
         self, cov_mode: Optional[str] = None, *, keep_external_cov: bool = False
     ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
@@ -3745,14 +3749,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             b_sym = 0.5 * (bread + bread.T)
             b_sym[~fmask, :] = 0.0
             b_sym[:, ~fmask] = 0.0
-            active_tol = float(
-                getattr(
-                    self.options,
-                    "constraintActiveTol",
-                    getattr(self.options, "activeTol", 1e-5),
-                )
-                or 1e-5
-            )
+            active_tol = self._constraint_active_tol()
             pf = face_held_covariance(
                 g,
                 b_sym,
@@ -4010,14 +4007,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             else:
                 eff_compute_hessian = not eff_no_hessian
                 eff_compute_postfit = not eff_no_hessian
-            active_tol = float(
-                getattr(
-                    self.options,
-                    "constraintActiveTol",
-                    getattr(self.options, "activeTol", 1e-5),
-                )
-                or 1e-5
-            )
+            active_tol = self._constraint_active_tol()
             periodic = None
             if self.snapshot_file and self.snapshot_interval > 0.0:
                 periodic = _FitterCallback(

@@ -527,3 +527,128 @@ def test_wide_face_product_matches_accurate_sum(precision, monkeypatch):
     expected = np.array([[fsum(r * col) for col in a.T] for r in w])
     assert expected[-1, 0] == 2.**-70
     np.testing.assert_array_equal(constraints._face_product(w, a), expected)
+
+
+@pytest.mark.parametrize("warm", [False, True])
+@pytest.mark.parametrize("power", [-80, 0, 60])
+def test_constraint_solver_preserves_row_units(warm, power):
+    from rabbit_jax.constraints import solve_trust_constr
+
+    # x >= 0 binds with multiplier 1. The other bound, y >= 0, is slack.
+    unit = 2.**power
+    rows = np.array([[unit, 0., 0.], [0., 1./unit, 0.]])
+    constraint = LinearConstraint(rows, lower=[0., 0.], names=["x", "y", "z"])
+    result = solve_trust_constr(
+        lambda v: .5 * ((v[0]+1.)**2 + 4.*(v[1]-.5)**2),
+        np.array([.5, .1, 3.]), [constraint], parms=["x", "y", "z"],
+        floating_mask=[True, True, False], warm_start=warm)
+    assert result["success"]
+    np.testing.assert_allclose(result["x"], [0., .5, 3.], atol=1.e-5)
+    np.testing.assert_array_equal(result["constraint_jacobian"], rows)
+    np.testing.assert_array_equal(result["constraint_values"], rows @ result["x"])
+    assert result["multipliers"][0]*unit == pytest.approx(-1., abs=1.e-5)
+    pf = result["postfit"]
+    np.testing.assert_allclose(pf["cov_held"], np.diag([0., .25, 0.]), atol=1.e-12)
+    assert len(pf["active"]) == 1
+    assert pf["active"][0]["multiplier"]*unit == pytest.approx(1., abs=1.e-5)
+    assert pf["active"][0]["release_dnll"] == pytest.approx(.5, abs=1.e-5)
+    assert pf["edm_tangent"] < 1.e-10
+
+
+def test_constraint_distance_uses_released_width_or_absolute_override():
+    # Both rows are the same absolute distance from their bounds.
+    # Their released widths differ by a factor of 100.
+    def check(tol):
+        return face_held_covariance(
+            np.ones(2), np.diag([1.e-4, 1.]), np.full(2, 1.e-4), np.eye(2),
+            lower=np.zeros(2), upper=np.full(2, np.inf), active_tol=tol)
+
+    np.testing.assert_array_equal(check(None)["cov_held"], np.diag([0., 1.]))
+    np.testing.assert_array_equal(check(1.e-5)["cov_held"], np.diag([1.e4, 1.]))
+    np.testing.assert_array_equal(check(1.e-3)["cov_held"], np.zeros((2, 2)))
+
+
+def test_constraint_units_on_reload(tmp_path, monkeypatch):
+    writer = TensorWriter()
+    writer.add_channel([SimpleAxis(name="bin", size=2)])
+    writer.add_data(np.array([200., 100.]), "ch0")
+    names = ["s0", "s1"]
+    for name, rate in zip(names, 100.*np.eye(2)):
+        writer.add_process(rate, name, signal=True)
+    card = str(writer.write(tmp_path))
+
+    class Limits:
+        @staticmethod
+        def parse_args(indata):
+            # The first rate is capped at 1. The second is well below 2.
+            return LinearConstraint(np.diag([2.**60, 2.**-60]), upper=[2.**60, 2.**-59],
+                                    names=names, indata=indata)
+
+    monkeypatch.setitem(helpers.BASELINE_CONSTRAINTS, "Limits", Limits)
+    cli = _load_rabbit_fit_module()
+
+    def run(label, *flags):
+        dest = tmp_path / label
+        assert cli.main([card, "-o", str(dest), "-t", "0", "--unblind", ".*",
+                         "--allowNegativeParam", "--noBinByBinStat", "--covMode", "observed",
+                         "--minimizerMethod", "trust-constr", "--constraints", "Limits", *flags]) == 0
+        path = dest / "fitresults.hdf5"
+        with h5py.File(path) as h:
+            result = io_tools.get_fitresult(h)
+            assert result["status"] == 0
+            np.testing.assert_allclose(result["parms"].get().values(), [1., 1.], atol=1.e-6)
+            if "--noHessian" not in flags:
+                assert result["covstatus"] == 3
+                np.testing.assert_allclose(result["cov"].get().values(), np.diag([0., .01]), atol=1.e-7)
+        return str(path)
+
+    run("direct")
+    saved = run("first", "--noHessian", "--noEDM")
+    run("second", "--noFit", "--externalPostfit", saved)
+
+
+@pytest.mark.parametrize("power", [-80, 60])
+def test_curved_constraint_units_after_preconditioning(power):
+    from rabbit.preconditioner import Preconditioner
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    unit = 2.**power
+    start = np.array([.5, .8])
+    pc = Preconditioner.from_hessian(np.diag([1., 3.]), start, [[0, 1]])
+    limit = NonlinearConstraint(lambda x: unit*(x[0]-.5*(x[1]-.5)**2), lower=0.)
+    result = solve_trust_constr(
+        lambda x: .5*((x[0]+1.)**2+3.*(x[1]-.5)**2), start, [limit], preconditioner=pc)
+    assert result["success"]
+    np.testing.assert_allclose(result["x"], [0., .5], atol=1.e-5)
+    assert result["multipliers"][0]*unit == pytest.approx(-1., abs=1.e-5)
+    pf = result["postfit"]
+    assert pf["active"][0]["multiplier"]*unit == pytest.approx(1., abs=1.e-5)
+    # The bound contributes one unit to the tangential curvature of three.
+    np.testing.assert_allclose(pf["cov_held"], np.diag([0., .25]), atol=1.e-6)
+
+
+@pytest.mark.parametrize("power", [-80, 60])
+def test_activity_with_no_released_covariance(power):
+    unit = 2.**power
+    args = (np.array([1., 0.]), np.diag([-1., 4.]), np.array([3.e-6*unit]),
+            np.array([[unit, 0.]]))
+    bounds = ([0.], [np.inf], ["row"])
+    for extra in [(np.zeros((2, 2)), *bounds, None, None),
+                  (*bounds, None, None, None, None)]:
+        result = face_held_covariance(*args, *extra)
+        assert result["cov_released"] is None
+        np.testing.assert_array_equal(result["cov_held"], np.diag([0., .25]))
+    with pytest.raises(ValueError):
+        face_held_covariance(*args, *bounds, active_tol=0.)
+
+
+@pytest.mark.parametrize("value", ["-1", "inf", "nan"])
+def test_invalid_active_tolerance(value, capsys):
+    from rabbit_jax.constraints import solve_trust_constr
+
+    with pytest.raises(SystemExit) as exc:
+        _load_rabbit_fit_module().main(["missing.hdf5", "--constraintActiveTol", value])
+    assert exc.value.code == 2
+    assert "--constraintActiveTol must be finite and nonnegative" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="active_tol"):
+        solve_trust_constr(lambda v: v[0]**2, np.ones(1), [], active_tol=float(value))

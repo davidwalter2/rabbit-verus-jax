@@ -1667,6 +1667,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                      and not args.prefitOnly and args.mcStatDebias == "none"):
         args.covMode = parser.get_default("covMode")
     _validate_supported_options(args, parser)
+    if args.constraintActiveTol is not None:
+        if not (np.isfinite(args.constraintActiveTol) and args.constraintActiveTol >= 0.):
+            parser.error("--constraintActiveTol must be finite and nonnegative.")
+    elif not args.constraints:
+        # Keep the metadata of ordinary fits compatible with saved plot labels.
+        args.constraintActiveTol = 1.e-5
     if any(t < -1 for t in args.toys):
         parser.error("-t expects -1 for Asimov, 0 for observations or a positive toy count.")
     # Every positive count starts at toy 1, so two counts overlap.

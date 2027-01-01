@@ -301,7 +301,12 @@ def common_parser() -> argparse.ArgumentParser:
     parser.add_argument("-m", "--mapping", nargs="+", action="append", default=[])
     parser.add_argument("--compositeMapping", action="store_true")
     parser.add_argument("-r", "--regularization", nargs="+", action="append", default=[])
-    parser.add_argument("--constraintActiveTol", type=float, default=1e-5)
+    parser.add_argument(
+        "--constraintActiveTol", type=float, default=None,
+        help="Absolute distance to a binding constraint in the row's own units. "
+             "By default use 1e-5 of its unconstrained width, or the gradient norm "
+             "times 1e-5 if no released covariance is available.",
+    )
     parser.add_argument("--constraints", nargs="+", action="append", default=[])
     return parser
 

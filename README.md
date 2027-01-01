@@ -374,6 +374,21 @@ def _external_rates_jvp(primals, tangents):
     return val, jnp.einsum("bpk,k->bp", jac, t)
 ```
 
+The constrained solver rescales each row by a fixed power of two from
+its initial derivatives in floating parameters. It uses a small initial
+barrier on cold starts so a binding inequality can reach its boundary.
+The reported values, derivatives and multipliers stay in the input units.
+
+By default, the fit and covariance recovery count a bound as reached
+within `1e-5` of its local unconstrained standard deviation. If the
+released covariance is unavailable, the tolerance is `1e-5` times
+the norm of that row's gradient in floating parameters.
+`--constraintActiveTol VALUE` specifies an absolute tolerance in the
+original units of every row. For example, `--constraintActiveTol 1e-5`
+selects the previous CLI tolerance. Direct calls to
+`face_held_covariance` retain their absolute default and accept
+`active_tol=None` for the new rule.
+
 When a constraint binds, the gradient can point across the boundary
 even at a minimum. The constrained EDM uses the gradient along the
 active faces and the inverse Lagrangian curvature in those directions.
