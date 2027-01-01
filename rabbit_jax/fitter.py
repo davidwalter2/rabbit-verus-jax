@@ -117,6 +117,8 @@ _CARD_VARIANCE = object()
 class CurvatureError(ValueError):
     """The floating-parameter curvature cannot define a postfit covariance."""
 
+    failed_block: Optional[np.ndarray] = None
+
 
 def _default_options(**overrides: Any) -> SimpleNamespace:
     defaults = dict(
@@ -3591,9 +3593,11 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                     inverse = sl.cho_solve(factor, np.eye(active.size), check_finite=False)
                 except np.linalg.LinAlgError as exc:
                     self.status = 1
-                    raise CurvatureError(
+                    error = CurvatureError(
                         f"Postfit curvature is not positive definite on {active.size} floating parameters"
-                    ) from exc
+                    )
+                    error.failed_block = b_act
+                    raise error from exc
                 cov_act = 0.5 * (inverse + inverse.T)
                 if not np.isfinite(cov_act).all():
                     self.status = 1

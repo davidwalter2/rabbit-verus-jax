@@ -3,7 +3,7 @@
 The parent model remains at its fitted point. The child inserts unit bin
 scales between the parent's model parameters and the systematic parameters.
 """
-from copy import deepcopy
+from copy import copy
 import logging
 
 import jax
@@ -61,7 +61,7 @@ def _augment(parent, ids, mapping_tag, path, info):
     fit = JaxFitter(
         parent.indata, composite, parent.options, do_blinding=parent.blinding.enabled,
         regularizer=(None if reg is None else lambda x: reg(x[keep])),
-        regularizers=deepcopy(parent.regularizers),
+        regularizers=[copy(reg) for reg in parent.regularizers],
     )
     fit.snapshot_file = saturated_snapshot_path(path, mapping_tag)
     fit.set_nobs(parent.nobs_np.copy(), None if parent.varnobs_np is None
@@ -82,7 +82,18 @@ def _augment(parent, ids, mapping_tag, path, info):
     fit.frozen_mask[psi] = False
     fit._has_frozen = bool(fit.frozen_mask.any())
     fit.frozen_params = list(parent.frozen_params)
-    fit.arm_regularizers()
+    # Keep immutable observable anchors (e.g. SVD's prefit nexp0). Only
+    # parameter indices must be recalculated after inserting the scales.
+    if parent.regularizers and not parent._regularizers_armed:
+        raise ValueError("Initialize regularizers on the parent before testing projections")
+    for cloned in fit.regularizers:
+        if getattr(cloned, "needs_observables", True):
+            if hasattr(cloned, "set_layout"):
+                cloned.set_layout(fit.parms)
+        else:
+            cloned.set_expectations(fit._to_physical_x(jnp.asarray(fit.x)), None,
+                                    parms=fit.parms)
+    fit._regularizers_armed = True
     if parent._mcstat_asimov_on:
         # Evaluate the new scales' centering terms at the actual generator,
         # even if a subsequent fit changed the nuisance coordinates.
@@ -122,10 +133,7 @@ def _extra_variance(fit):
 
 def _null_curvature(fit):
     bread = fit.fisher_curvature() if fit.covMode == "fisher" else fit.loss_hess()
-    if fit.mcStatDebias == "continuousM":
-        meat = bread + fit.mcstat_M
-    else:
-        meat = fit.mcstat_meat()
+    meat = fit.mcstat_meat()
     if not fit.bbstat.enabled:
         meat = meat + _extra_variance(fit)
     return bread, meat
@@ -154,6 +162,10 @@ def _projection_check(fit, psi):
 def run(parent, output_indices, n_groups=None, *, mapping_tag="projected",
         parent_snapshot_path=None, channel_info=None, no_hessian=False):
     """Fit a nested alternative and return the likelihood ratio and diagnostics."""
+    from .fitter import CurvatureError
+
+    if parent.mcStatDebias == "continuousM":
+        raise ValueError("Free projected bin scales can make the continuousM objective unbounded")
     ids = _indices(parent, output_indices)
     if n_groups is not None and n_groups != sum(int(a.max()) + 1 for a in ids.values()):
         raise ValueError("n_groups does not match the projected channels")
@@ -182,14 +194,38 @@ def run(parent, output_indices, n_groups=None, *, mapping_tag="projected",
     if not np.isfinite(minimum) or minimum > main + 1.e-8:
         logger.warning("Skipping %s, saturated minimization failed to improve the parent", mapping_tag)
         return result
+    optimizer_status = fit.status
     if not no_hessian:
         try:
-            result["edm"], result["covariance"] = fit._compute_cov_and_edm()
-        except (ValueError, np.linalg.LinAlgError) as exc:
-            # Exact degeneracies with the original analysis parameters are
-            # allowed. The ratio only needs the two minimized objective values.
+            edm, cov = fit._compute_cov_and_edm()
+            # An exactly degenerate scale can produce a tiny positive pivot
+            # from rounding. Do not export the resulting spurious covariance.
+            block = fit.bread
+            if fit._has_frozen:
+                active = np.flatnonzero(~fit.frozen_mask)
+                block = block[np.ix_(active, active)]
+            cond = np.linalg.norm(block, 1) * np.linalg.norm(fit.cov_curv, 1)
+            if np.isfinite(cond) and cond * np.finfo(float).eps * len(block) < 1.:
+                result["edm"], result["covariance"] = edm, cov
+            else:
+                fit.cov = fit.cov_curv = None
+                fit.edmval = np.nan
+                logger.warning("Covariance numerically singular for %s", mapping_tag)
+        except CurvatureError as exc:
+            # Only a flat direction can be harmless. Reject negative
+            # curvature, non-finite derivatives and invalid EDM as before.
+            if exc.failed_block is None:
+                logger.warning("Invalid projected curvature for %s (%s)", mapping_tag, exc)
+                return result
+            eig = np.linalg.eigvalsh(exc.failed_block)
+            if abs(eig[0]) > len(eig) * np.finfo(float).eps * np.max(np.abs(eig)):
+                logger.warning("Indefinite projected curvature for %s", mapping_tag)
+                return result
+            fit.status = optimizer_status
+            fit.cov = fit.cov_curv = None
+            fit.edmval = np.nan
             logger.warning("Covariance unavailable for %s (%s)", mapping_tag, exc)
-    converged = fit.status == 0 if result["edm"] is None else 0. <= result["edm"] < 1.e-5
+    converged = optimizer_status == 0 if result["edm"] is None else 0. <= result["edm"] < 1.e-5
     if not converged:
         logger.warning("Skipping %s, saturated optimizer has not converged", mapping_tag)
         return result

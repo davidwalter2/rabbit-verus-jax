@@ -1288,6 +1288,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = make_parser()
     args = parser.parse_args(argv)
     _validate_supported_options(args, parser)
+    if args.computeSaturatedProjectionTests:
+        if args.mcStatDebias == "continuousM":
+            parser.error("Saturated projection tests are unbounded with --mcStatDebias continuousM.")
+        if args.noFit and not args.externalPostfit:
+            parser.error("Saturated projection tests need a fitted point. Supply --externalPostfit with --noFit.")
     if (args.noHessian and args.mcStatDebias != "none"
             and args.mcStatDebiasCov != "curvature"
             and (args.scan is not None or args.significance is not None)):

@@ -180,3 +180,98 @@ def test_penalty_and_anchors():
                                atol=1.e-10)
     with pytest.raises(ValueError, match="n_groups"):
         fit.run_projected_saturated_fit(GROUPS, 3)
+
+
+@pytest.mark.parametrize("debiased", [False, True])
+def test_flat_scale(debiased):
+    # The yield depends on mu times the two bin scales. At the Asimov
+    # point the gradient vanishes and the floating Hessian is singular.
+    norm = np.full((4, 1), 16.)
+    card = FitInputData.from_arrays(
+        procs=["sig"], signals=["sig"], data_obs=norm[:, 0], norm=norm,
+        sumw2=norm, logk=np.zeros((4, 1, 0)))
+    if debiased:
+        card.norm_folds = np.repeat(norm[None] / 4, 4, axis=0)
+        card.sumw2_folds = card.norm_folds.copy()
+        card.mcstat_fold_k = 4
+        card.mcstat_fold_logk = "leave_one_out"
+        card.mcstat_fold_variation_policy = "shared_per_bin"
+    opts = _default_options(noBinByBinStat=True, mcStatDebias="kfold" if debiased else "none")
+    fit = JaxFitter(card, Mu(card), opts)
+    fit.minimize()
+    result = fit.run_projected_saturated_fit(GROUPS, 2)
+    assert result["fitter"].status == 0
+    assert result["edm"] is None and result["covariance"] is None
+    assert result["deviance"] == pytest.approx(0., abs=1.e-9)
+    assert np.isfinite(result["nll_sat"])
+    if debiased:
+        assert result["mcstat_pvalue"] == pytest.approx(1., abs=1.e-6)
+
+
+def test_unbounded_continuous_m():
+    fit = fixed()
+    fit.mcStatDebias = "continuousM"
+    with pytest.raises(ValueError, match="continuousM"):
+        fit.run_projected_saturated_fit(GROUPS)
+    for options, text in [
+        (["--mcStatDebias", "continuousM"], "continuousM"),
+        (["--noFit"], "--externalPostfit"),
+    ]:
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).parents[1] / "bin/rabbit_fit.py"),
+             "unused-input", "--computeSaturatedProjectionTests", *options],
+            capture_output=True, text=True)
+        assert result.returncode == 2
+        assert text in result.stderr.splitlines()[-1]
+
+
+def test_reuse_prefit_anchors():
+    from rabbit.mappings.mapping import BaseMapping
+    from rabbit.regularization.insitu import InSituEfficiencyBound
+    from rabbit.regularization.svd import SVD
+    from tests.test_insitu_bound import data as bundle
+
+    card = _card(2)
+    card.auxiliary = bundle(2, labels=["sig", "tilt"]).auxiliary
+    mapping = BaseMapping(card)
+    svd = SVD(mapping)
+    bound = InSituEfficiencyBound(mapping, card.dtype, indata=card)
+    fit = JaxFitter(card, Mu(card, allowNegativeParam=True),
+                    _default_options(noBinByBinStat=True), regularizers=[svd, bound])
+    fit.defaultassign()
+    anchor = svd.nexp0
+    fit.x[:] = [1.1, -.45]
+    assert not np.allclose(anchor, fit.expected_yield(profile=False))
+    child, _ = sat._augment(fit, {"ch0": GROUPS}, "penalty", None, card.channel_info)
+    svdc, boundc = child.regularizers
+    assert svdc is not svd and boundc is not bound
+    assert svdc.indata is card and svdc.mapping is boundc.mapping is mapping
+    assert svdc.nexp0 is svd.nexp0 is anchor
+    np.testing.assert_array_equal(bound._sorted_pos_np, [0, 1])
+    np.testing.assert_array_equal(boundc._sorted_pos_np, [0, 3])
+    np.testing.assert_allclose(child.reduced_nll(), fit.reduced_nll(), atol=1.e-10)
+    np.testing.assert_allclose(child.loss_val_grad()[1][[0, 3]], fit.loss_val_grad()[1],
+                               atol=1.e-10)
+
+
+@pytest.mark.parametrize("failure", ["negative", "nonfinite", "optimizer"])
+def test_failed_fit_without_curvature(monkeypatch, failure):
+    from rabbit_jax.fitter import CurvatureError
+    parent = fixed()
+    child, psi = sat._augment(parent, {"ch0": GROUPS}, "bad", None, parent.indata.channel_info)
+    monkeypatch.setattr(sat, "_augment", lambda *a: (child, psi))
+
+    def fail():
+        child.status = 1
+        error = CurvatureError("test")
+        if failure == "negative":
+            error.failed_block = np.diag([1., -1.])
+        elif failure == "optimizer":
+            error.failed_block = np.diag([1., 0.])
+        raise error
+
+    if failure == "optimizer":
+        monkeypatch.setattr(child, "minimize", lambda **kw: setattr(child, "status", 1))
+    monkeypatch.setattr(child, "_compute_cov_and_edm", fail)
+    result = parent.run_projected_saturated_fit(GROUPS)
+    assert np.isnan(result["deviance"]) and result["covariance"] is None
