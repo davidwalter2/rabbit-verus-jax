@@ -668,6 +668,36 @@ def _add_expected_hists_to_bucket(
         )
 
 
+def _prepare_external_impacts(fitter: Any, args: Any, plan: Any) -> None:
+    """Restore the curvature and MC-stat split used by a fresh fit."""
+    if fitter.constraints or fitter.cov_curv is not None:
+        # Constrained fits use the held covariance. A scan or significance
+        # calculation may also have recovered the curvature already.
+        return
+    if not plan.use_sandwich_cov:
+        # The saved matrix is the response. Traditional impacts use the
+        # Hessian to separate data and bin-by-bin statistics.
+        if args.doImpacts and (plan.debias_active or fitter.bbstat.enabled):
+            if args.noHessian:
+                raise ValueError("Splitting statistical impacts requires curvature. Remove --noHessian.")
+            fitter.bread = fitter._postfit_bread(plan)[2]
+        if plan.debias_active:
+            fitter.cov_curv = fitter.cov
+            fitter.mcstat_extra_var = np.zeros(fitter.npar)
+        return
+    if not (plan.debias_active or args.globalImpacts):
+        return
+    if args.noHessian:
+        raise ValueError("Impacts for a saved sandwich covariance need curvature. Remove --noHessian.")
+    # Keep the loaded covariance, parameters and fit diagnostics unchanged.
+    with fitter._profile_state():
+        _, bread, response, _ = fitter.compute_postfit_covariances(
+            cov_mode=plan.effective_cov_mode.value, keep_external_cov=True
+        )
+        extra = fitter.mcstat_extra_var
+    fitter.bread, fitter.cov_curv, fitter.mcstat_extra_var = bread, response, extra
+
+
 def _save_hists(
     args: Any,
     mappings: Sequence[Any],
@@ -1073,6 +1103,17 @@ def _run_single_jax_dataset(
             if not write_cov:
                 covstatus = 0
                 logger.warning("No complete postfit covariance available for this result")
+            histograms = bool(args.saveHists and mappings)
+            split_impacts = args.doImpacts or args.globalImpacts or (histograms and args.computeHistImpacts)
+            full_cov = (split_impacts or args.gaussianGlobalImpacts
+                        or (args.globalAsymImpacts and args.globalAsymImpactsLinearWarmstart)
+                        or (histograms and (args.computeHistGaussianImpacts or args.computeHistErrors
+                                            or args.computeHistCov or args.computeVariations
+                                            or (args.saveHistsPerProcess and args.computeHistErrorsPerProcess))))
+            if full_cov and not write_cov:
+                raise ValueError("Requested impacts or histogram uncertainties require a complete postfit covariance")
+            if split_impacts:
+                _prepare_external_impacts(fitter, args, plan)
         out: dict[str, Any] = {
             "param_names": all_names,
             "poi_names": poi_names,

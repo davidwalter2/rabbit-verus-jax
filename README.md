@@ -82,7 +82,10 @@ cover a scan target yet be incomplete for a histogram. If required rows
 or curvature are unavailable, the program warns and omits the affected
 histogram χ². A parameter-only snapshot with `--noFit` needs both Hessian
 and EDM calculations enabled to recover its covariance. An incomplete
-matrix is omitted from the saved output.
+matrix is omitted from the saved output. Impacts and histogram uncertainties
+require a complete covariance. When using `--noFit --externalPostfit`,
+leave Hessians enabled to recover the split into data and bin-by-bin
+contributions, including the extra MC-stat term for de-biased fits. This works with or without a scan.
 Use `--noChi2` to omit these tests.
 
 For de-biased fits, `--gaussianGlobalImpacts` and

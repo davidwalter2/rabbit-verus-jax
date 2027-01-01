@@ -652,3 +652,101 @@ def test_profiled_chi2_needs_a_postfit_response(case, tmp_path, monkeypatch, cap
                 assert np.isfinite(widths[0]) and np.isnan(widths[1])
         fit.load_fitresult(exported)
         assert not fit.external_cov_loaded and fit.external_cov_mask is None
+
+
+@pytest.mark.parametrize("debias,mode,cov_mode", [
+    ("kfold", "curvature", "fisher"), ("kfold", "sandwich", "fisher"),
+    ("none", "curvature", "fisher"), ("none", "curvature", "sandwich"),
+])
+def test_reload_impact_consistency(debias, mode, cov_mode, tmp_path, monkeypatch):
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    import h5py
+    import hist
+    from rabbit import io_tools
+    cli = _load_rabbit_fit_module()
+    captured = {}
+
+    add_hist = cli._add_expected_hists_to_bucket
+
+    class Bins(_Identity):
+        channel_info = {"ch0": {"axes": [hist.axis.Integer(0, 4, name="bin", flow=False)]}}
+
+        def get_data(self, counts, **kwargs):
+            return counts, counts, np.diag(counts)
+
+    def capture(*a, **kw):
+        if not kw["prefit"]:
+            captured.update(kw)
+        add_hist(*a, **kw)
+
+    monkeypatch.setattr(cli, "_save_observed_hists", lambda *a: None)
+    monkeypatch.setattr(cli, "_add_expected_hists_to_bucket", capture)
+
+    def run(extras):
+        from tests.test_loo_parity import _card
+        captured.clear()
+        card = _card(4)
+        fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
+            mcStatDebias=debias, mcStatDebiasCov=mode, covMode=cov_mode, allowNegativeParam=True,
+            binByBinStatMode="lite", binByBinStatType="gamma",
+        ))
+        fit.set_nobs(card.data_obs)
+        args = cli.make_parser().parse_args([
+            "input.hdf5", "--saveHists", "--covMode", cov_mode,
+            "--mcStatDebias", debias, "--mcStatDebiasCov", mode,
+            "--doImpacts", "--globalImpacts", "--computeHistImpacts",
+            "--computeHistErrors", "--computeHistCov", "--computeHistGaussianImpacts",
+            "--gaussianGlobalImpacts", *extras,
+        ])
+        out = cli._run_single_jax_dataset(
+            fit, fit.indata, args, dataset_kind="data", nobs=fit.indata.data_obs,
+            varnobs=None, do_blinding=False, mappings=[Bins()],
+        )
+        return fit, out, captured.copy()
+
+    original, control, h0 = run([])
+    path = tmp_path / "results.h5"
+    io_tools.write_fitresults_hdf5(path, {"results": control}, {})
+
+    for flags in ([], ["--scan", "sig", "--scanPoints", "1"]):
+        restored, result, h1 = run(["--externalPostfit", str(path), "--noFit", *flags])
+        np.testing.assert_array_equal(restored.x, original.x)
+        np.testing.assert_array_equal(restored.cov, original.cov)
+        assert h1["has_mcstat_extra"] == h0["has_mcstat_extra"] == (debias == "kfold")
+        for key in ("impact_group_labels", "global_impact_group_labels"):
+            assert result[key] == control[key]
+            if debias == "kfold":
+                assert result[key][-2:] == ["mcStatDebias", "mcStat"]
+        for key in ("impacts", "impacts_grouped", "global_impacts", "global_impacts_grouped",
+                    "gaussian_global_impacts", "gaussian_global_impacts_grouped"):
+            np.testing.assert_allclose(result[key], control[key], rtol=1.e-10, atol=1.e-13)
+        for key in ("impacts", "impacts_grouped", "gaussian_impacts", "gaussian_impacts_grouped",
+                    "var", "cov"):
+            np.testing.assert_allclose(h1[key], h0[key], rtol=1.e-10, atol=1.e-13)
+        assert result["mappings"]["bins"]["chi2"] == pytest.approx(
+            control["mappings"]["bins"]["chi2"], rel=1.e-10)
+
+    copy = tmp_path / "copy.h5"
+    io_tools.write_fitresults_hdf5(copy, {"results": result}, {})
+    with h5py.File(copy) as f:
+        saved_result = io_tools.get_fitresult(f)
+        channel = saved_result["mappings"]["bins"]["channels"]["ch0"]
+        for key, labels in (("impacts_grouped", "impact_group_labels"),
+                            ("global_impacts_grouped", "global_impact_group_labels")):
+            grouped = saved_result[key].get()
+            assert list(grouped.axes["impacts"]) == control[labels]
+            np.testing.assert_allclose(grouped.values(), control[key], rtol=1.e-10, atol=1.e-13)
+        hist_imp = channel["hist_postfit_inclusive_global_impacts_grouped"].get()
+        assert list(hist_imp.axes["impacts"]) == original.global_impact_group_labels(
+            has_mcstat_extra=(debias == "kfold"))
+        np.testing.assert_allclose(hist_imp.values(), h0["impacts_grouped"], rtol=1.e-10, atol=1.e-13)
+
+    # These outputs require the full matrix, even when a scan only uses
+    # one target and its coverage check has succeeded.
+    path = tmp_path / "partial.h5"
+    with h5py.File(path, "w") as saved:
+        saved["x"] = original.x[:1]
+        saved["parms"] = np.asarray(original.parms[:1], dtype="S")
+        saved["cov"] = original.cov[:1, :1]
+    with pytest.raises(ValueError, match="complete postfit covariance"):
+        run(["--externalPostfit", str(path), "--noFit", "--scan", "sig", "--scanPoints", "1"])

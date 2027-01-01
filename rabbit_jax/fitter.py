@@ -3528,9 +3528,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Compute `(edm, bread, cov_curv, cov_reported)` via Verus-verified `FitDispatchPlan`."""
         plan = self._postfit_plan(cov_mode)
         if keep_external_cov and not (
-            self.external_cov_loaded and plan.debias_active and plan.use_sandwich_cov
+            self.external_cov_loaded and plan.use_sandwich_cov
         ):
-            raise ValueError("Preserving external covariance requires an adjusted MC-stat profile")
+            raise ValueError("Preserving external covariance requires a saved sandwich covariance")
         active = np.where(~self.frozen_mask)[0]
 
         _, g, bread, meat_mode = self._postfit_bread(plan)
