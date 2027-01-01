@@ -682,8 +682,8 @@ def _save_hists(
     @functools.cache
     def residual_modes():
         if gaussian_response is not None:
-            return fitter._residual_response_modes(fitter.cov, response=gaussian_response)
-        return fitter._residual_response_modes(fitter.cov)
+            return fitter._residual_response_modes(None, response=gaussian_response)
+        return fitter._residual_response_modes(None)
 
     has_mcstat_extra = bool(
         (not prefit)
@@ -1058,6 +1058,21 @@ def _run_single_jax_dataset(
         systgroupidxs = [list(map(int, idxs)) for idxs in indata.systgroupidxs]
 
         write_cov = (not bool(args.noHessian)) or bool(getattr(fitter, "external_cov_loaded", False))
+        if args.noFit and not args.prefitOnly and not plan.recompute_cov:
+            # Never turn prefit entries left over from a partial or parameter-only
+            # snapshot into a complete covariance on a subsequent reload.
+            if not fitter.external_cov_loaded:
+                write_cov = False
+                variances_rep.fill(np.nan)
+            else:
+                missing = ~fitter.external_cov_mask
+                changed = fitter.frozen_mask & (np.diag(cov_raw) != 0.)
+                if np.any(missing | changed):
+                    write_cov = False
+                    variances_rep[missing | changed] = np.nan
+            if not write_cov:
+                covstatus = 0
+                logger.warning("No complete postfit covariance available for this result")
         out: dict[str, Any] = {
             "param_names": all_names,
             "poi_names": poi_names,

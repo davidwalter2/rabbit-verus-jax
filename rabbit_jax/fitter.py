@@ -916,14 +916,17 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Diagonal prefit covariance matrix."""
         return np.diag(self.prefit_variance(unconstrained_err=unconstrained_err))
 
+    def _clear_external_covariance(self) -> None:
+        self.external_cov_loaded = False
+        self.external_cov_mask = None
+
     def defaultassign(self) -> None:
         self.xdefaultassign()
         self.bbstat.beta0_default_assign()
         self.bbstat.beta_default_assign()
         if self.blinding.enabled:
             self.blinding.arm(False)
-        self.external_cov_loaded = False
-        self.external_cov_mask = None
+        self._clear_external_covariance()
         self.cov = self.prefit_covariance()
         self.cov_curv = self.bread = self.mcstat_extra_var = None
         self._invalidate_lin_cache()
@@ -992,8 +995,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         1:1 with upstream `Fitter.load_fitresult`. Supports both snapshot files
         (`x`, `parms` datasets) and full fitresult files (`results[_<key>]`).
         """
-        self.external_cov_loaded = False
-        self.external_cov_mask = None
+        self._clear_external_covariance()
         cov_ext: Optional[np.ndarray] = None
 
         with h5py.File(str(fitresult_file), "r") as fext:
@@ -3598,6 +3600,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             edm = float(pf.get("edm_tangent", 0.0) or 0.0)
             self.bread = bread
             self.cov_curv = cov_curv
+            self._clear_external_covariance()
             self.cov = cov_rep
             self.edmval = edm
             self.mcstat_extra_var = None
@@ -3703,6 +3706,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         self.bread = bread
         self.cov_curv = cov_curv
+        if not keep_external_cov:
+            self._clear_external_covariance()
         self.cov = cov_rep
         self.edmval = edm
         self.mcstat_extra_var = (
@@ -3821,6 +3826,10 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             else bool(no_edm)
         )
 
+        # An external fit can seed this minimization. It cannot supply
+        # postfit covariance for the new minimum, even with --noHessian.
+        self._clear_external_covariance()
+        self.cov_curv = self.bread = self.mcstat_extra_var = None
         if self.constraints:
             validate_minimizer_method(m, bool(self.constraints))
             self._last_minimizer_method = m
@@ -4062,7 +4071,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Isolate profile fits, including their freeze and postfit state."""
         keys = ("x", "x0", "frozen_mask", "frozen_params", "_has_frozen", "cov", "cov_curv",
                 "bread", "mcstat_extra_var", "minimizer_result", "status", "edmval",
-                "_last_minimizer_method", "snapshot_file")
+                "_last_minimizer_method", "snapshot_file", "external_cov_loaded", "external_cov_mask")
         saved = {k: getattr(self, k) for k in keys}
         beta = self.bbstat.beta if self.bbstat.enabled else None
         try:

@@ -76,9 +76,13 @@ the minimum, reported parameter covariance and saturated test unchanged.
 
 The mixed derivatives are evaluated in batches once per output dataset
 with eligible mappings. For a saved sandwich covariance, use the same
-curvature mode as in the fit. The fitter recovers the inverse curvature
-at the saved point. Missing covariance rows or disabled Hessians prevent
-that calculation and the affected histogram test is omitted with a warning.
+curvature mode and frozen parameters as in the original fit. The fitter
+recovers inverse curvature at the saved point. A partial covariance may
+cover a scan target yet be incomplete for a histogram. If required rows
+or curvature are unavailable, the program warns and omits the affected
+histogram χ². A parameter-only snapshot with `--noFit` needs both Hessian
+and EDM calculations enabled to recover its covariance. An incomplete
+matrix is omitted from the saved output.
 Use `--noChi2` to omit these tests.
 
 For de-biased fits, `--gaussianGlobalImpacts` and

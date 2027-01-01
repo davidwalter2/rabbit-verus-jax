@@ -573,3 +573,82 @@ def test_saved_gaussian_impact_cli_reuses_response(tmp_path, monkeypatch):
     np.testing.assert_allclose(hists[False]["gaussian_impacts_grouped"], ref[-1], rtol=1.e-11)
     assert np.all(np.isfinite(hists[True]["gaussian_impacts"]))
     np.testing.assert_allclose(result["mappings"]["bins"]["chi2"], 392.0837655732777, rtol=1.e-10)
+
+
+@pytest.mark.parametrize("case", ["partial_scan", "partial_significance", "snapshot_no_hessian",
+                                  "snapshot_no_edm", "refit_no_hessian", "refit", "frozen"])
+def test_profiled_chi2_needs_a_postfit_response(case, tmp_path, monkeypatch, caplog):
+    import h5py
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    cli = _load_rabbit_fit_module()
+    fit = _debiased(4, "lite", batch=None)
+    fit.covMode = "fisher"
+    if case == "refit_no_hessian":
+        fit.mcStatDebiasCov = "curvature"
+    path = tmp_path / "previous.h5"
+    n = 1 if case.startswith("partial") or case == "refit" else fit.npar
+    with h5py.File(path, "w") as saved:
+        saved["x"] = fit.x[:n]
+        saved["parms"] = np.asarray(fit.parms[:n], dtype="S")
+        if not case.startswith("snapshot"):
+            saved["cov"] = np.eye(n) * .25
+
+    extras = {
+        "partial_scan": ["--noFit", "--scan", "sig", "--scanPoints", "1"],
+        "partial_significance": ["--noFit", "--significance", "sig"],
+        "snapshot_no_hessian": ["--noFit", "--noHessian"],
+        "snapshot_no_edm": ["--noFit", "--noEDM"],
+        "refit_no_hessian": ["--noHessian"], "refit": [],
+        "frozen": ["--noFit"],
+    }
+    args = cli.make_parser().parse_args([
+        "input.hdf5", "--saveHists", "--externalPostfit", str(path), "--covMode", "fisher",
+        "--mcStatDebias", "kfold", "--mcStatDebiasCov", fit.mcStatDebiasCov, *extras[case],
+    ])
+    fit.options.noHessian = args.noHessian
+    fit.options.noEDM = args.noEDM
+    if case == "frozen":
+        fit.freeze_params("tilt")
+
+    class Bins(_Identity):
+        def get_data(self, counts, **kwargs):
+            return counts, counts, np.diag(counts)
+
+    monkeypatch.setattr(cli, "_save_observed_hists", lambda *a: None)
+    monkeypatch.setattr(cli, "_add_expected_hists_to_bucket", lambda *a, **kw: None)
+    result = cli._run_single_jax_dataset(
+        fit, fit.indata, args, dataset_kind="data", nobs=fit.indata.data_obs,
+        varnobs=None, do_blinding=False, mappings=[Bins()],
+    )
+    output = result["mappings"]["bins"]
+    assert np.isfinite(output["chi2_prefit"])
+    if case == "refit":
+        assert np.isfinite(output["chi2"])
+        assert not fit.external_cov_loaded and fit.external_cov_mask is None
+    else:
+        assert "chi2" not in output
+        assert result["cov"] is None and result["covstatus"] == 0
+        if case.startswith("snapshot"):
+            assert np.isnan(result["variances"]).all()
+        if case.startswith("partial"):
+            assert np.isfinite(result["variances"][0]) and np.isnan(result["variances"][1])
+        assert "Failed to compute chi2" in caplog.text
+        if case == "refit_no_hessian":
+            assert not fit.external_cov_loaded and fit.external_cov_mask is None
+        if case.startswith("partial"):
+            assert fit.external_cov_loaded
+            np.testing.assert_array_equal(fit.external_cov_mask, [True, False])
+        # A second pass must not reinterpret the missing rows as a
+        # complete postfit covariance. Exercise both HDF5 backends.
+        from rabbit import io_tools
+        exported = tmp_path / "copy.hdf5"
+        io_tools.write_fitresults_hdf5(exported, {"results": result}, {})
+        with h5py.File(exported) as saved:
+            reread = io_tools.get_fitresult(saved)
+            assert "cov" not in reread
+            if case.startswith("partial"):
+                widths = reread["parms"].get().variances()
+                assert np.isfinite(widths[0]) and np.isnan(widths[1])
+        fit.load_fitresult(exported)
+        assert not fit.external_cov_loaded and fit.external_cov_mask is None
