@@ -848,6 +848,9 @@ class JaxFitter(ObservableUncertaintyMixin):
         var_mc = jnp.asarray(self.mc_variance_np[: self.nbins], dtype=self.dtype)
         self._mcstat_bb_dref_j = var_data
         self._mcstat_bb_vref_j = var_data + var_mc
+        # Evaluating nexpnom at construction has already cached a tuple
+        # without the BB reference variances, even before the first set_nobs.
+        self._cached_mt = None
 
     def _init_varnobs(self) -> None:
         if not self.chisqFit:
@@ -941,6 +944,7 @@ class JaxFitter(ObservableUncertaintyMixin):
         self.external_cov_loaded = False
         self.external_cov_mask = None
         self.cov = self.prefit_covariance()
+        self.cov_curv = self.bread = self.mcstat_extra_var = None
         self._invalidate_lin_cache()
         if self._regularizers:
             self.arm_regularizers()
@@ -3454,7 +3458,9 @@ class JaxFitter(ObservableUncertaintyMixin):
 
     # --- Postfit Covariance & EDM (Observed, Fisher, Sandwich) -------------
 
-    def compute_postfit_covariances(self, cov_mode: Optional[str] = None) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    def compute_postfit_covariances(
+        self, cov_mode: Optional[str] = None, *, keep_external_cov: bool = False
+    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
         """Compute `(edm, bread, cov_curv, cov_reported)` via Verus-verified `FitDispatchPlan`."""
         mode_str = self.covMode if cov_mode is None else str(cov_mode)
         plan = _vd.build_fit_dispatch_plan(
@@ -3475,6 +3481,10 @@ class JaxFitter(ObservableUncertaintyMixin):
                 is_asimov=bool(self._mcstat_asimov_g0_j is not None),
             )
         )
+        if keep_external_cov and not (
+            self.external_cov_loaded and plan.debias_active and plan.use_sandwich_cov
+        ):
+            raise ValueError("Preserving external covariance requires an adjusted MC-stat profile")
         active = np.where(~self.frozen_mask)[0]
 
         if plan.effective_cov_mode == _vd.CovMode.FISHER:
@@ -3620,7 +3630,11 @@ class JaxFitter(ObservableUncertaintyMixin):
             return 0.5 * (s_act + s_act.T)
 
         # Sandwich covariance governed strictly by Verus-verified `plan.use_sandwich_cov`
-        if not plan.use_sandwich_cov:
+        if keep_external_cov:
+            # A saved result contains the reported covariance. Recover just
+            # the missing curvature at its loaded minimum, without refitting.
+            cov_rep = self.cov
+        elif not plan.use_sandwich_cov:
             cov_rep = cov_curv.copy()
         elif plan.debias_active and self.mcStatDebias == "continuousM" and self.mcstat_M is not None:
             meat = bread + self.mcstat_M
@@ -4343,6 +4357,12 @@ class JaxFitter(ObservableUncertaintyMixin):
                     logger.warning("Scan of %s at point %d has no EDM: %s", param, k, exc)
                     edms[k] = np.nan
                 nlls[k] = self.reduced_nll()
+        if np.any(nlls < best - 1.e-8):
+            logger.warning(
+                "Scan of %s reached a lower NLL than the global fit by %.6g. "
+                "Check convergence before interpreting the clipped profile.",
+                param, best - float(np.nanmin(nlls)),
+            )
         d2nll = np.asarray(
             _vk.profile_q_stat(
                 jnp.asarray(nlls, dtype=self.dtype),

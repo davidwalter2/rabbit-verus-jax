@@ -896,6 +896,23 @@ def _run_single_jax_dataset(
     nsyst = fitter.nsyst
     all_names = [p.decode("utf-8") if isinstance(p, bytes) else str(p) for p in fitter.parms]
     poi_names = all_names[:npoi]
+
+    def profile_targets(request):
+        if request is None:
+            return []
+        targets = []
+        for name in request or poi_names:
+            index = fitter._parm_to_idx.get(name)
+            if index is None:
+                logger.warning("Skipping unknown profile parameter %s", name)
+            elif fitter.frozen_mask[index]:
+                logger.warning("Skipping frozen profile parameter %s", name)
+            else:
+                targets.append(name)
+        return targets
+
+    scan_targets = profile_targets(args.scan)
+    sig_targets = profile_targets(args.significance)
     syst_names = all_names[npoi + npou :]
 
     prefit_var = np.where(fitter.cw_np > 0.0, 1.0 / np.where(fitter.cw_np > 0.0, fitter.cw_np, 1.0), 0.0)
@@ -942,6 +959,15 @@ def _run_single_jax_dataset(
             # --noFit with snapshot (or no external cov): Verus plan mandates recomputing cov/EDM
             fitter.compute_postfit_covariances(cov_mode=plan.effective_cov_mode.value)
             fitter.status = 0
+        elif (args.noFit and fitter.external_cov_loaded and plan.debias_active
+              and plan.use_sandwich_cov and (scan_targets or sig_targets)):
+            missing = [name for name in scan_targets + sig_targets
+                       if not fitter.external_cov_mask[fitter._parm_to_idx[name]]]
+            if missing:
+                raise ValueError(f"External covariance missing for profile parameters {missing}")
+            fitter.compute_postfit_covariances(
+                cov_mode=plan.effective_cov_mode.value, keep_external_cov=True
+            )
 
         nll_red = float(fitter.reduced_nll())
         nll_full = nll_red
@@ -1152,22 +1178,15 @@ def _run_single_jax_dataset(
             out.update(fitter.saturated_test(nll_red, no_hessian=args.noHessian))
 
         if args.significance is not None:
-            targets = args.significance if len(args.significance) > 0 else poi_names
-            sig_out = {}
-            for t in targets:
-                if t in fitter._parm_to_idx:
-                    sig_out[t] = fitter.significance(t)
-            out["significance"] = sig_out
+            out["significance"] = {t: fitter.significance(t) for t in sig_targets}
 
         if args.scan is not None:
-            targets = args.scan if len(args.scan) > 0 else poi_names
             scans_out = {}
-            for t in targets:
-                if t in fitter._parm_to_idx:
-                    grid, d2nll, edms = fitter.nll_scan(
-                        t, n_points=int(args.scanPoints), scan_range=float(args.scanRange)
-                    )
-                    scans_out[t] = {"grid": grid, "delta_2nll": d2nll, "edms": edms}
+            for t in scan_targets:
+                grid, d2nll, edms = fitter.nll_scan(
+                    t, n_points=int(args.scanPoints), scan_range=float(args.scanRange)
+                )
+                scans_out[t] = {"grid": grid, "delta_2nll": d2nll, "edms": edms}
             out["scans"] = scans_out
 
         return out
@@ -1222,6 +1241,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = make_parser()
     args = parser.parse_args(argv)
     _validate_supported_options(args, parser)
+    if (args.noHessian and args.mcStatDebias != "none"
+            and args.mcStatDebiasCov != "curvature"
+            and (args.scan is not None or args.significance is not None)):
+        parser.error("Adjusted MC-stat profiles require curvature. Remove --noHessian "
+                     "when requesting --scan or --significance.")
     _configure_logging(int(args.verbose))
 
     t0 = time.perf_counter()

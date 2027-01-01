@@ -100,3 +100,87 @@ def test_sandwich_profile_requires_covariance():
         fit.significance("sig")
     with pytest.raises(ValueError, match="postfit curvature"):
         fit.nll_scan("sig")
+
+
+@pytest.mark.parametrize("k", [2, 4])
+def test_direct_construction_includes_compensator_without_set_nobs(k):
+    data = _card(k)
+    fit = JaxFitter(data, Mu(data), _default_options(
+        mcStatDebias="kfold", mcStatDebiasCov="sandwich",
+        binByBinStatMode="lite", binByBinStatType="gamma",
+        mcStatFoldMinKstat=0., mcStatFoldMaxDeviation=0.,
+    ))
+    fit.x = np.array([1.2, 0.2])
+    v, g = fit.loss_val_grad()
+    correction = fit.mcstat_bb_compensator_value()
+    assert abs(correction) > 1.e-6
+    q = fit.saturated_test(no_hessian=True)["mcstat_gof_q"]
+    fit.set_nobs(data.data_obs)
+    v2, g2 = fit.loss_val_grad()
+    np.testing.assert_allclose([v, correction, q], [
+        v2, fit.mcstat_bb_compensator_value(),
+        fit.saturated_test(no_hessian=True)["mcstat_gof_q"],
+    ], atol=1.e-12)
+    np.testing.assert_allclose(g, g2, atol=1.e-12)
+
+
+@pytest.mark.parametrize("option", ["--scan", "--significance"])
+def test_invalid_profiles_rejected_before_card_read(option, capsys):
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    cli = _load_rabbit_fit_module()
+    with pytest.raises(SystemExit) as e:
+        cli.main(["missing.hdf5", "--mcStatDebias", "kfold",
+                  "--mcStatDebiasCov", "sandwich", "--noHessian", option])
+    assert e.value.code == 2
+    assert "Remove --noHessian" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("names", [[], ["sig"]])
+def test_cli_skips_frozen_profiles(names, caplog):
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    cli = _load_rabbit_fit_module()
+    fit = _model()
+    fit.freeze_params("sig")
+    args = cli.make_parser().parse_args([
+        "input.hdf5", "--prefitOnly", "--scan", *names, "--significance", *names,
+    ])
+    result = cli._run_single_jax_dataset(
+        fit, fit.indata, args, dataset_kind="data",
+        nobs=fit.indata.data_obs, varnobs=None, do_blinding=False,
+    )
+    assert result["scans"] == result["significance"] == {}
+    assert "Skipping frozen" in caplog.text
+
+
+def test_external_scan_recovers_curvature_without_overwriting_covariance(monkeypatch):
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    cli = _load_rabbit_fit_module()
+    fit = _model()
+    fit.minimize()
+    best = fit.x.copy()
+    expected = fit.cov_curv.copy()
+    saved = 1.25 * fit.cov
+    fit.cov_curv = np.full_like(saved, np.nan)
+
+    def load(*args, **kwargs):
+        fit.x = best.copy()
+        fit.cov = saved.copy()
+        fit.external_cov_loaded = True
+        fit.external_cov_mask = np.ones(fit.npar, dtype=bool)
+
+    monkeypatch.setattr(fit, "load_fitresult", load)
+    args = cli.make_parser().parse_args([
+        "input.hdf5", "--externalPostfit", "saved.hdf5", "--noFit",
+        "--mcStatDebias", "kfold", "--mcStatDebiasCov", "sandwich",
+        "--scan", "sig", "--scanPoints", "3",
+    ])
+    result = cli._run_single_jax_dataset(
+        fit, fit.indata, args, dataset_kind="data",
+        nobs=fit.indata.data_obs, varnobs=None, do_blinding=False,
+    )
+    np.testing.assert_allclose(fit.cov_curv, expected, rtol=1.e-9)
+    np.testing.assert_equal(fit.cov, saved)
+    scan = result["scans"]["sig"]
+    assert np.isfinite(scan["delta_2nll"]).all()
+    assert scan["delta_2nll"][1] == pytest.approx(0., abs=1.e-8)
+    np.testing.assert_allclose(fit._profile_adjustments(0, [1.]), expected[0, 0] / saved[0, 0])
