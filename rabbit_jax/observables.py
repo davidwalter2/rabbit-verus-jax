@@ -212,8 +212,16 @@ class ObservableUncertaintyMixin:
                 raise ValueError(f"{output} needs curvature for floating parameters")
         return np.asarray(response, dtype=np.float64)
 
-    def _gaussian_impact_response(self, cov: Optional[np.ndarray] = None) -> np.ndarray:
-        # An explicit matrix in the Gaussian impact API overrides the response.
+    def _has_mcstat_impact_groups(self) -> bool:
+        # The MC-stat split belongs to the fitted parameters even when
+        # plotting with beta fixed. Prefit has neither curvature nor a saved fit.
+        return bool(self.mcstat_debias_active and not self._mcstat_debias_suspended
+                    and (self.cov_curv is not None or self.external_cov_loaded))
+
+    def _global_impact_response(
+        self, cov: Optional[np.ndarray] = None, *, gaussian: bool = True,
+    ) -> np.ndarray:
+        # An explicit matrix in the impact API overrides the response.
         if cov is not None:
             return np.asarray(cov, dtype=np.float64)
         # Ordinary sandwich fits also report a spread distinct from
@@ -222,7 +230,8 @@ class ObservableUncertaintyMixin:
         if (not self.constraints and not self._mcstat_debias_suspended
                 and (self.mcstat_debias_active or self.covMode == "sandwich"
                      or self.cov_curv is not None)):
-            return self._parameter_response(None, "Gaussian impact calculation")
+            label = "Gaussian impact calculation" if gaussian else "Global impact calculation"
+            return self._parameter_response(None, label)
         return self.cov
 
     def gaussian_global_impacts_parms(
@@ -242,7 +251,7 @@ class ObservableUncertaintyMixin:
             )
 
         # Recover a saved fit's curvature before allocating the VJP tape.
-        response = self._gaussian_impact_response(cov)
+        response = self._global_impact_response(cov)
         x_j = jnp.asarray(self.x, dtype=self.dtype)
         nobs_j, _, varnobs_j, x0_j, beta0_j, mt = self._current_args()
         vjp_grad = self._build_grad_vars_vjp(x_j, nobs_j, varnobs_j, x0_j, beta0_j, mt)
@@ -403,27 +412,25 @@ class ObservableUncertaintyMixin:
         Uses chunked pure-FP64 JAX VJP/JVP so dense `(nbins, nsyst)` or `(n_beta, npar)`
         tensors are never materialized when computing variances or observable impacts.
         """
-        if compute_global_impacts and (not profile) and self.prefit_unconstrained_nuisance_uncertainty != 0.0:
+        prefit = not profile and self.cov_curv is None and not self.external_cov_loaded
+        if compute_global_impacts and prefit and self.prefit_unconstrained_nuisance_uncertainty != 0.0:
             raise NotImplementedError(
                 "Global impacts calculation not implemented for prefit case where "
                 "prefitUnconstrainedNuisanceUncertainty != 0."
             )
 
         cov_use = np.asarray(self.cov if cov is None else cov, dtype=np.float64)
-        if compute_gaussian_global_impacts:
-            _gaussian_response = self._gaussian_impact_response(
-                cov if _gaussian_response is None else _gaussian_response
+        response = cov_use
+        if compute_gaussian_global_impacts or (compute_global_impacts and not prefit):
+            response = self._global_impact_response(
+                cov if _gaussian_response is None else _gaussian_response,
+                gaussian=compute_gaussian_global_impacts,
             )
-        mcstat_impacts = bool(
-            compute_global_impacts
-            and getattr(self, "mcstat_debias_active", False)
-            and getattr(self, "cov_curv", None) is not None
-            and profile
-        )
-        cov_curv_use = (
-            np.asarray(self.cov_curv, dtype=np.float64)
-            if (mcstat_impacts and self.cov_curv is not None)
-            else cov_use
+        mcstat_impacts = compute_global_impacts and self._has_mcstat_impact_groups()
+        # Ordinary curvature fits store two copies of the same matrix.
+        # Reuse the product already computed for the variance there.
+        separate_response = response is not cov_use and (
+            mcstat_impacts or self.covMode == "sandwich" or self.mcstat_extra_var is not None
         )
 
         x_j = jnp.asarray(self.x, dtype=self.dtype)
@@ -607,13 +614,12 @@ class ObservableUncertaintyMixin:
 
             if compute_global_impacts:
                 assert impacts_x0_all is not None and impacts_grp_all is not None
+                cov_gi_jx_blk = jx_blk @ response if separate_response else cov_jx_blk
                 if mcstat_impacts:
-                    cov_gi_jx_blk = jx_blk @ cov_curv_use
                     var_x_gi_blk = np.einsum("ij,ij->i", jx_blk, cov_gi_jx_blk)
                     var_mcstat_extra_blk = var_x_blk - var_x_gi_blk
                     expvar_gi_blk = var_x_gi_blk + var_bb_direct_blk
                 else:
-                    cov_gi_jx_blk = cov_jx_blk
                     var_mcstat_extra_blk = None
                     expvar_gi_blk = expvar_flat[start:end]
 
@@ -704,7 +710,7 @@ class ObservableUncertaintyMixin:
                 profile=profile,
                 full=full,
                 need_observables=need_observables,
-                cov_use=_gaussian_response,
+                cov_use=response,
                 chunk_size=cs,
             )
             impacts_gauss = imp_g_flat.reshape((*exp_shape, npar))

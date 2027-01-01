@@ -90,13 +90,18 @@ contributions, including the extra MC-stat term for de-biased fits. This works w
 Use `--noChi2` to omit these tests.
 
 For de-biased fits and ordinary fits with `--covMode sandwich`,
-`--gaussianGlobalImpacts` and
-`--computeHistGaussianImpacts` also use inverse curvature to propagate
+`--globalImpacts`, `--gaussianGlobalImpacts`, `--computeHistImpacts`
+and `--computeHistGaussianImpacts` use inverse curvature to propagate
 the input shifts. The reported sandwich covariance still sets parameter
 uncertainties. The Gaussian impact groups describe individual input
 sources and need not add in quadrature to that total. A saved sandwich
 fit needs curvature information for these impacts. Use the original
 curvature mode and leave Hessian calculations enabled.
+
+With `--noPostfitProfileBB`, postfit histograms use the fitted parameters
+and the bin-by-bin auxiliary centres, including after a reload. The MC-stat
+impact groups still describe the fitted parameters. The fit itself and
+its likelihood keep their normal profiling.
 
 For a new fit, `--noHessian` disables postfit uncertainties and
 covariance-dependent impacts. Use `--saveHists --noChi2` for central

@@ -658,7 +658,8 @@ def test_profiled_chi2_needs_a_postfit_response(case, tmp_path, monkeypatch, cap
     ("kfold", "curvature", "fisher"), ("kfold", "sandwich", "fisher"),
     ("none", "curvature", "fisher"), ("none", "curvature", "sandwich"),
 ])
-def test_reload_impact_consistency(debias, mode, cov_mode, tmp_path, monkeypatch):
+@pytest.mark.parametrize("fixed_beta", [False, True])
+def test_reload_impact_consistency(debias, mode, cov_mode, fixed_beta, tmp_path, monkeypatch):
     from tests.test_david_report_fixes import _load_rabbit_fit_module
     import h5py
     import hist
@@ -676,7 +677,7 @@ def test_reload_impact_consistency(debias, mode, cov_mode, tmp_path, monkeypatch
 
     def capture(*a, **kw):
         if not kw["prefit"]:
-            captured.update(kw)
+            captured.update(kw, central=np.asarray(a[3]).copy())
         add_hist(*a, **kw)
 
     monkeypatch.setattr(cli, "_save_observed_hists", lambda *a: None)
@@ -693,6 +694,7 @@ def test_reload_impact_consistency(debias, mode, cov_mode, tmp_path, monkeypatch
         fit.set_nobs(card.data_obs)
         args = cli.make_parser().parse_args([
             "input.hdf5", "--saveHists", "--covMode", cov_mode,
+            *(["--noPostfitProfileBB"] if fixed_beta else []),
             "--mcStatDebias", debias, "--mcStatDebiasCov", mode,
             "--doImpacts", "--globalImpacts", "--computeHistImpacts",
             "--computeHistErrors", "--computeHistCov", "--computeHistGaussianImpacts",
@@ -705,6 +707,16 @@ def test_reload_impact_consistency(debias, mode, cov_mode, tmp_path, monkeypatch
         return fit, out, captured.copy()
 
     original, control, h0 = run([])
+    if fixed_beta:
+        centre = original._expected_yield_at(
+            original.x, profile=False, fixed_beta=original.bbstat.beta0,
+        )
+        np.testing.assert_allclose(h0["central"], centre, rtol=1.e-12)
+        # A fresh fit still holds its profiled beta after saving these plots.
+        beta = np.asarray(original.bbstat.beta).copy()
+        assert not np.allclose(beta, original.bbstat.beta0)
+        original._profile_beta()
+        np.testing.assert_array_equal(original.bbstat.beta, beta)
     path = tmp_path / "results.h5"
     io_tools.write_fitresults_hdf5(path, {"results": control}, {})
 
@@ -720,7 +732,7 @@ def test_reload_impact_consistency(debias, mode, cov_mode, tmp_path, monkeypatch
         for key in ("impacts", "impacts_grouped", "global_impacts", "global_impacts_grouped",
                     "gaussian_global_impacts", "gaussian_global_impacts_grouped"):
             np.testing.assert_allclose(result[key], control[key], rtol=1.e-10, atol=1.e-13)
-        for key in ("impacts", "impacts_grouped", "gaussian_impacts", "gaussian_impacts_grouped",
+        for key in ("central", "impacts", "impacts_grouped", "gaussian_impacts", "gaussian_impacts_grouped",
                     "var", "cov"):
             np.testing.assert_allclose(h1[key], h0[key], rtol=1.e-10, atol=1.e-13)
         assert result["mappings"]["bins"]["chi2"] == pytest.approx(
@@ -843,10 +855,15 @@ def test_sandwich_impact_response(tmp_path, debias):
     for f in (fit, restored):
         params = f.gaussian_global_impacts_parms()[0]
         np.testing.assert_allclose(params[0, 1], shift[0], rtol=1.e-10)
+        likelihood = f.global_impacts_parms()[0]
+        np.testing.assert_allclose(likelihood[0, 1], shift[0], rtol=1.e-10)
         fun = _Identity().compute_flat
         hists = f.expected_with_variance(fun, profile=True, compute_cov=True,
-                                         compute_gaussian_global_impacts=True)
+                                         compute_gaussian_global_impacts=True, compute_global_impacts=True)
         np.testing.assert_allclose(hists[-2][:, 1], delta, rtol=1.e-7, atol=1.e-8)
+        np.testing.assert_allclose(hists[3][:, 1], delta, rtol=1.e-7, atol=1.e-8)
+        alone = f.expected_with_variance(fun, profile=True, compute_global_impacts=True)
+        np.testing.assert_allclose(alone[3][:, 1], delta, rtol=1.e-7, atol=1.e-8)
         unchanged = f.expected_with_variance(fun, profile=True, compute_cov=True)
         np.testing.assert_array_equal(hists[2], unchanged[2])
         np.testing.assert_array_equal(f.cov, c)

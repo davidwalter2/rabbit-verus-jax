@@ -253,6 +253,8 @@ def test_no_edm_skips_scan_point_solve(monkeypatch):
     (["--globalAsymImpacts", "--globalAsymImpactsLinearWarmstart"], "--globalAsymImpactsLinearWarmstart"),
     (["--noFit", "--externalPostfit", "fit.h5", "--covMode", "sandwich",
       "--computeHistGaussianImpacts"], "--computeHistGaussianImpacts"),
+    (["--noFit", "--externalPostfit", "fit.h5", "--covMode", "sandwich", "--computeHistImpacts"],
+     "--computeHistImpacts"),
     (["--noFit", "--externalPostfit", "fit.h5", "--mcStatDebias", "kfold", "--computeHistImpacts"],
      "--computeHistImpacts"),
 ])

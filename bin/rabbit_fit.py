@@ -17,6 +17,7 @@ import logging.handlers
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -176,9 +177,7 @@ def _check_hessian_options(args: argparse.Namespace, parser: argparse.ArgumentPa
             if debias:
                 needs.append("doImpacts")
             if sandwich:
-                needs.append("computeHistGaussianImpacts")
-                if debias:
-                    needs.append("computeHistImpacts")
+                needs.extend(("computeHistGaussianImpacts", "computeHistImpacts"))
     incompatible = ["--" + key for key in needs if getattr(args, key)]
     if not args.prefitOnly and args.saveHists and not args.noChi2 and (not reuse or (debias and sandwich)):
         incompatible.append("--saveHists without --noChi2")
@@ -717,7 +716,7 @@ def _prepare_external_impacts(fitter: Any, args: Any, plan: Any) -> None:
             fitter.cov_curv = fitter.cov
             fitter.mcstat_extra_var = np.zeros(fitter.npar)
         return
-    if not (plan.debias_active or args.globalImpacts):
+    if not (plan.debias_active or args.globalImpacts or args.computeHistImpacts):
         return
     if args.noHessian:
         raise ValueError("Impacts for a saved sandwich covariance need curvature. Remove --noHessian.")
@@ -747,11 +746,7 @@ def _save_hists(
             return fitter._residual_response_modes(None, response=gaussian_response)
         return fitter._residual_response_modes(None)
 
-    has_mcstat_extra = bool(
-        (not prefit)
-        and getattr(fitter, "mcstat_debias_active", False)
-        and getattr(fitter, "cov_curv", None) is not None
-    )
+    has_mcstat_extra = (not prefit) and fitter._has_mcstat_impact_groups()
     for mapping in mappings:
         if prefit and getattr(mapping, "skip_prefit", False):
             continue
@@ -1189,7 +1184,7 @@ def _run_single_jax_dataset(
                 and not args.prefitOnly and fitter.external_cov_loaded
                 and fitter.cov_curv is None and (args.gaussianGlobalImpacts or
                 (args.saveHists and mappings and args.computeHistGaussianImpacts))):
-            gaussian_response = fitter._gaussian_impact_response()
+            gaussian_response = fitter._global_impact_response()
 
         if args.doImpacts or args.globalImpacts or args.gaussianGlobalImpacts:
             noi_indices = [npoi + npou + int(i) for i in indata.noiidxs if 0 <= int(i) < nsyst]
@@ -1342,15 +1337,18 @@ def _run_single_jax_dataset(
                 out[key] = _make_hist_spec(key, axes, shifts)
 
         if (not args.prefitOnly) and args.saveHists and mappings:
-            _save_hists(
-                args,
-                mappings,
-                fitter,
-                mappings_out,
-                prefit=False,
-                profile=not bool(args.noPostfitProfileBB),
-                gaussian_response=gaussian_response,
-            )
+            # A fresh fit leaves beta at the conditional optimum. Use the same
+            # auxiliary centres as a reload with profiling disabled, for all
+            # histogram outputs, without changing the fitted state.
+            fixed_bb = bool(args.noPostfitProfileBB and fitter.bbstat.enabled)
+            with (fitter._profile_state() if fixed_bb else nullcontext()):
+                if fixed_bb:
+                    fitter.bbstat.beta_default_assign()
+                _save_hists(
+                    args, mappings, fitter, mappings_out,
+                    prefit=False, profile=not bool(args.noPostfitProfileBB),
+                    gaussian_response=gaussian_response,
+                )
 
         if args.computeSaturatedProjectionTests:
             eligible = False
