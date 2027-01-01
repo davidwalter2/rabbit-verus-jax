@@ -41,6 +41,7 @@ from . import _verified_kernels as _vk
 from . import loo as _loo
 from . import sparse_loo as _sparse_loo
 from . import direct_loo as _direct_loo
+from .direct_hessian import can_use_gauss_newton, gauss_newton_surrogate
 from . import bin_dgemm as _bd
 from .bbstat import JaxBinByBinStat, saturated_offset
 from .bin_dgemm import _is_oom_error
@@ -322,6 +323,14 @@ class JaxFitter(ObservableUncertaintyMixin):
         self.snapshot_file: Optional[str] = getattr(self.options, "snapshotFile", None)
         self.snapshot_interval = float(getattr(self.options, "snapshotInterval", 0.0) or 0.0)
         self.precondition = bool(getattr(self.options, "precondition", False))
+        self.use_direct_hessian = not bool(getattr(self.options, "noDirectHessian", False))
+        self.gn_warm_start = bool(getattr(self.options, "gnWarmStart", False))
+        self.gn_warm_start_gtol = float(getattr(self.options, "gnWarmStartGtol", 1.e-1))
+        self.gn_warm_start_maxiter = int(getattr(self.options, "gnWarmStartMaxiter", 150))
+        if not np.isfinite(self.gn_warm_start_gtol) or self.gn_warm_start_gtol < 0.:
+            raise ValueError("--gnWarmStartGtol must be finite and nonnegative")
+        if self.gn_warm_start_maxiter < 1:
+            raise ValueError("--gnWarmStartMaxiter must be at least 1")
 
         # Parameter layout: [param_model.params (npoi + npou) | indata.systs (nsyst)]
         self.npoi = int(param_model.npoi)
@@ -1888,6 +1897,14 @@ class JaxFitter(ObservableUncertaintyMixin):
         self._direct_penalty = None
         self._direct_loo_windows = {}
         self._direct_loo_over_budget = set()
+        def _hessp_gn(x, p, *args):
+            def objective(z):
+                return gauss_newton_surrogate(self, z, *args)
+            return jax.jvp(jax.grad(objective), (x,), (p,))[1]
+
+        self._jit_hessp_gn_chunk = wrap(
+            jax.vmap(_hessp_gn, in_axes=(None, 0, None, None, None, None, None, None))
+        )
         self._jit_hessp_ordinary_chunk = wrap(
             jax.vmap(_hessp_only_ordinary, in_axes=(None, 0, None, None, None, None, None, None))
         )
@@ -1937,7 +1954,7 @@ class JaxFitter(ObservableUncertaintyMixin):
     def _can_use_linearized_hvp(self) -> bool:
         """True when exact per-bin cached linearization applies (zero approximation)."""
         return bool(
-            (not self.covarianceFit)
+            self.use_direct_hessian and (not self.covarianceFit)
             # With two folds the two rescaled halves are the delete-one replicas.
             and (not self._use_loo or self._n_folds == 2)
             and self.systematic_type != "normal"
@@ -3725,6 +3742,17 @@ class JaxFitter(ObservableUncertaintyMixin):
         finally:
             self._mcstat_debias_suspended = prev
 
+    def gauss_newton_hess(self, x=None, *, return_jax=False):
+        """Positive semidefinite data curvature for the optional warm start."""
+        if not can_use_gauss_newton(self):
+            raise ValueError("Gauss-Newton warm start is unavailable for this model")
+        xv = jnp.asarray(self.x if x is None else x, dtype=self.dtype)
+        h = _direct_loo.assemble(self, xv, "gn", return_jax=return_jax)
+        if h is not None:
+            return h
+        h = self._assemble_hessian_chunked(self._jit_hessp_gn_chunk, xv, self._current_args())
+        return jnp.asarray(h, dtype=self.dtype) if return_jax else h
+
     def _build_preconditioner(self, point=None):
         if not self.precondition:
             return None
@@ -3767,8 +3795,9 @@ class JaxFitter(ObservableUncertaintyMixin):
                 return float(np.inf), np.zeros_like(z)
             return val, g_act
 
-        def _hess(z: np.ndarray) -> np.ndarray:
-            h = np.asarray(self.loss_hess(_expand(z), return_jax=False), dtype=np.float64)
+        def _hess(z: np.ndarray, *, gn=False) -> np.ndarray:
+            curvature = self.gauss_newton_hess if gn else self.loss_hess
+            h = np.asarray(curvature(_expand(z), return_jax=False), dtype=np.float64)
             if pc is not None:
                 if not all_active:
                     # Frozen directions can be singular at a boundary. They
@@ -3798,8 +3827,9 @@ class JaxFitter(ObservableUncertaintyMixin):
         active_j = jnp.asarray(active, dtype=jnp.int32) if use_jax_trust_exact else None
         all_active = bool(active.size == self.npar)
 
-        def _hess_jax(z: np.ndarray) -> jax.Array:
-            h_j = self.loss_hess(_expand(z), return_jax=True)
+        def _hess_jax(z: np.ndarray, *, gn=False) -> jax.Array:
+            curvature = self.gauss_newton_hess if gn else self.loss_hess
+            h_j = curvature(_expand(z), return_jax=True)
             if not isinstance(h_j, jax.Array):
                 h_j = jnp.asarray(h_j, dtype=self.dtype)
             nonlocal groups
@@ -3824,6 +3854,51 @@ class JaxFitter(ObservableUncertaintyMixin):
             return hv_act
 
         z_cur = _reduce(x_base)
+        # The optional GN stage changes only the trial curvature. Both
+        # acceptance and convergence use the same exact objective as the fit.
+        if self.gn_warm_start:
+            if scipy_method not in ("jax-trust-exact", "trust-exact", "dogleg"):
+                logger.warning("Ignoring --gnWarmStart for %s (requires a dense Hessian)", scipy_method)
+            elif not can_use_gauss_newton(self):
+                logger.warning("No direct Gauss-Newton curvature for this model. Using the exact minimizer.")
+            else:
+                start_loss, start_grad = _fun_and_grad(z_cur)
+                tol = self.gn_warm_start_gtol
+                steps = self.gn_warm_start_maxiter
+                if maxiter is not None:
+                    steps = min(steps, maxiter)
+                if (steps > 0 and np.isfinite(start_loss)
+                        and float(np.linalg.norm(start_grad)) > 0.
+                        and float(np.linalg.norm(start_grad)) >= tol):
+                    cb_gn = _FitterCallback(
+                        _expand(z_cur), early_stopping=self.earlyStopping,
+                        stall_rel_tol=self.stallRelTol, expand=_expand,
+                        snapshot_file=self.snapshot_file, snapshot_interval_hours=self.snapshot_interval,
+                        parms=self.parms,
+                    )
+                    logger.info("Starting Gauss-Newton warm start (maxiter=%d, gtol=%g)", steps, tol)
+                    try:
+                        if use_jax_trust_exact:
+                            first = minimize_trust_exact_jax(
+                                _fun_and_grad, z_cur.copy(), lambda z: _hess_jax(z, gn=True),
+                                gtol=tol, maxiter=steps, callback=cb_gn,
+                            )
+                        else:
+                            first = scipy.optimize.minimize(
+                                _fun_and_grad, z_cur.copy(), method=scipy_method, jac=True,
+                                hess=lambda z: _hess(z, gn=True), tol=0., callback=cb_gn,
+                                options={"gtol": tol or np.finfo(np.float64).tiny, "maxiter": steps},
+                            )
+                        candidate = np.asarray(first.x, dtype=np.float64)
+                    except (ValueError, RuntimeError, MemoryError, np.linalg.LinAlgError) as exc:
+                        logger.warning("Gauss-Newton warm start interrupted (%s). Trying the exact Hessian.", exc)
+                        candidate = _reduce(cb_gn.xval)
+                    if candidate.shape == z_cur.shape and np.all(np.isfinite(candidate)):
+                        final_loss, _ = _fun_and_grad(candidate)
+                        if np.isfinite(final_loss) and final_loss <= start_loss:
+                            z_cur = candidate.copy()
+                    logger.info("Gauss-Newton warm start complete. Switching to exact Hessian.")
+
         prev_loss: Optional[float] = None
         attempt = 0
         status2_retries = 0

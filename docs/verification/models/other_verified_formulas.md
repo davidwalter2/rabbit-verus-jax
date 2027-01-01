@@ -2,7 +2,7 @@
 
 # Other Verified Formulas — `Rabbit (Profile Likelihood Fits)`
 
-> **110 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **111 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 
 **Symbols:** $\eta$: Rapidity evolution exponent · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
 
@@ -1236,3 +1236,19 @@ $$
 - **Edge-case / AD guards:** when $\mathrm{count} \le 0$, returns $0$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_saturated_count_offset`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `direct_gn_quadratic`
+*Half the per-bin quadratic after projection of the two yield curvatures onto a positive semidefinite matrix.*
+
+$$
+\begin{aligned}
+t_{1} &= \max\!\left(\mathrm{wvv}, 0\right) \\
+t_{2} &= \max\!\left(\mathrm{wcc}, 0\right) \\
+t_{3} &= \sqrt{t_{1}} \cdot \sqrt{t_{2}} \\
+f(dv, dc, \mathrm{wvv}, \mathrm{wvc}, \mathrm{wcc}) &= \frac{1}{2} \cdot \left(t_{1} \cdot dv \cdot dv + t_{2} \cdot dc \cdot dc\right) + dv \cdot dc \cdot \operatorname{clip}\!\left(\mathrm{wvc}, -t_{3}, t_{3}\right)
+\end{aligned}
+$$
+
+- **Edge-case / AD guards:** when $t_{1} \le 0$, returns $0$ (AD-safe); when $t_{2} \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 5 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_direct_gn_quadratic`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`

@@ -1546,3 +1546,58 @@ __all__ = [
     "direct_hessian",
     "direct_fisher",
 ]
+
+
+def can_use_gauss_newton(fit):
+    """Support bin-separable profiled likelihoods with a fixed lite BB model."""
+    return bool(
+        fit.use_direct_hessian and not fit.sparse and not fit.covarianceFit
+        and not fit.external_terms and not fit.external_terms_non_mcstat
+        and fit.regularizer is None and not getattr(fit, "unbinned_terms", ())
+        and fit.mcStatDebias in ("none", "kfold")
+        and (not fit.bbstat.enabled or
+             (fit.bbstat.binByBinStatMode == "lite" and not fit.bbstat.dynamic))
+        and (not fit._regularizers or
+             (fit._regularizers_armed and not fit._regularizers_need_observables()))
+    )
+
+
+def gauss_newton_surrogate(fit, x, nobs, lognobs, varnobs, x0, beta0, mt, *, norm=None):
+    """Quadratic at x whose Hessian is the projected full-sample curvature.
+
+    Shares the per-bin profile with the direct Hessian builder. Independently
+    vary the yields with finite and with zero MC variance. The two simultaneous
+    unit tangents extract all bin-local 2x2 blocks without a bin-pair Jacobian.
+    The residuals vanish at x, removing all second derivatives of the yields.
+    """
+    del lognobs
+    if norm is None:
+        norm = fit._expected_norm_jax(x, mt)
+    bb = fit.bbstat
+    split = bb.enabled and bb.proc_zero_var_mask is not None
+    if split:
+        fixed = bb.proc_zero_var_mask[:fit.nbins]
+        v = jnp.sum(jnp.where(fixed, 0., norm), axis=1)
+        c = jnp.sum(jnp.where(fixed, norm, 0.), axis=1)
+    else:
+        v = jnp.sum(norm, axis=1)
+        c = jnp.zeros_like(v)
+    v0, c0 = jax.lax.stop_gradient((v, c))
+    loss = _make_per_bin_loss_fn(fit, split)
+
+    def profile(a, b):
+        return loss(a, b, nobs, varnobs, beta0, bb.ubeta if bb.enabled else None)
+
+    _, action = jax.linearize(jax.grad(profile, argnums=(0, 1)), v0, c0)
+    zero, one = jnp.zeros_like(v0), jnp.ones_like(v0)
+    vv, vc = action(one, zero)
+    if split:
+        _, cc = action(zero, one)
+    else:
+        cc = zero
+    data = jnp.sum(_vk.direct_gn_quadratic(v - v0, c - c0, vv, vc, cc))
+    physical = fit._to_physical_x(x)
+    total = data + _vk.gaussian_constraint_nll(physical, x0, fit.cw)
+    for reg in fit._regularizers:
+        total = total + jnp.exp(2. * mt[9]) * reg.compute_nll_penalty(physical, None)
+    return total

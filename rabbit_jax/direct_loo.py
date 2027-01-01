@@ -18,6 +18,7 @@ from . import _verified_dispatch as vd
 from . import _verified_kernels as vk
 from . import bin_dgemm as bd
 from . import loo
+from .direct_hessian import gauss_newton_surrogate
 
 logger = logging.getLogger(__name__)
 _MAX_LOCAL_BYTES = 3 << 30
@@ -104,6 +105,8 @@ def _local(fit, mode, split, pm_procs):
         def local_loss(z):
             values = norms(z, mt[2])
             args = (x, nobs, lognobs, varnobs, x0, beta0, mt)
+            if mode == "gn":
+                return gauss_newton_surrogate(fit, *args, norm=values[0])
             if mode in ("fisher", "fisher_full"):
                 return fit._fisher_surrogate_jax(
                     *args, debiased=replicas, local_norms=values
@@ -256,6 +259,7 @@ def _finish(fit, x, mode, table, args, h, return_jax):
     if mode != "split" and fit._regularizers:
         h = _add_penalty(fit, x, mt[9], indices, h)
     chunk = {
+        "gn": fit._jit_hessp_gn_chunk,
         "ordinary": fit._jit_hessp_ordinary_chunk,
         "observed": fit._jit_hessp_chunk,
         "fisher": fit._jit_hessp_fisher_deb_chunk,
@@ -279,13 +283,15 @@ def assemble(fit, x, mode, *, return_jax=False):
     """Return None for cards requiring the general chunked HVP path."""
     # Preserve the existing linearized path for ordinary multiplicative
     # fits and two-replica cards without a parameter-only regularizer.
-    if not (fit.systematic_type == "normal" or fit._regularizers
+    if not fit.use_direct_hessian:
+        return None
+    if not (mode == "gn" or fit.systematic_type == "normal" or fit._regularizers
             or (fit._use_loo and fit._n_folds > 2)):
         return None
     if fit.mcStatDebias == "kfold":
         if not fit._use_loo or fit._norm_folds_j is None:
             return None
-        if mode != "ordinary" and not fit._fold_debias_active():
+        if mode not in ("ordinary", "gn") and not fit._fold_debias_active():
             return None
     elif fit.mcStatDebias != "none" or mode == "split":
         return None

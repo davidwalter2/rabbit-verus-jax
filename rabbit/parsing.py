@@ -143,6 +143,12 @@ def common_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--nDevices", default=1, type=int)
     parser.add_argument("--devices", default=None, type=int, nargs="+")
+    parser.add_argument("--gnWarmStart", action="store_true",
+                        help="Use the full-sample Gauss-Newton curvature before exact trust-region minimization.")
+    parser.add_argument("--gnWarmStartGtol", type=float, default=1.e-1)
+    parser.add_argument("--gnWarmStartMaxiter", type=int, default=150)
+    parser.add_argument("--noDirectHessian", action="store_true",
+                        help="Use the general differentiated likelihood for curvature.")
     parser.add_argument("--precondition", action="store_true")
     parser.add_argument("--preconditionParams", default=None, type=str, nargs="+")
     parser.add_argument(
