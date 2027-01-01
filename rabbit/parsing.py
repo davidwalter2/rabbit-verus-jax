@@ -144,7 +144,7 @@ def common_parser() -> argparse.ArgumentParser:
     parser.add_argument("--nDevices", default=1, type=int,
                         help="Shard dense systematic responses over this many local JAX devices")
     parser.add_argument("--devices", default=None, type=int, nargs="+",
-                        help="Distinct visible JAX device indices in shard order (default first N)")
+                        help="Distinct visible JAX device indices in shard order (default first N). Dense solves use the first selected device.")
     parser.add_argument("--hessianPacking", choices=("off", "compact", "channel"), default="off",
                         help="Pack large symmetric log-normal full-sample Hessian products. "
                              "Can change the summation order and the minimum in nonconvex fits.")

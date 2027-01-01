@@ -131,7 +131,7 @@ def test_cli(tmp_path):
     card = w.write(tmp_path)
     opts = ("-t", "0", "--unblind", ".*", "--minimizerMethod", "tf-trust-exact")
     single = values(run(card, tmp_path / "single", *opts, "--devices", "1"))
-    multi = values(run(card, tmp_path / "multi", *opts, "--nDevices", "2", "--devices", "1", "0"))
+    multi = values(run(card, tmp_path / "multi", *opts, "--nDevices", "2", "--devices", "1", "2"))
     np.testing.assert_allclose(single, multi, atol=1.e-7)
 
 
@@ -149,3 +149,60 @@ def test_regularized_joint_block(kind, monkeypatch):
         b = direct_loo.assemble(alt, x, mode)
         assert a is not None and b is not None
         np.testing.assert_allclose(a, b, rtol=1.e-10, atol=1.e-9)
+
+
+@pytest.mark.parametrize("indices", [[2], [1, 2], [2, 1]])
+def test_selected_only(indices):
+    options = _default_options(nDevices=len(indices), devices=indices, mcStatDebias="kfold",
+                               forceBinDgemm=True)
+    chosen = shards.devices(options)
+    before = jax.config.jax_default_device
+    previous = {id(a) for a in jax.live_arrays()}
+    with shards.placement(options):
+        assert jax.config.jax_default_device == chosen[0]
+        card = _card(2)
+        fit = JaxFitter(card, Mu(card, allowNegativeParam=True), options)
+        point = np.array([1.04, .08])
+        h = fit.loss_hess(point, return_jax=True)
+        assert h.devices() <= set(chosen)
+        for buf in jax.tree_util.tree_leaves(fit._current_args()):
+            if isinstance(buf, jax.Array):
+                assert buf.devices() <= set(chosen)
+        chol = jax.jit(jnp.linalg.cholesky)(jnp.asarray(np.asarray(h)))
+        assert chol.devices() == {chosen[0]}
+        fit.minimize()
+        for a in jax.live_arrays():
+            if id(a) not in previous:
+                assert a.devices() <= set(chosen)
+    assert jax.config.jax_default_device is before
+    with pytest.raises(ValueError, match="placement"):
+        JaxFitter(card, Mu(card), options)
+    ref = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(mcStatDebias="kfold"))
+    np.testing.assert_allclose(h, ref.loss_hess(point), atol=1.e-10)
+    ref.minimize()
+    np.testing.assert_allclose(fit.x, ref.x, atol=1.e-6)
+    np.testing.assert_allclose(fit.cov, ref.cov, atol=1.e-6)
+
+
+def test_tightest_selected_memory(monkeypatch):
+    import subprocess
+    probes = []
+    def excluded():
+        pytest.fail("queried excluded device")
+    fake = [SimpleNamespace(memory_stats=excluded),
+            SimpleNamespace(memory_stats=lambda: dict(bytes_limit=4 << 30, bytes_in_use=1 << 30)),
+            SimpleNamespace(memory_stats=lambda: None)]
+    monkeypatch.setattr(jax, "local_devices", lambda: fake)
+    def query(command, **kwargs):
+        probes.append(command[1])
+        return b"2048\n"
+    monkeypatch.setattr(subprocess, "check_output", query)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3,5,GPU-abcdef")
+    opts = SimpleNamespace(nDevices=2, devices=[1, 2])
+    assert shards.free_memory(shards.devices(opts)) == 2 << 30
+    assert probes == ["--id=GPU-abcdef"]
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES")
+    assert shards.free_memory(shards.devices(SimpleNamespace(nDevices=1, devices=[2]))) == 2 << 30
+    assert probes[-1] == "--id=2"
+    fake[2].memory_stats = lambda: dict(bytes_limit=10 << 30, bytes_in_use=2 << 30)
+    assert shards.free_memory(shards.devices(opts)) == 3 << 30

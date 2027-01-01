@@ -196,6 +196,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.indata = indata
         self.param_model = param_model
         self.options = _default_options() if options is None else options
+        _shards.check_placement(self.options)
         self.dtype = jnp.float64
         self.regularizer = regularizer
         self._regularizers: list[Any] = list(regularizers or [])
@@ -2939,7 +2940,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Choose adaptive memory-budgeted HVP chunk size from problem dimensions and free GPU memory."""
         if n_active <= 0:
             return 1
-        on_gpu = any(d.platform == "gpu" for d in jax.devices())
+        chosen_devices = _shards.devices(self.options)
+        on_gpu = any(d.platform == "gpu" for d in chosen_devices)
         default_cap = 128 if (on_gpu and linearized) else (64 if on_gpu else 32)
         cap = int(self.hvp_batch) if (self.hvp_batch is not None and self.hvp_batch > 0) else default_cap
         cap = max(1, min(cap, n_active))
@@ -2964,28 +2966,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         budget_bytes = int(2.0 * (1024**3))
         if on_gpu:
-            free_b: Optional[float] = None
-            try:
-                stats = jax.devices()[0].memory_stats()
-                if stats and "bytes_limit" in stats and "bytes_in_use" in stats:
-                    free_b = max(0.0, float(stats["bytes_limit"]) - float(stats["bytes_in_use"]))
-            except Exception:
-                free_b = None
-            if free_b is None:
-                try:
-                    import subprocess
-
-                    out_s = subprocess.check_output(
-                        ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-                        stderr=subprocess.DEVNULL,
-                        timeout=2.0,
-                    ).decode("utf-8", errors="ignore").strip().splitlines()
-                    if out_s:
-                        vis = os.environ.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0].strip()
-                        gidx = int(vis) if vis.isdigit() and int(vis) < len(out_s) else 0
-                        free_b = float(out_s[gidx].strip()) * (1024.0**2)
-                except Exception:
-                    free_b = None
+            free_b = _shards.free_memory(chosen_devices)
             if free_b is not None:
                 # Scale smoothly with free VRAM (V100 32 GiB stays bounded by frac*free_b; H200 141 GiB uses up to 48/24 GiB)
                 max_bud = 48.0 * (1024**3) if linearized else 24.0 * (1024**3)

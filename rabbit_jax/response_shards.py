@@ -39,11 +39,53 @@ def devices(options):
 
 
 def placement(options):
-    """Place single-device CLI work without altering the caller's JAX defaults."""
+    """Keep ordinary arrays and dense solves on the lead device for this fit."""
     if getattr(options, "nDevices", 1) == 1 and getattr(options, "devices", None) is None:
         return nullcontext()
     chosen = devices(options)
-    return jax.default_device(chosen[0]) if len(chosen) == 1 else nullcontext()
+    return jax.default_device(chosen[0])
+
+
+def check_placement(options):
+    """Prevent library callers from silently allocating outside the requested set."""
+    if getattr(options, "devices", None) is None and getattr(options, "nDevices", 1) == 1:
+        return
+    active = jax.config.jax_default_device
+    if active is None:
+        active = jax.local_devices()[0]
+    if active not in devices(options):
+        raise ValueError("Use 'with rabbit_jax.response_shards.placement(options):' "
+                         "around model construction and fitting for this --devices subset")
+
+
+def free_memory(chosen):
+    """Use the tightest selected allocator, falling back to its visible CUDA id."""
+    import os
+    import subprocess
+
+    available = []
+    for device in chosen:
+        try:
+            stats = device.memory_stats()
+            if stats and "bytes_limit" in stats and "bytes_in_use" in stats:
+                available.append(max(0, int(stats["bytes_limit"]) - int(stats["bytes_in_use"])))
+                continue
+        except (RuntimeError, TypeError, ValueError, NotImplementedError):
+            pass
+        try:
+            index = jax.local_devices().index(device)
+            visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+            ident = str(index) if visible is None else visible.split(",")[index].strip()
+            if not ident:
+                return None
+            mb = subprocess.check_output(
+                ["nvidia-smi", "--id=" + ident, "--query-gpu=memory.free",
+                 "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL, timeout=2.0)
+            available.append(max(0, int(mb)) * 1024**2)
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            return None
+    return min(available, default=None)
 
 
 def make_mesh(options, *, sparse, nbins, response):

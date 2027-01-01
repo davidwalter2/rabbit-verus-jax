@@ -36,6 +36,14 @@ pip install -e .        # requires numpy, scipy, h5py, jax
 # or: source setup.sh   # puts bin/ on PATH and repo root on PYTHONPATH
 ```
 
+For single-host dense and hybrid response cards, `--nDevices 2 --devices 1 2`
+shards the observed responses across visible devices 1 and 2. Dense solves use
+device 1. Indices follow JAX visibility after `CUDA_VISIBLE_DEVICES` filtering.
+To keep the CUDA driver from initializing other GPUs on shared nodes, set
+`CUDA_VISIBLE_DEVICES` before starting Python. From Python, use
+`with rabbit_jax.response_shards.placement(options):` around input and model
+construction, fitting, and diagnostics when selecting a device subset.
+
 Run your existing `rabbit` commands or Python imports unchanged:
 
 ```bash
