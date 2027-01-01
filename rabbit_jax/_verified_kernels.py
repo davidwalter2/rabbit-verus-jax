@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 199 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 208 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2399,6 +2399,91 @@ def cf_beam_longitudinal(slope, tilt, other_slope, other_tilt, cross, long_var, 
     return _v16
 
 
+def bb_gamma_full_poisson_initial_u(nobs, rate0):
+    _v2 = 0.0
+    _v3 = 1.0
+    _v4 = (nobs < _v3)
+    _v5 = (rate0 > _v2)
+    _v6 = (_v4 & _v5)
+    _v7 = jnp.log(jnp.where(_v6, rate0, 1.0))
+    _v8 = jnp.where(_v6, _v7, _v2)
+    return _v8
+
+
+def bb_gamma_pole_fraction(norm, kstat, active):
+    _v3 = 0.0
+    _v4 = (active != _v3)
+    _v5 = (kstat + norm)
+    _v6 = (_v5 > _v3)
+    _v7 = (_v6 & _v4)
+    _v8 = (norm / jnp.where(_v7, _v5, 1.0))
+    _v9 = jnp.where(_v7, _v8, _v3)
+    return _v9
+
+
+def bb_gamma_pole_base(norm, kstat, beta0, active):
+    _v4 = 0.0
+    _v5 = (active != _v4)
+    _v6 = (kstat + norm)
+    _v7 = (_v6 > _v4)
+    _v8 = (_v7 & _v5)
+    _v9 = (kstat / jnp.where(_v8, _v6, 1.0))
+    _v10 = (beta0 * _v9)
+    _v11 = jnp.where(_v8, _v10, beta0)
+    return _v11
+
+
+def bb_gamma_pole_gap(top, fraction, nobs):
+    _v3 = (top - fraction)
+    _v4 = (_v3 * nobs)
+    return _v4
+
+
+def bb_gamma_pole_ratio(numer, z, gap):
+    _v3 = 0.0
+    _v4 = (z + gap)
+    _v5 = (_v4 > _v3)
+    _v6 = (numer / jnp.where(_v5, _v4, 1.0))
+    return _v6
+
+
+def bb_gamma_pole_step(total, slope):
+    _v2 = 0.0
+    _v3 = 1.0
+    _v4 = (total - _v3)
+    _v5 = (slope > _v2)
+    _v6 = (_v4 / jnp.where(_v5, slope, 1.0))
+    _v7 = jnp.where(_v5, _v6, _v2)
+    return _v7
+
+
+def bb_gamma_pole_update(z, step):
+    _v2 = (1.0 / 2.0)
+    _v3 = 1.0
+    _v4 = (_v3 + step)
+    _v5 = jnp.maximum(_v2, _v4)
+    _v6 = (z * _v5)
+    return _v6
+
+
+def bb_gamma_pole_tangent(p, weight, da, dg):
+    _v4 = (weight * dg)
+    _v5 = (da - _v4)
+    _v6 = (p * _v5)
+    return _v6
+
+
+def bb_gamma_pole_beta(base, z, gap, top, nobs):
+    _v5 = 0.0
+    _v6 = (top * nobs)
+    _v7 = (z + _v6)
+    _v8 = (z + gap)
+    _v9 = (_v8 > _v5)
+    _v10 = (_v7 / jnp.where(_v9, _v8, 1.0))
+    _v11 = (base * _v10)
+    return _v11
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2599,4 +2684,13 @@ __all__ = [
     "cf_material_scale",
     "cf_beam_xy",
     "cf_beam_longitudinal",
+    "bb_gamma_full_poisson_initial_u",
+    "bb_gamma_pole_fraction",
+    "bb_gamma_pole_base",
+    "bb_gamma_pole_gap",
+    "bb_gamma_pole_ratio",
+    "bb_gamma_pole_step",
+    "bb_gamma_pole_update",
+    "bb_gamma_pole_tangent",
+    "bb_gamma_pole_beta",
 ]

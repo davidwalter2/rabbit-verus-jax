@@ -206,6 +206,15 @@ pub const KID_CF_FLUCT_DELTA: usize = 195;
 pub const KID_CF_MATERIAL_SCALE: usize = 196;
 pub const KID_CF_BEAM_XY: usize = 197;
 pub const KID_CF_BEAM_LONGITUDINAL: usize = 198;
+pub const KID_BB_GAMMA_FULL_POISSON_INITIAL_U: usize = 199;
+pub const KID_BB_GAMMA_POLE_FRACTION: usize = 200;
+pub const KID_BB_GAMMA_POLE_BASE: usize = 201;
+pub const KID_BB_GAMMA_POLE_GAP: usize = 202;
+pub const KID_BB_GAMMA_POLE_RATIO: usize = 203;
+pub const KID_BB_GAMMA_POLE_STEP: usize = 204;
+pub const KID_BB_GAMMA_POLE_UPDATE: usize = 205;
+pub const KID_BB_GAMMA_POLE_TANGENT: usize = 206;
+pub const KID_BB_GAMMA_POLE_BETA: usize = 207;
 
 /// Verified inline helper emitting the NaN-free double-where positive root of
 /// `a * x^2 + bb * x + c = 0`.
@@ -5692,21 +5701,242 @@ pub fn build_cf_beam_longitudinal() -> (k: Kernel)
     b.finish(out, Rank::Any)
 }
 
+/// Seed the empty and sub-unit Poisson profiles with the positive zero-count prediction in log coordinates.
+pub fn build_bb_gamma_full_poisson_initial_u() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 200,
+        k.name_id == KID_BB_GAMMA_FULL_POISSON_INITIAL_U,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_GAMMA_FULL_POISSON_INITIAL_U, vec![Rank::Any, Rank::Any],
+    );
+    let nobs = b.param(0);
+    let rate0 = b.param(1);
+    let c0 = b.c(ConstVal::Int(0));
+    let c1 = b.c(ConstVal::Int(1));
+    let small = b.lt(nobs, c1);
+    let positive = b.gt(rate0, c0);
+    let ok = b.and_(small, positive);
+    let initial = b.safe_log(rate0, ok);
+    let out = b.where_(ok, initial, c0);
+    b.finish(out, Rank::Any)
+}
+
+/// Fraction n/(k+n) for a free gamma centre in a nonnegative bin, zero for a fixed or absent centre.
+pub fn build_bb_gamma_pole_fraction() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 208,
+        k.name_id == KID_BB_GAMMA_POLE_FRACTION,
+        k.n_params == 3,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_GAMMA_POLE_FRACTION, vec![Rank::Any, Rank::Any, Rank::Any],
+    );
+    let norm = b.param(0);
+    let kstat = b.param(1);
+    let active = b.param(2);
+    let zero = b.c(ConstVal::Int(0));
+    let use_scale = b.ne_(active, zero);
+    let den = b.add(kstat, norm);
+    let positive = b.gt(den, zero);
+    let valid = b.and_(positive, use_scale);
+    let ratio = b.safe_div(norm, den, valid);
+    let out = b.where_(valid, ratio, zero);
+    b.finish(out, Rank::Any)
+}
+
+/// Gamma profile at zero data. Form k/(k+n) directly to avoid cancellation near the pole.
+pub fn build_bb_gamma_pole_base() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 208,
+        k.name_id == KID_BB_GAMMA_POLE_BASE,
+        k.n_params == 4,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_GAMMA_POLE_BASE, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let norm = b.param(0);
+    let kstat = b.param(1);
+    let beta0 = b.param(2);
+    let active = b.param(3);
+    let zero = b.c(ConstVal::Int(0));
+    let use_scale = b.ne_(active, zero);
+    let den = b.add(kstat, norm);
+    let positive = b.gt(den, zero);
+    let valid = b.and_(positive, use_scale);
+    let ratio = b.safe_div(kstat, den, valid);
+    let scaled = b.mul(beta0, ratio);
+    let out = b.where_(valid, scaled, beta0);
+    b.finish(out, Rank::Any)
+}
+
+/// Distance between the largest pole and the process pole, before adding the common shift.
+pub fn build_bb_gamma_pole_gap() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 208,
+        k.name_id == KID_BB_GAMMA_POLE_GAP,
+        k.n_params == 3,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_GAMMA_POLE_GAP, vec![Rank::Any, Rank::Any, Rank::Any],
+    );
+    let top = b.param(0);
+    let fraction = b.param(1);
+    let nobs = b.param(2);
+    let diff = b.sub(top, fraction);
+    let out = b.mul(diff, nobs);
+    b.finish(out, Rank::Any)
+}
+
+/// Scaled weight in the shifted Poisson rate equation or its directional derivative.
+pub fn build_bb_gamma_pole_ratio() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 208,
+        k.name_id == KID_BB_GAMMA_POLE_RATIO,
+        k.n_params == 3,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_GAMMA_POLE_RATIO, vec![Rank::Any, Rank::Any, Rank::Any],
+    );
+    let numer = b.param(0);
+    let z = b.param(1);
+    let gap = b.param(2);
+    let zero = b.c(ConstVal::Int(0));
+    let den = b.add(z, gap);
+    let ok = b.gt(den, zero);
+    let out = b.safe_div(numer, den, ok);
+    b.finish(out, Rank::Any)
+}
+
+/// Dimensionless Newton step. The slope is the negative log-distance derivative of the equation.
+pub fn build_bb_gamma_pole_step() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 208,
+        k.name_id == KID_BB_GAMMA_POLE_STEP,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_GAMMA_POLE_STEP, vec![Rank::Any, Rank::Any],
+    );
+    let total = b.param(0);
+    let slope = b.param(1);
+    let zero = b.c(ConstVal::Int(0));
+    let one = b.c(ConstVal::Int(1));
+    let score = b.sub(total, one);
+    let ok = b.gt(slope, zero);
+    let dz = b.safe_div(score, slope, ok);
+    let out = b.where_(ok, dz, zero);
+    b.finish(out, Rank::Any)
+}
+
+/// Shifted rate Newton update with a positive lower bound under finite precision overshoot.
+pub fn build_bb_gamma_pole_update() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 208,
+        k.name_id == KID_BB_GAMMA_POLE_UPDATE,
+        k.n_params == 2,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_GAMMA_POLE_UPDATE, vec![Rank::Any, Rank::Any],
+    );
+    let z = b.param(0);
+    let step = b.param(1);
+    let half = b.c(ConstVal::Rat(1, 2));
+    let one = b.c(ConstVal::Int(1));
+    let add = b.add(one, step);
+    let scale = b.max(half, add);
+    let out = b.mul(z, scale);
+    b.finish(out, Rank::Any)
+}
+
+/// Numerator contribution for the implicit derivative of the shifted Poisson rate equation.
+pub fn build_bb_gamma_pole_tangent() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 208,
+        k.name_id == KID_BB_GAMMA_POLE_TANGENT,
+        k.n_params == 4,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_GAMMA_POLE_TANGENT, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let p = b.param(0);
+    let weight = b.param(1);
+    let da = b.param(2);
+    let dg = b.param(3);
+    let v = b.mul(weight, dg);
+    let diff = b.sub(da, v);
+    let out = b.mul(p, diff);
+    b.finish(out, Rank::Any)
+}
+
+/// Full gamma profile from the distance to the largest active pole. Never subtract nearly equal rates.
+pub fn build_bb_gamma_pole_beta() -> (k: Kernel)
+    ensures
+        spec_well_scoped_kernel(k),
+        spec_ad_safe_kernel(k),
+        k.name_id < 208,
+        k.name_id == KID_BB_GAMMA_POLE_BETA,
+        k.n_params == 5,
+        k.ret_rank == Rank::Any,
+{
+    let mut b = KernelBuilder::new(
+        KID_BB_GAMMA_POLE_BETA, vec![Rank::Any, Rank::Any, Rank::Any, Rank::Any, Rank::Any],
+    );
+    let base = b.param(0);
+    let z = b.param(1);
+    let gap = b.param(2);
+    let top = b.param(3);
+    let nobs = b.param(4);
+    let zero = b.c(ConstVal::Int(0));
+    let pole = b.mul(top, nobs);
+    let rate = b.add(z, pole);
+    let den = b.add(z, gap);
+    let ok = b.gt(den, zero);
+    let ratio = b.safe_div(rate, den, ok);
+    let out = b.mul(base, ratio);
+    b.finish(out, Rank::Any)
+}
+
 /// Verified helper pushing one verified kernel while preserving the `forall` invariant in O(1) Z3 work.
 fn push_verified(ks: &mut Vec<Kernel>, k: Kernel)
     requires
         spec_well_scoped_kernel(k),
         spec_ad_safe_kernel(k),
-        k.name_id < 199,
+        k.name_id < 208,
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 1,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
         },
 {
     ks.push(k);
@@ -5716,13 +5946,13 @@ fn push_group_core(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
         },
 {
     push_verified(ks, build_rabbit_half_mthetaalpha());
@@ -5758,13 +5988,13 @@ fn push_group_param_and_hess(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 27,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
         },
 {
     push_verified(ks, build_shared_mu_scale());
@@ -5800,13 +6030,13 @@ fn push_group_mcstat_bb_cons(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 32,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
         },
 {
     push_verified(ks, build_continuous_m_penalty());
@@ -5847,13 +6077,13 @@ fn push_group_param_and_dh_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 17,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
         },
 {
     push_verified(ks, build_gram_schmidt_center());
@@ -5879,13 +6109,13 @@ fn push_group_bb_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 21,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
         },
 {
     push_verified(ks, build_bb_gamma_full_log_param_x());
@@ -5915,13 +6145,13 @@ fn push_group_mcstat_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
         },
     ensures
         final(ks)@.len() == old(ks)@.len() + 11,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
         },
 {
     push_verified(ks, build_mcstat_jackknife_w_full());
@@ -5941,13 +6171,13 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     requires
         forall|i: int| 0 <= i < old(ks)@.len() ==> {
             let prev = #[trigger] old(ks)@[i];
-            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 199
+            spec_well_scoped_kernel(prev) && spec_ad_safe_kernel(prev) && prev.name_id < 208
         },
     ensures
-        final(ks)@.len() == old(ks)@.len() + 64,
+        final(ks)@.len() == old(ks)@.len() + 73,
         forall|i: int| 0 <= i < final(ks)@.len() ==> {
             let cur = #[trigger] final(ks)@[i];
-            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 199
+            spec_well_scoped_kernel(cur) && spec_ad_safe_kernel(cur) && cur.name_id < 208
         },
 {
     push_verified(ks, build_schur_face_release_curvature());
@@ -6014,15 +6244,24 @@ fn push_group_cons_diag_tr_ext(ks: &mut Vec<Kernel>)
     push_verified(ks, build_cf_material_scale());
     push_verified(ks, build_cf_beam_xy());
     push_verified(ks, build_cf_beam_longitudinal());
+    push_verified(ks, build_bb_gamma_full_poisson_initial_u());
+    push_verified(ks, build_bb_gamma_pole_fraction());
+    push_verified(ks, build_bb_gamma_pole_base());
+    push_verified(ks, build_bb_gamma_pole_gap());
+    push_verified(ks, build_bb_gamma_pole_ratio());
+    push_verified(ks, build_bb_gamma_pole_step());
+    push_verified(ks, build_bb_gamma_pole_update());
+    push_verified(ks, build_bb_gamma_pole_tangent());
+    push_verified(ks, build_bb_gamma_pole_beta());
 }
 
 /// Collect all Verus-verified Rabbit kernels in canonical order.
 pub fn build_all_verified_kernels() -> (ks: Vec<Kernel>)
     ensures
-        ks@.len() == 199,
+        ks@.len() == 208,
         forall|i: int| 0 <= i < ks@.len() ==> {
             let k = #[trigger] ks@[i];
-            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 199
+            spec_well_scoped_kernel(k) && spec_ad_safe_kernel(k) && k.name_id < 208
         },
 {
     let mut ks: Vec<Kernel> = Vec::new();

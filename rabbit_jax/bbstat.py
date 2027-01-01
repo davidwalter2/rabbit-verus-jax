@@ -9,7 +9,8 @@ pure JAX FP64 with ZERO TensorFlow dependency, supporting:
   - ``chisq_fit`` and ``covariance_fit`` (with precomputed LU for static
     ``normal-additive``)
   - ``min_bb_kstat`` masking and selective zero-variance process handling
-  - Exact ``gamma + full`` log-space Newton solver ``u = log(x - threshold)``
+  - Full gamma profile in the positive distance to the largest Poisson
+    pole, or log-space Newton for signed and chi-square profiles,
     with ``gamma_full_threshold_profile`` for ``beta0 == 0`` and exact
     implicit differentiation via ``jax.custom_jvp`` (NaN-free under
     ``jax.grad``, ``jax.jvp``, ``jax.hessian``, ``jax.vmap``, and ``jax.jit``
@@ -69,10 +70,13 @@ def gamma_full_threshold_profile(
     zero_norm: jax.Array,
     ratio: jax.Array,
     threshold: jax.Array,
+    *,
+    poisson: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Gamma + full profile for bins whose minimum lies on the Newton threshold.
 
-    Exact 1:1 with ``rabbit.bbstat.formulas.gamma_full_threshold_profile``.
+    For Poisson data include the right limit at zero count when the
+    profiled yield vanishes and all active gamma centres are zero.
 
     Returns
     -------
@@ -99,11 +103,19 @@ def gamma_full_threshold_profile(
     beta = jnp.where(at_min, jnp.zeros_like(beta), beta)
     nu_rest = jnp.sum(beta * norm, axis=-1)
 
+    below = nu_rest < threshold
+    if poisson:
+        # At a zero-centre vertex the solution follows the threshold for
+        # arbitrarily small positive counts. Keep that branch for the
+        # one-sided derivative at y=0, without moving a positive solution.
+        vertex = (threshold == 0.) & (nu_rest == 0.) & jnp.all(
+            (norm == 0.) | ((norm > 0.) & zero_centre), axis=-1)
+        below = below | vertex
     on_threshold = (
         has_min
         & jnp.all(~at_min | zero_centre, axis=-1)
         & ~jnp.any(diverges, axis=-1)
-        & (nu_rest < threshold)
+        & below
     )
 
     norm_min = jnp.sum(jnp.where(at_min, norm, jnp.zeros_like(norm)), axis=-1)
@@ -168,6 +180,65 @@ def subtract_beta_variation_variance(
 # =============================================================================
 # Gamma + full implicit-differentiation Newton solver (pure JAX)
 # =============================================================================
+
+
+@jax.custom_jvp
+def _positive_gap(a, gap):
+    """Solve sum_i a_i / (z + gap_i) = 1 on the positive half line.
+
+    Each positive term is at most one at the root. This gives the
+    lower bound max_i(a_i-gap_i), and summing gives another lower
+    bound sum_i(a_i)-max_i(gap_i). Convexity keeps Newton iterates
+    starting there below the root in exact arithmetic. We scale the
+    equation's derivative by z to avoid squaring small denominators.
+    Empty rows have zero slope and use a harmless unit distance.
+    """
+    z0 = jnp.maximum(jnp.max(a - gap, axis=1), a.sum(axis=1) - gap.max(axis=1))
+    z0 = jnp.where(z0 > 0., z0, 1.)
+
+    def step(state):
+        it, z, _ = state
+        w = _vk.bb_gamma_pole_ratio(a, z[:, None], gap)
+        p = _vk.bb_gamma_pole_ratio(z[:, None], z[:, None], gap)
+        dz = _vk.bb_gamma_pole_step(w.sum(axis=1), (w * p).sum(axis=1))
+        return it + 1, _vk.bb_gamma_pole_update(z, dz), jnp.max(jnp.abs(dz))
+
+    def more(state):
+        it, _, change = state
+        return (it < 192) & (change > 1.e-13)
+
+    return jax.lax.while_loop(more, step, (0, z0, jnp.asarray(1., dtype=a.dtype)))[1]
+
+
+@_positive_gap.defjvp
+def _positive_gap_jvp(primals, tangents):
+    a, gap = primals
+    da, dg = tangents
+    z = _positive_gap(a, gap)
+    w = _vk.bb_gamma_pole_ratio(a, z[:, None], gap)
+    p = _vk.bb_gamma_pole_ratio(z[:, None], z[:, None], gap)
+    # Differentiate the scalar equation implicitly. In particular the
+    # derivative remains well-defined when the observed count vanishes.
+    num = _vk.bb_gamma_pole_tangent(p, w, da, dg).sum(axis=1)
+    return z, _vk.bb_gamma_pole_ratio(num, (p * w).sum(axis=1), 0.)
+
+
+def _positive_beta(kstat, beta0, norm, nobs, mask):
+    """Exact full Poisson gamma profile for nonnegative process rates.
+
+    With t_i=n_i/(k_i+n_i) and a_i=n_i*beta0_i*k_i/(k_i+n_i),
+    stationarity requires sum_i a_i/(rate-t_i*nobs)=1. Solve for
+    z = rate - max(t)*nobs directly, even when the pole and the
+    rate round to the same float. Fixed entries have t_i=0. Zero
+    centres on a binding boundary are handled by the caller.
+    """
+    active = ~mask & (beta0 != 0.)
+    fraction = _vk.bb_gamma_pole_fraction(norm, kstat, active)
+    base = _vk.bb_gamma_pole_base(norm, kstat, beta0, active)
+    top = fraction.max(axis=1, keepdims=True)
+    gap = _vk.bb_gamma_pole_gap(top, fraction, nobs[:, None])
+    z = _positive_gap(base * norm, gap)
+    return _vk.bb_gamma_pole_beta(base, z[:, None], gap, top, nobs[:, None])
 
 
 def _make_gamma_full_newton_solver(betamask: jax.Array, chisq_fit: bool):
@@ -267,7 +338,16 @@ def _make_gamma_full_newton_solver(betamask: jax.Array, chisq_fit: bool):
             i, _, edm = state
             return (i < 50) & (edm > 1e-12)
 
-        u0 = jnp.zeros_like(nobs)
+        if chisq_fit:
+            u0 = jnp.zeros_like(nobs)
+        else:
+            # A fixed unit seed gives a nearly flat objective at very
+            # small counts, even when a large fixed background is present.
+            den0 = _vk.bb_gamma_full_poisson_den(
+                jnp.ones_like(nobs), jnp.zeros_like(nobs), norm_profile, kstat)
+            factors = jnp.where(betamask, beta0, gamma_full_beta(kstat, beta0, den0))
+            rate0 = jnp.sum(factors * norm_profile, axis=-1)
+            u0 = _vk.bb_gamma_full_poisson_initial_u(nobs, rate0)
         edm0 = jnp.asarray(np.finfo(np.float64).max, dtype=nobs.dtype)
         _, u_star, _ = jax.lax.while_loop(cond, body, (jnp.int32(0), u0, edm0))
         return u_star
@@ -950,23 +1030,40 @@ class JaxBinByBinStat:
 
                         on_threshold, beta_threshold, newton_beta0 = (
                             gamma_full_threshold_profile(
-                                kstat, b0, norm_profile, betamask, zero_norm, ratio, threshold
+                                kstat, b0, norm_profile, betamask, zero_norm, ratio, threshold, poisson=True
                             )
                         )
-                        u_sol = self._gamma_full_solver(
-                            threshold,
-                            kstat,
-                            newton_beta0,
-                            lb0,
-                            norm_profile,
-                            nobs_j,
-                            lognobs_j,
+                        signed = jnp.any(norm_profile < 0., axis=1)
+                        positive = _positive_beta(
+                            kstat, newton_beta0, jnp.where(signed[:, None], 0., norm_profile),
+                            nobs_j, betamask,
                         )
-                        x_sol = _vk.bb_gamma_full_log_param_x(threshold, u_sol)
-                        den_sol = _vk.bb_gamma_full_poisson_den(
-                            x_sol, nobs_j, norm_profile, kstat
-                        )
-                        beta = gamma_full_beta(kstat, newton_beta0, den_sol)
+
+                        def mixed():
+                            # Signed rows lack the monotonicity needed by
+                            # the positive-rate solve. Keep their log-space
+                            # solver, with inert inputs for all other rows.
+                            n = jnp.where(signed[:, None], norm_profile, 0.)
+                            y = jnp.where(signed, nobs_j, 0.)
+                            edge = jnp.where(signed, threshold, 0.)
+                            u_sol = self._gamma_full_solver(
+                                edge, kstat, newton_beta0, lb0, n, y, lognobs_j,
+                            )
+                            x_sol = _vk.bb_gamma_full_log_param_x(edge, u_sol)
+
+                            def profile_at(x):
+                                den = _vk.bb_gamma_full_poisson_den(x, y, n, kstat)
+                                return gamma_full_beta(kstat, newton_beta0, den)
+
+                            # At y=0, R(x,y)=sum(n*beta(x,y)) has R_x=0.
+                            # A second evaluation from the exact seed
+                            # recovers both first and second derivatives.
+                            factors = jnp.where(betamask, b0, profile_at(x_sol))
+                            prediction = jnp.sum(factors * n, axis=-1)
+                            fallback = profile_at(jnp.where(y == 0., prediction, x_sol))
+                            return jnp.where(signed[:, None], fallback, positive)
+
+                        beta = jax.lax.cond(jnp.any(signed), mixed, lambda: positive)
                         beta = jnp.where(on_threshold[:, None], beta_threshold, beta)
                     beta = jnp.where(betamask, b0, beta)
 

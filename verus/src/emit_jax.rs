@@ -4,7 +4,7 @@
 //!
 //! 100% inside `verus!{}`: 0 `admit`, 0 `assume`, 0 `external_body`, 0 `assume_specification`.
 //! Verus statically proves:
-//!   - Every kernel ID `0..199` maps to a total signature.
+//!   - Every kernel ID `0..208` maps to a total signature.
 //!   - `Expr::Exp(_)` is statically unreachable on AD-safe kernels (`spec_ad_safe_expr`).
 //!   - `emit_module` is total and panic-free on all well-scoped, AD-safe kernels.
 
@@ -353,7 +353,7 @@ fn kernel_sig_90_130(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
 
 fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        130 <= name_id && name_id < 199,
+        130 <= name_id && name_id < 208,
 {
     if name_id == KID_MCSTAT_SPLIT_MEAT_COV_APPLY {
         ("mcstat_split_meat_cov_apply", vec!["v_val", "u_val", "vu_val", "vsum_val"])
@@ -487,6 +487,24 @@ fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
         ("cf_beam_xy", vec!["ex", "ey", "eta", "sx", "sy"])
     } else if name_id == KID_CF_BEAM_LONGITUDINAL {
         ("cf_beam_longitudinal", vec!["slope", "tilt", "other_slope", "other_tilt", "cross", "long_var", "ref_var", "var"])
+    } else if name_id == KID_BB_GAMMA_FULL_POISSON_INITIAL_U {
+        ("bb_gamma_full_poisson_initial_u", vec!["nobs", "rate0"])
+    } else if name_id == KID_BB_GAMMA_POLE_FRACTION {
+        ("bb_gamma_pole_fraction", vec!["norm", "kstat", "active"])
+    } else if name_id == KID_BB_GAMMA_POLE_BASE {
+        ("bb_gamma_pole_base", vec!["norm", "kstat", "beta0", "active"])
+    } else if name_id == KID_BB_GAMMA_POLE_GAP {
+        ("bb_gamma_pole_gap", vec!["top", "fraction", "nobs"])
+    } else if name_id == KID_BB_GAMMA_POLE_RATIO {
+        ("bb_gamma_pole_ratio", vec!["numer", "z", "gap"])
+    } else if name_id == KID_BB_GAMMA_POLE_STEP {
+        ("bb_gamma_pole_step", vec!["total", "slope"])
+    } else if name_id == KID_BB_GAMMA_POLE_UPDATE {
+        ("bb_gamma_pole_update", vec!["z", "step"])
+    } else if name_id == KID_BB_GAMMA_POLE_TANGENT {
+        ("bb_gamma_pole_tangent", vec!["p", "weight", "da", "dg"])
+    } else if name_id == KID_BB_GAMMA_POLE_BETA {
+        ("bb_gamma_pole_beta", vec!["base", "z", "gap", "top", "nobs"])
     } else if name_id == KID_POISSON_RESPONSE_NLL {
         ("poisson_response_nll", vec!["nexp", "nobs"])
     } else if name_id == KID_MCSTAT_LOO_SHARED_ADDITIVE {
@@ -498,7 +516,7 @@ fn kernel_sig_130_173(name_id: usize) -> (sig: (&'static str, Vec<&'static str>)
 
 fn kernel_signature(name_id: usize) -> (sig: (&'static str, Vec<&'static str>))
     requires
-        name_id < 199,
+        name_id < 208,
 {
     if name_id < 45 {
         kernel_sig_0_45(name_id)
@@ -684,7 +702,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
             let k = #[trigger] kernels@[i];
             spec_well_scoped_kernel(k)
                 && spec_ad_safe_kernel(k)
-                && k.name_id < 199
+                && k.name_id < 208
         },
 {
     let mut out: Vec<u8> = Vec::new();
@@ -715,7 +733,7 @@ pub fn emit_module(kernels: &Vec<Kernel>) -> (out: Vec<u8>)
                 let k = #[trigger] kernels@[i];
                 spec_well_scoped_kernel(k)
                     && spec_ad_safe_kernel(k)
-                    && k.name_id < 199
+                    && k.name_id < 208
             },
         decreases nk - ki,
     {

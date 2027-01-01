@@ -2,7 +2,7 @@
 
 # Barlow–Beeston Bin-by-Bin Uncertainties — `Rabbit (Profile Likelihood Fits)`
 
-> **49 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **58 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 > **Recorded parity note:** KKT optimality proved; matches TF2 lite/full fits across 18k bins (topic-level snapshot, commit `6da9753`)
 
 **Symbols:** $k_{\mathrm{stat}}$: MC effective-event scale factor · $\beta_0$: Nominal bin-by-bin MC stat scale · $n_{\mathrm{obs}}$: Observed bin count · $\sigma_{\mathrm{obs}}^2$: Observed bin variance · $\beta$: Bin-by-bin MC stat scale factor · $n_{\mathrm{exp}}$: Expected bin yield
@@ -564,3 +564,105 @@ $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_bb_sumw2_from_kstat`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `bb_gamma_full_poisson_initial_u`
+*Seed the empty and sub-unit Poisson profiles with the positive zero-count prediction in log coordinates.*
+
+$$
+\begin{aligned}
+t_{1} &= \left(n_{\mathrm{obs}} < 1 \land rate0 > 0\right) \\
+f(n_{\mathrm{obs}}, rate0) &= \begin{cases} \ln\!\left(rate0\right), & t_{1} \\ 0, & \text{otherwise} \end{cases}
+\end{aligned}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_full_poisson_initial_u`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `bb_gamma_pole_fraction`
+*Fraction n/(k+n) for a free gamma centre in a nonnegative bin, zero for a fixed or absent centre.*
+
+$$
+\begin{aligned}
+t_{1} &= \left(k_{\mathrm{stat}} + \mathrm{norm} > 0 \land \mathrm{active} \neq 0\right) \\
+f(\mathrm{norm}, k_{\mathrm{stat}}, \mathrm{active}) &= \begin{cases} \frac{\mathrm{norm}}{k_{\mathrm{stat}} + \mathrm{norm}}, & t_{1} \\ 0, & \text{otherwise} \end{cases}
+\end{aligned}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_pole_fraction`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `bb_gamma_pole_base`
+*Gamma profile at zero data.*
+
+$$
+\begin{aligned}
+t_{1} &= \left(k_{\mathrm{stat}} + \mathrm{norm} > 0 \land \mathrm{active} \neq 0\right) \\
+f(\mathrm{norm}, k_{\mathrm{stat}}, \beta_0, \mathrm{active}) &= \begin{cases} \beta_0 \cdot \frac{k_{\mathrm{stat}}}{k_{\mathrm{stat}} + \mathrm{norm}}, & t_{1} \\ \beta_0, & \text{otherwise} \end{cases}
+\end{aligned}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_pole_base`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `bb_gamma_pole_gap`
+*Distance between the largest pole and the process pole, before adding the common shift.*
+
+$$
+f(\mathrm{top}, \mathrm{fraction}, n_{\mathrm{obs}}) = \left(\mathrm{top} - \mathrm{fraction}\right) \cdot n_{\mathrm{obs}}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_pole_gap`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `bb_gamma_pole_ratio`
+*Scaled weight in the shifted Poisson rate equation or its directional derivative.*
+
+$$
+f(\mathrm{numer}, z, \mathrm{gap}) = \frac{\mathrm{numer}}{z + \mathrm{gap}}
+$$
+
+- **Edge-case / AD guards:** when $z + \mathrm{gap} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 3 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_pole_ratio`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `bb_gamma_pole_step`
+*Dimensionless Newton step.*
+
+$$
+f(\mathrm{total}, \mathrm{slope}) = \frac{\mathrm{total} - 1}{\mathrm{slope}}
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{slope} \le 0$, returns $0$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_pole_step`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `bb_gamma_pole_update`
+*Shifted rate Newton update with a positive lower bound under finite precision overshoot.*
+
+$$
+f(z, \mathrm{step}) = z \cdot \max\!\left(\frac{1}{2}, 1 + \mathrm{step}\right)
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_pole_update`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `bb_gamma_pole_tangent`
+*Numerator contribution for the implicit derivative of the shifted Poisson rate equation.*
+
+$$
+f(p, \mathrm{weight}, da, dg) = p \cdot \left(da - \mathrm{weight} \cdot dg\right)
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_pole_tangent`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `bb_gamma_pole_beta`
+*Full gamma profile from the distance to the largest active pole.*
+
+$$
+f(\mathrm{base}, z, \mathrm{gap}, \mathrm{top}, n_{\mathrm{obs}}) = \mathrm{base} \cdot \frac{z + \mathrm{top} \cdot n_{\mathrm{obs}}}{z + \mathrm{gap}}
+$$
+
+- **Edge-case / AD guards:** when $z + \mathrm{gap} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 5 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_bb_gamma_pole_beta`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
