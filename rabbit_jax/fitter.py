@@ -71,6 +71,7 @@ from .constraints import (
 from .observables import ObservableUncertaintyMixin
 from .diagnostics import (
     JaxBlinding,
+    match_regexp_params,
     check_limit_covariance,
     check_profile_unblinded,
     compute_gaussian_limit,
@@ -185,6 +186,35 @@ def _rabbit_half_mthetaalpha(theta: jax.Array, symmetric: bool) -> jax.Array:
     if symmetric:
         return theta
     return _vk.rabbit_half_mthetaalpha(theta)
+
+
+def _saved_freeze_masks(meta, names, result, cov):
+    """Return known frozen rows and any isolated stock prior entries to clear."""
+    prior_rows = np.zeros(len(names), dtype=bool)
+    if "frozen_parameters" in meta:
+        return np.isin(names, meta["frozen_parameters"]), prior_rows
+    # Older JAX fits already zeroed their frozen rows. Do not reinterpret
+    # their literal parameter names as stock Rabbit regular expressions.
+    if meta.get("engine") == "rabbit_verus_jax":
+        return None, prior_rows
+    info = meta.get("meta_info")
+    args = info.get("args") if isinstance(info, dict) else None
+    patterns = args.get("freezeParameters") if isinstance(args, dict) else None
+    if not isinstance(patterns, (list, tuple, np.ndarray)):
+        return None, prior_rows
+    mask = np.isin(names, match_regexp_params(patterns, names))
+    if np.any(mask) and "parms_prefit" in result:
+        entry = result["parms_prefit"]
+        pre = entry.get() if hasattr(entry, "get") else entry
+        variances = pre.variances()
+        # Stock Rabbit only overwrites the floating block of its prefit
+        # matrix. Accept just that isolated, unchanged diagonal convention.
+        if variances is not None and np.array_equal(pre.axes["parms"], names):
+            for i in np.flatnonzero(mask):
+                if (cov[i, i] > 0. and cov[i, i] == variances[i]
+                        and np.count_nonzero(cov[i, :]) == np.count_nonzero(cov[:, i]) == 1):
+                    prior_rows[i] = True
+    return mask, prior_rows
 
 
 class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
@@ -352,6 +382,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.mcstat_extra_var: Optional[np.ndarray] = None
         self.external_cov_loaded: bool = False
         self.external_cov_mask: Optional[np.ndarray] = None
+        self._external_frozen_mask: Optional[np.ndarray] = None
         self.minimizer_result: Any = None
         self._last_minimizer_method: str = ""
         self.status: int = 0
@@ -768,7 +799,12 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
         # Apply initial freezeParameters from options
         for fp in getattr(self.options, "freezeParameters", []) or []:
-            self.freeze_params(fp)
+            # Keep literal names (including regex metacharacters) unambiguous.
+            # An unmatched pattern must not silently leave a parameter free.
+            if fp in self._parm_to_idx:
+                self.freeze_params(fp)
+            else:
+                self.freeze_params(match_regexp_params(fp, self.parms) or [fp])
 
         # Linearity flag (matches upstream: quadratic objective without nonlinearities)
         self.is_linear = bool(
@@ -920,6 +956,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Flag saved variances inconsistent with the current free parameters."""
         variance = np.diag(self.cov)
         changed = self.frozen_mask & (variance != 0.)
+        if self._external_frozen_mask is not None:
+            changed |= self.external_cov_mask & (self._external_frozen_mask != self.frozen_mask)
         if not self.constraints:
             # A hard constraint can pin a floating parameter exactly.
             # Otherwise a zero saved row cannot describe a free direction.
@@ -929,6 +967,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
     def _clear_external_covariance(self) -> None:
         self.external_cov_loaded = False
         self.external_cov_mask = None
+        self._external_frozen_mask = None
 
     def defaultassign(self) -> None:
         self.xdefaultassign()
@@ -1007,6 +1046,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """
         self._clear_external_covariance()
         cov_ext: Optional[np.ndarray] = None
+        metadata = None
+        saved_frozen = None
+        prior_rows = None
 
         with h5py.File(str(fitresult_file), "r") as fext:
             if "x" in fext.keys() and "parms" in fext.keys():
@@ -1022,7 +1064,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 try:
                     from rabbit import io_tools
 
-                    res_ext = io_tools.get_fitresult(fext, fitresult_key)
+                    res_ext, metadata = io_tools.get_fitresult(fext, fitresult_key, meta=True)
                 except ImportError as exc:
                     from .io_and_aux import _load_meta_from_h5
 
@@ -1060,6 +1102,10 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                         and np.any(cov_cand != 0.0)
                     ):
                         cov_ext = cov_cand
+                        if isinstance(metadata, dict):
+                            saved_frozen, prior_rows = _saved_freeze_masks(
+                                metadata, parms_ext, res_ext, cov_ext
+                            )
 
         parms_cur = np.array([str(p) for p in self.parms], dtype=str)
         _, idxs, idxs_ext = np.intersect1d(
@@ -1087,6 +1133,11 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             mask = np.zeros(parms_cur.size, dtype=bool)
             mask[idxs] = True
             self.external_cov_mask = mask
+            if saved_frozen is not None:
+                fixed = idxs[prior_rows[idxs_ext]]
+                self.cov[fixed, fixed] = 0.
+                self._external_frozen_mask = np.zeros_like(mask)
+                self._external_frozen_mask[idxs] = saved_frozen[idxs_ext]
 
         if profile and self.bbstat.enabled:
             self._profile_beta()
@@ -4083,7 +4134,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         """Isolate profile fits, including their freeze and postfit state."""
         keys = ("x", "x0", "frozen_mask", "frozen_params", "_has_frozen", "cov", "cov_curv",
                 "bread", "mcstat_extra_var", "minimizer_result", "status", "edmval",
-                "_last_minimizer_method", "snapshot_file", "external_cov_loaded", "external_cov_mask")
+                "_last_minimizer_method", "snapshot_file", "external_cov_loaded", "external_cov_mask",
+                 "_external_frozen_mask")
         saved = {k: getattr(self, k) for k in keys}
         beta = self.bbstat.beta if self.bbstat.enabled else None
         try:

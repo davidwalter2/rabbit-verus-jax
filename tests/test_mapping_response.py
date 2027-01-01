@@ -1079,3 +1079,64 @@ def test_ordinary_sandwich_residual_response(tmp_path):
     restored.options.noHessian = True
     with pytest.raises(ValueError, match="needs curvature"):
         restored.mapping_chi2(FirstTwo())
+
+
+@pytest.mark.parametrize("layout", ["stock", "jax", "correlated", "unknown"])
+def test_saved_freeze_metadata(tmp_path, layout):
+    """Stock can retain an isolated frozen prior. JAX stores a zero row."""
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_loo_parity import _card
+    cli = _load_rabbit_fit_module()
+    card = _card(4)
+
+    def run(freeze, flags):
+        args = cli.make_parser().parse_args([
+            "input.h5", "--noBinByBinStat", "--allowNegativeParam",
+            "--covMode", "observed", *flags,
+        ])
+        args.freezeParameters = ["^ti.*"] if freeze else []
+        fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
+            noBinByBinStat=True, allowNegativeParam=True, covMode="observed",
+            freezeParameters=args.freezeParameters,
+        ))
+        out = cli._run_single_jax_dataset(
+            fit, card, args, dataset_kind="data", nobs=card.data_obs,
+            varnobs=None, do_blinding=False,
+        )
+        return fit, out
+
+    fit, result = run(True, [])
+    assert fit.frozen_params == ["tilt"]
+    assert result["cov"][1, 1] == 0.
+    reference = fit.mapping_chi2(_Identity())
+    path = tmp_path / "frozen.hdf5"
+    if layout == "jax":
+        meta = {"frozen_parameters": ["tilt"]}
+    else:
+        result["cov"][1, 1] = result["variances"][1] = result["prefit_variances"][1]
+        assert result["cov"][1, 1] == 1.
+        if layout == "correlated":
+            result["cov"][0, 1] = result["cov"][1, 0] = .001
+        meta = {"meta_info": {"args": {"freezeParameters": ["^ti.*"]}}}
+        if layout == "unknown":
+            meta = {}
+    io_tools.write_fitresults_hdf5(path, {"results": result}, meta)
+    load = ["--noFit", "--externalPostfit", str(path)]
+    restored, out = run(True, load)
+    if layout in ("correlated", "unknown"):
+        assert out["cov"] is None and out["covstatus"] == 0
+        return
+    np.testing.assert_array_equal(out["cov"], fit.cov)
+    np.testing.assert_allclose(restored.mapping_chi2(_Identity()), reference, rtol=1.e-10)
+    with restored._profile_state():
+        restored.defaultassign()
+        assert restored._external_frozen_mask is None
+    np.testing.assert_array_equal(restored._external_frozen_mask, [False, True])
+    _, released = run(False, load)
+    assert released["cov"] is None and np.isnan(released["variances"][1])
+    for flag in ("--scan", "--significance"):
+        with pytest.raises(ValueError, match="same frozen parameters"):
+            run(False, load + [flag, "sig"])
+    refitted, out = run(False, ["--externalPostfit", str(path)])
+    assert refitted._external_frozen_mask is None and out["cov"][1, 1] > 0.

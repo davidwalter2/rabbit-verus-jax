@@ -106,6 +106,14 @@ and EDM calculations enabled to recover its covariance. An incomplete
 matrix is omitted from the saved output. Covariance-based impacts require
 a complete covariance.
 
+Use the same `--freezeParameters` selection when reusing a minimum.
+Literal names take precedence, and other patterns match full names.
+The result metadata records the resolved names. For stock Rabbit files
+the reader recognizes frozen nuisance rows by the original freeze
+patterns and the isolated prefit variance. It treats those parameters as
+fixed. Changing the freeze selection requires a refit before a scan or
+significance test.
+
 When transferring a saved fit to a different observable with
 `--noFit --externalPostfit`, the cards may have different parameters.
 Histogram errors, covariance and variations use the saved covariance for
