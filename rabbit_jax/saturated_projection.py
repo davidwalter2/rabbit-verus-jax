@@ -193,15 +193,19 @@ def _retry_scaled_cg(operator, gradient, initial):
     rng = np.random.default_rng(0)
     scale = np.ones_like(gradient)
     rounds, samples = 3, 16
-    with np.errstate(over="raise", invalid="raise", divide="raise"):
-        for _round in range(rounds):
-            norms = np.zeros_like(scale)
-            for _ in range(samples):
-                signs = rng.choice((-1., 1.), size=scale.size)
-                product = scale * (operator @ (scale * signs))
-                np.hypot(norms, product, out=norms)
-            # A zero row may reflect an unconstrained, inactive nuisance.
+    for _round in range(rounds):
+        norms = np.zeros_like(scale)
+        for _ in range(samples):
+            signs = rng.choice((-1., 1.), size=scale.size)
+            # Leave the caller's floating-point policy in effect while
+            # evaluating the model, just as in the original CG solve.
+            product = operator @ (scale * signs)
+            with np.errstate(over="raise", invalid="raise"):
+                np.hypot(norms, scale * product, out=norms)
+        # A zero row may reflect an unconstrained, inactive nuisance.
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
             scale /= np.sqrt(np.where(norms > 0., norms, 1.))
+    with np.errstate(over="raise", invalid="raise"):
         diagonal = scale * scale
     if not np.all(np.isfinite(diagonal) & (diagonal > 0.)):
         raise np.linalg.LinAlgError("Invalid preconditioner")

@@ -315,7 +315,7 @@ def test_stationarity_block_retries_and_callback_fallback(monkeypatch):
     monkeypatch.setattr(fit, "_choose_hvp_chunk_size", lambda *a, **kw: 2)
     np.testing.assert_allclose(fit._stationarity_block(active), block, rtol=1.e-12)
     assert batches == [2, 1, 1]
-    for field in ("external_terms", "unbinned_terms", "_regularizers"):
+    for field in ("external_terms", "unbinned_terms", "_regularizers", "regularizer"):
         with monkeypatch.context() as m:
             m.setattr(fit, field, [object()])
             assert fit._stationarity_block(active) is None
@@ -342,8 +342,11 @@ def test_matrix_free_retry_checks_original_distance(n, monkeypatch):
             assert result[1] == 512
         return result
 
+    policy = np.geterr()
+
     def product(v):
         assert v[0] == 0.
+        assert np.geterr() == policy
         calls.append(1)
         return np.r_[np.nan, weights * v[1:]]
 
@@ -398,3 +401,52 @@ def test_matrix_free_retry_failure(cause, monkeypatch):
     monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
     assert not _stationary(fit, None)
     assert len(calls) == (2 if cause in ("residual", "stop") else 1)
+
+
+def test_stationarity_with_directional_regularizer():
+    """A regularizer may have a valid single HVP without a batching rule."""
+    from types import SimpleNamespace
+
+    import jax
+    import jax.numpy as jnp
+    from rabbit.inputdata import FitInputData
+    from rabbit_jax.saturated_projection import _stationary
+
+    @jax.custom_jvp
+    def penalty_gradient(x):
+        return x
+
+    @penalty_gradient.defjvp
+    def gradient_jvp(primals, tangents):
+        x, = primals
+        v, = tangents
+        # Stand-in for an external routine that acts on one direction.
+        hv = jax.pure_callback(np.copy, jax.ShapeDtypeStruct(v.shape, v.dtype), v)
+        return x, hv
+
+    @jax.custom_jvp
+    def penalty(x):
+        return .5 * (x @ x)
+
+    @penalty.defjvp
+    def penalty_jvp(primals, tangents):
+        x, = primals
+        v, = tangents
+        return penalty(x), penalty_gradient(x) @ v
+
+    n = 256
+    data = FitInputData.from_arrays(
+        procs=["sig", "bkg"], signals=["sig"], systs=[f"w{i:03d}" for i in range(n)],
+        data_obs=np.array([100.]), norm=np.array([[10., 100.]]),
+        logk=np.zeros((1, 2, n)), sumw2=np.zeros((1, 2)))
+    options = _default_options(noDirectHessian=True, noBinByBinStat=True)
+    fit = JaxFitter(data, Mu(data, allowNegativeParam=True), options, regularizer=penalty)
+    fit.set_nobs(data.data_obs)
+    with fit._profile_state("sig"):
+        fit.x[:] = 0.
+        fit.minimizer_result = SimpleNamespace(fun=1.)
+        direction = np.r_[0., np.ones(n)]
+        np.testing.assert_allclose(fit.loss_hessp(direction), 2. * direction)
+        assert _stationary(fit, None)
+        fit.x[1] = .1
+        assert not _stationary(fit, None)

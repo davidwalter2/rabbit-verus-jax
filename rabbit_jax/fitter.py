@@ -3342,7 +3342,8 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
     def _stationarity_block(self, active: np.ndarray) -> Optional[np.ndarray]:
         """Batch observed HVPs at the current point without computing a covariance."""
         # External callbacks can support a single direction but not vmap.
-        if self.external_terms or self.unbinned_terms or self._regularizers:
+        if (self.external_terms or self.unbinned_terms or self._regularizers
+                or self.regularizer is not None):
             return None
         xv = jnp.asarray(self.x, dtype=self.dtype)
         ordinary = self._mcstat_debias_suspended
