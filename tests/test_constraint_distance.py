@@ -481,3 +481,49 @@ def test_weak_bound_with_unit_tangent_step(orientation, precision, monkeypatch):
                     np.testing.assert_allclose(weights, mu, rtol=0., atol=1.e-7)
                 else:
                     np.testing.assert_array_equal(live, [0])
+
+
+@pytest.mark.parametrize("same", [False, True])
+def test_group_uses_complement_in_same_units(same):
+    from rabbit_jax.constraints import held_directions_in_group
+
+    # Distinct coordinates outside the group let both of its parameters
+    # move. Sharing the same outside coordinate fixes their difference.
+    rows = np.eye(2, 4)
+    rows[0, 2] = rows[1, 2 if same else 3] = 1.
+    scaled = rows * np.array([1., 2.**-60])[:, None]
+    held = held_directions_in_group(scaled, np.arange(4), [0, 1])
+    assert held.shape == (2, int(same))
+    expected = .5 * np.array([[1., -1.], [-1., 1.]]) if same else np.zeros((2, 2))
+    np.testing.assert_allclose(held @ held.T, expected, atol=1.e-14)
+
+
+def test_single_release_retains_two_independent_bounds_in_different_units():
+    rows = np.array([[1., 0., 0., 0.], [1., 1., 0., 0.], [0., 1., 1., 0.]])
+    scaled = rows * np.array([2.**36, 2.**-60, 1.])[:, None]
+    g = rows.T @ [3., 5., 7.] + [0., 0., 0., .25]
+    fit = face_held_covariance(g, np.diag([1., 2., 3., 4.]), np.zeros(3), scaled,
+                               lower=np.zeros(3), upper=np.full(3, np.inf))
+    # The individual free directions are (1,-1,1), (0,1,-1) and
+    # (0,0,1) on the first three axes. The fourth is always free.
+    np.testing.assert_allclose([v["release_dnll"] for v in fit["active"]],
+                               [.5*9/6, .5*25/5, .5*49/3], rtol=1.e-12)
+
+
+@pytest.mark.parametrize("precision", ["native", "float64"])
+def test_wide_face_product_matches_accurate_sum(precision, monkeypatch):
+    from math import fsum
+    from rabbit_jax import constraints
+
+    if precision == "float64":
+        monkeypatch.setattr(constraints, "_FACE_DTYPE", np.float64)
+    # The last row forces a third level of rounding error. The first
+    # two leading terms are too large to see any of the next ones.
+    rng = np.random.default_rng(370)
+    a = rng.integers(-2**20, 2**20, (7, 1031)).astype(float)
+    a = np.ldexp(a, rng.integers(-160, 161, a.shape))
+    a[:, 0] = [2.**140, 2.**70, 1., 2.**-70, -2.**140, -2.**70, -1.]
+    w = np.vstack((rng.integers(-128, 129, (5, 7)), np.ones(7)))
+    expected = np.array([[fsum(r * col) for col in a.T] for r in w])
+    assert expected[-1, 0] == 2.**-70
+    np.testing.assert_array_equal(constraints._face_product(w, a), expected)

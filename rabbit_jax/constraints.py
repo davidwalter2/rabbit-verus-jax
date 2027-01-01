@@ -986,6 +986,35 @@ _FACE_DTYPE = np.longdouble
 _FACE_REFINEMENT_RATIO = np.cbrt(np.finfo(float).eps)
 
 
+def _leading_face_product(weights, faces):
+    """Accurately sum exact leading products over independent columns.
+
+    Use TwoSum for the running total and its correction. If adding
+    corrections loses a bit, defer just that column to math.fsum. Work
+    one row at a time so the extra arrays have parameter length only.
+    """
+    from math import fsum
+
+    def add(a, b):
+        total = a + b
+        part = total - a
+        return total, (a - (total - part)) + (b - part)
+
+    rows = np.empty((len(weights), faces.shape[1]), dtype=_FACE_DTYPE)
+    for i, row in enumerate(weights):
+        total = row[0] * faces[0]
+        correction = np.zeros_like(total)
+        fallback = np.zeros_like(total, dtype=bool)
+        for factor, face in zip(row[1:], faces[1:], strict=True):
+            total, low = add(total, factor * face)
+            correction, lost = add(correction, low)
+            fallback |= lost != 0.
+        rows[i] = total + correction
+        for j in np.flatnonzero(fallback):
+            rows[i, j] = fsum(row * faces[:, j])
+    return rows
+
+
 def _face_product(weights, faces, offset=None):
     """Evaluate offset + weights @ faces for nearly parallel constraints.
 
@@ -1006,7 +1035,9 @@ def _face_product(weights, faces, offset=None):
         # The leading products can lose a small term before the other
         # terms cancel. Even extended precision can miss it if the
         # rotation has very different weights along different normals.
-        if offset is None:
+        if offset is None and a.shape[1] >= 128:
+            rows = _leading_face_product(w, a)
+        elif offset is None:
             rows = np.array([[fsum(row * col) for col in a.T] for row in w], dtype=_FACE_DTYPE)
         else:
             rows = np.array([fsum([g, *(row * a)]) for g, row in zip(offset, w, strict=True)])
