@@ -18,7 +18,7 @@
 | **Model Dispatch, FP Execution & AD** | Wrong model selected, floating-point rounding/TF32 loss, or NaN gradients | `verikon check` (`run` FP64 parity, Taylor `R1`/`R2`, Hessian symmetry, and AD-NaN corner fuzzing) | 9 |
 | **Cache, I/O & Serialization** | Binary ABI drift, stale cache reuse, or malformed HDF5/TFLite output | `boundary_guard.py` (C++17 ABI & sentinels) + round-trip / schema tests | 9 |
 | **FFI & Native Library Bridge** | C-ABI signature mismatch, missing shared library, or unhandled error code | Fail-closed `MissingArtifactError` / error-code tests + `boundary_guard.py` | 4 |
-| **CLI, Diagnostics & Wrappers** | Wrong CLI default, mislabeled plot/table output, or broken packaging | Unit tests, CLI regression tests, and PR review | 119 |
+| **CLI, Diagnostics & Wrappers** | Wrong CLI default, mislabeled plot/table output, or broken packaging | Unit tests, CLI regression tests, and PR review | 120 |
 
 ## Generated & Byte-Checked Files (Not Hand-Edited Glue)
 
@@ -82,6 +82,7 @@
 - `rabbit/parsing.py`
 - `rabbit/regularization/__init__.py`
 - `rabbit/regularization/helpers.py`
+- `rabbit/regularization/insitu.py`
 - `rabbit/regularization/lcurve.py`
 - `rabbit/regularization/regularizer.py`
 - `rabbit/regularization/svd.py`
