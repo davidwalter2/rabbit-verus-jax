@@ -39,6 +39,7 @@ from scipy.stats import norm as scipy_norm
 from . import _verified_dispatch as _vd
 from . import _verified_kernels as _vk
 from . import loo as _loo
+from . import direct_loo as _direct_loo
 from . import bin_dgemm as _bd
 from .bbstat import JaxBinByBinStat
 from .bin_dgemm import _is_oom_error
@@ -1493,11 +1494,14 @@ class JaxFitter(ObservableUncertaintyMixin):
         return self._data_nll_scalar(nexp_p, nobs, varnobs) + lbeta_val
 
     def _replica_loss_sum(self, x, mt, nobs, lognobs, varnobs, beta0, *,
-                          profile=True, full_nll=False, raw=None):
+                          profile=True, full_nll=False, raw=None, norms=None):
         """Profile each replica independently, keeping the full-sample kstat."""
-        yields, norms = self._compute_fold_yields_jax(
-            x, mt, return_norm=True, norm_folds_override=raw
-        )
+        if norms is None:
+            yields, norms = self._compute_fold_yields_jax(
+                x, mt, return_norm=True, norm_folds_override=raw
+            )
+        else:
+            yields = jnp.sum(norms, axis=-1)
 
         def one(n, norm):
             fixed = None
@@ -1529,6 +1533,7 @@ class JaxFitter(ObservableUncertaintyMixin):
         use_kfold: bool = True,
         meat: bool = False,
         fixed_beta: Optional[jax.Array] = None,
+        local_norms: Optional[tuple] = None,
     ) -> jax.Array:
         mt = self._model_tensors() if model_tensors is None else model_tensors
         dref_j = mt[5]
@@ -1539,7 +1544,8 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         x_phys = self._to_physical_x(x)
         reg_need_obs = bool(self._regularizers) and self._regularizers_need_observables()
-        norm_eval = self._expected_norm_jax(x, mt, full=reg_need_obs)
+        norm_eval = (self._expected_norm_jax(x, mt, full=reg_need_obs)
+                     if local_norms is None else local_norms[0])
         norm_full = norm_eval[: self.nbins]
         nexp_full = jnp.sum(norm_full, axis=-1)
 
@@ -1565,7 +1571,8 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         if kfold_active and self._use_loo:
             replica_sum = self._replica_loss_sum(
-                x, mt, nobs, lognobs, varnobs, beta0, profile=profile, full_nll=full_nll
+                x, mt, nobs, lognobs, varnobs, beta0, profile=profile, full_nll=full_nll,
+                norms=None if local_norms is None else local_norms[1],
             )
             data_and_bb = _vk.mcstat_loo_combine(full_term, replica_sum, self._n_folds)
         elif kfold_active:
@@ -1692,11 +1699,13 @@ class JaxFitter(ObservableUncertaintyMixin):
         model_tensors: tuple[Any, ...],
         *,
         debiased: bool = True,
+        local_norms: Optional[tuple] = None,
     ) -> jax.Array:
         """Scalar whose Hessian is exact Gauss-Newton Fisher curvature (1:1 upstream `_fisher_core`)."""
         del nobs, lognobs, beta0
         x_phys = self._to_physical_x(x)
-        norm_full = self._expected_norm_jax(x, model_tensors, full=False)
+        norm_full = (self._expected_norm_jax(x, model_tensors, full=False)
+                     if local_norms is None else local_norms[0])
         nexp_full = jnp.sum(norm_full, axis=-1)
         var_bb = self._bb_model_variance_jax(norm_full)
         if var_bb is not None:
@@ -1707,7 +1716,10 @@ class JaxFitter(ObservableUncertaintyMixin):
         if fold_active and self._use_loo:
             # The full sample can differ from the replica mean after a
             # nonlinear variation. Use its actual yield for both curvatures.
-            per_fold = self._compute_fold_yields_jax(x, model_tensors) if debiased else None
+            per_fold = None
+            if debiased:
+                per_fold = (self._compute_fold_yields_jax(x, model_tensors)
+                            if local_norms is None else jnp.sum(local_norms[1], axis=-1))
             n_sumfold = nexp_full
             nref = jax.lax.stop_gradient(nexp_full)
         elif fold_active:
@@ -1882,6 +1894,10 @@ class JaxFitter(ObservableUncertaintyMixin):
         self._jit_val_grad_hessp = wrap(_val_grad_hessp)
         self._jit_hessp_chunk = wrap(
             jax.vmap(_hessp_only, in_axes=(None, 0, None, None, None, None, None, None))
+        )
+        self._direct_loo_kernels = {}
+        self._jit_hessp_ordinary_chunk = wrap(
+            jax.vmap(_hessp_only_ordinary, in_axes=(None, 0, None, None, None, None, None, None))
         )
         self._jit_hessp_meat_chunk = wrap(
             jax.vmap(_hessp_meat, in_axes=(None, 0, None, None, None, None, None, None))
@@ -3205,6 +3221,10 @@ class JaxFitter(ObservableUncertaintyMixin):
             return float(v), g_np, h_np
 
         v, g_np = self.loss_val_grad(x_np)
+        mode = "ordinary" if self._mcstat_debias_suspended else "observed"
+        direct = _direct_loo.assemble(self, xv, mode, return_jax=return_jax)
+        if direct is not None:
+            return float(v), g_np, direct
         if self._can_use_linearized_hvp():
             use_kf = not self._mcstat_debias_suspended
             cache = self._get_linearized_cache(x_np, use_kfold=use_kf, meat=False)
@@ -3223,12 +3243,7 @@ class JaxFitter(ObservableUncertaintyMixin):
 
         chunk_fn = self._jit_hessp_chunk
         if self._mcstat_debias_suspended:
-            chunk_fn = jax.jit(
-                jax.vmap(
-                    lambda xv_, pv_, *a_: self._jit_hessp_only_ordinary(xv_, pv_, *a_),
-                    in_axes=(None, 0, None, None, None, None, None, None),
-                )
-            )
+            chunk_fn = self._jit_hessp_ordinary_chunk
         h_np = self._assemble_hessian_chunked(chunk_fn, xv, args)
         return float(v), g_np, (jnp.asarray(h_np, dtype=self.dtype) if return_jax else h_np)
 
@@ -3262,6 +3277,9 @@ class JaxFitter(ObservableUncertaintyMixin):
         x_np = np.asarray(self.x if x is None else x, dtype=np.float64).ravel()
         xv = jnp.asarray(x_np, dtype=self.dtype)
         args = self._current_args()
+        direct = _direct_loo.assemble(self, xv, "fisher" if debiased else "fisher_full")
+        if direct is not None:
+            return direct
         if self._can_use_linearized_hvp():
             build_j, chunk_j = self._get_linearized_fisher_kernels(debiased=debiased)
             cache = build_j(xv, *args)
@@ -3276,6 +3294,9 @@ class JaxFitter(ObservableUncertaintyMixin):
         x_np = np.asarray(self.x if x is None else x, dtype=np.float64).ravel()
         xv = jnp.asarray(x_np, dtype=self.dtype)
         args = self._current_args()
+        direct = _direct_loo.assemble(self, xv, "meat")
+        if direct is not None:
+            return direct
         if self._can_use_linearized_hvp():
             cache = self._get_linearized_cache(x_np, use_kfold=False, meat=True)
             if self._can_use_bin_dgemm(use_kfold=False, meat=True):
@@ -3386,6 +3407,9 @@ class JaxFitter(ObservableUncertaintyMixin):
             chunk_fn = self._build_split_meat_chunk_kernel()
 
             def _eval_once() -> np.ndarray:
+                direct = _direct_loo.assemble(self, xv, "split")
+                if direct is not None:
+                    return direct
                 return self._assemble_hessian_chunked(
                     chunk_fn, xv, self._current_args(), extra_factor=3.5
                 )

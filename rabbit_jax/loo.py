@@ -158,7 +158,13 @@ def replica_norms(fit, raw, logk, split, rnorm, theta, mta):
             variation = fit._logk_folds_matvec(split, mta)
             if not mult:
                 variation = vk.mcstat_loo_rescale(variation, k)
-    if split is not None:
+    return shifted_replicas(fit, replicas, rnorm, full, variation, split is not None)
+
+
+def shifted_replicas(fit, replicas, rnorm, full, variation, split):
+    """Common response, including the coupling among all deleted replicas."""
+    mult = fit.systematic_type == "log_normal"
+    if split:
         variation = jnp.where(fit._loo_shared, full, variation)
         if mult and fit.mcstat_fold_bound:
             variation = full + bound_deviations(

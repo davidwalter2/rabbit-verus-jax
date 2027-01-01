@@ -1,0 +1,280 @@
+"""Exact binwise curvature for delete-one fits with more than two folds.
+
+Each bin depends on one shift per process in the full sample and, when
+split, in each replica. Differentiate this small, coupled system once.
+The original likelihood handles profiles, shared cells and the radial
+bound. Stream the design matrices into J^T W J without ever unpacking a
+card-sized Jacobian. The general HVP handles any remaining model rows.
+"""
+from __future__ import annotations
+
+import logging
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from . import _verified_dispatch as vd
+from . import _verified_kernels as vk
+from . import bin_dgemm as bd
+from . import loo
+
+logger = logging.getLogger(__name__)
+_MAX_LOCAL_BYTES = 3 << 30
+_CHUNK_BYTES = 512 << 20
+
+
+def _split_action(loss, point, folds, variance):
+    """Linearize both mixed derivatives before applying the split covariance."""
+    mean = jnp.broadcast_to(jnp.mean(folds, axis=0, keepdims=True), folds.shape)
+    total = jnp.sum(variance, axis=0, keepdims=True)
+
+    def cov(u):
+        vu = jnp.sum(variance * u, axis=0, keepdims=True)
+        return vk.mcstat_split_meat_cov_apply(variance, u, vu, total)
+
+    # Mixed map A: shift perturbations -> fold-score perturbations. Its
+    # transpose propagates the covariance back without a second trace.
+    _, actual = jax.linearize(lambda p: jax.grad(loss, 1)(p, folds), point)
+    _, average = jax.linearize(lambda p: jax.grad(loss, 1)(p, mean), point)
+    back = jax.linear_transpose(actual, point)
+    back_mean = jax.linear_transpose(average, point)
+
+    def apply(direction):
+        a = average(direction)
+        delta = 0.5 * cov(actual(direction) - a)
+        return back_mean(cov(a) - delta)[0] + back(delta)[0]
+
+    return apply
+
+
+def _local(fit, mode, split, pm_procs):
+    replicas = mode in ("observed", "fisher", "split")
+    k = fit._n_folds
+    p = fit.nproc
+    nz = p * (1 + k if split else 1)
+    nq = 0 if pm_procs is None else int(pm_procs.size)
+    dim = nz + nq
+
+    def build(x, nobs, lognobs, varnobs, x0, beta0, mt):
+        _, rate, theta = fit._rnorm_and_theta(x)
+        if fit.symmetric_tensor:
+            mta = theta
+            d1 = d2 = None
+        else:
+            tangent = jnp.ones_like(theta)
+            def hinge(t):
+                return vk.rabbit_half_mthetaalpha(t)[fit.nsyst:]
+            def first(t):
+                return jax.jvp(hinge, (t,), (tangent,))[1]
+            d1, d2 = jax.jvp(first, (theta,), (tangent,))
+            mta = vk.rabbit_half_mthetaalpha(theta)
+        fields = [fit._logk_matvec(mt[1], mta)]
+        if split:
+            shifts = fit._logk_folds_matvec(mt[3], mta)
+            fields.append(shifts.transpose(1, 0, 2).reshape(fit.nbins, -1))
+        if nq:
+            fields.append(jnp.zeros((fit.nbins, nq), dtype=x.dtype))
+        point = jnp.concatenate(fields, axis=1)
+        mult = fit.systematic_type == "log_normal"
+
+        def norms(z, raw):
+            full = z[:, :p]
+            r = rate
+            if nq:
+                # Local log-rate coordinates are centred at zero. Their
+                # sparse design is exact by the parameter model contract.
+                mapped = vk.direct_hessian_log_normal_q(r[:, pm_procs], z[:, nz:])
+                r = r.at[:, pm_procs].set(mapped)
+            norm = mt[0][:fit.nbins]
+            if mult:
+                y = vk.direct_hessian_log_normal_q(norm, full) * r
+            else:
+                y = vk.mcstat_fold_yield_normal(norm, r, full, fit._additive_scale[:fit.nbins])
+            if not replicas:
+                return y, None
+            variation = full
+            if split:
+                variation = z[:, p:nz].reshape(fit.nbins, k, p).transpose(1, 0, 2)
+                if not mult:
+                    variation = vk.mcstat_loo_rescale(variation, k)
+            yf = loo.shifted_replicas(fit, loo.replica_nominals(raw), r, full, variation, split)
+            return y, yf
+
+        def local_loss(z):
+            values = norms(z, mt[2])
+            args = (x, nobs, lognobs, varnobs, x0, beta0, mt)
+            if mode in ("fisher", "fisher_full"):
+                return fit._fisher_surrogate_jax(
+                    *args, debiased=replicas, local_norms=values
+                )
+            return fit._compute_nll_jax(
+                *args, use_kfold=replicas, meat=mode == "meat", local_norms=values
+            )
+
+        def split_loss(z, raw):
+            total = fit._replica_loss_sum(
+                x, mt, nobs, lognobs, varnobs, beta0, norms=norms(z, raw)[1]
+            )
+            return vk.mcstat_loo_combine(0., total, k)
+
+        if mode == "split":
+            action = _split_action(split_loss, point, mt[2], mt[4])
+            grad = None
+        else:
+            grad, action = jax.linearize(jax.grad(local_loss), point)
+        # Independent bins permit a simultaneous unit tangent in every bin.
+        # A loop bounds transient profile storage independently of dim.
+        def column(direction):
+            return action(jnp.broadcast_to(direction, point.shape))
+        weights = jax.lax.map(column, jnp.eye(dim, dtype=x.dtype))
+
+        correction = jnp.zeros_like(theta)
+        if d2 is not None and mode in ("ordinary", "observed", "meat"):
+            pull = fit._logk_rmatvec(mt[1], grad[:, :p])
+            if split:
+                gf = grad[:, p:nz].reshape(fit.nbins, k, p).transpose(1, 0, 2)
+                pull = pull + fit._logk_folds_rmatvec(mt[3], gf)
+            correction = d2 * pull[fit.nsyst:]
+        return weights, d1, correction
+
+    return build
+
+
+def _pointers(indptr, spec, cb, nbins, nproc, nf):
+    """Precompute CSR windows on the host in the materializer's row order."""
+    start = np.arange(0, nbins, cb, dtype=np.int64)
+    if indptr is None or spec is None or not spec.has_sparse:
+        return jnp.zeros((len(start), nf, 2, nproc), dtype=jnp.int32)
+    base = (np.arange(nproc) * spec.n_rows)[None, :] + (np.arange(nf) * nbins)[:, None]
+    lo = indptr[base + start[:, None, None]]
+    hi = indptr[base + np.minimum(start + cb, nbins)[:, None, None]]
+    return jnp.asarray(np.stack([lo, hi - lo], axis=2), dtype=jnp.int32)
+
+def _factory(fit, mode, split, table, cb):
+    n, p = fit.nbins, fit.nproc
+    k = fit._n_folds
+    ns = fit.nsyst
+    pm_procs = None if table is None else table[3]
+    nlin = 0 if table is None else len(table[1])
+    build = _local(fit, mode, split, pm_procs)
+    obs, ip, spec = bd.make_bin_chunk_materializer(fit, is_folds=False, cb=cb)
+    ptr = _pointers(ip, spec, cb, n, p, 1)
+    ptr_f = None
+    if split:
+        fold, ifold, fspec = bd.make_bin_chunk_materializer(fit, is_folds=True, cb=cb)
+        ptr_f = _pointers(ifold, fspec, cb, n, p, k)
+
+    def project(weights, d1, correction, l0, lf, pidx, coeff, pointers, pointers_f, prior):
+        def step(i, acc):
+            start = jnp.int32(i * cb)
+            count = jnp.minimum(n - start, jnp.int32(cb))
+            obs_ptr = pointers[i, 0]
+            design = obs(l0, start, count, obs_ptr[0], obs_ptr[1])
+            if split:
+                def one(j, ps):
+                    return fold(lf, start + j * n, count, ps[0], ps[1])
+                f = jax.vmap(one)(jnp.arange(k, dtype=jnp.int32), pointers_f[i])
+                design = jnp.concatenate([design, f.transpose(1, 0, 2, 3).reshape(
+                    cb, k * p, fit._logk_k_dim
+                )], axis=1)
+            if d1 is not None:
+                design = vk.direct_hessian_asym_combine(design[:, :, :ns], design[:, :, ns:], d1)
+            if nlin:
+                nz = design.shape[1]
+                ids = bd.slice_pad_bins(pidx, start, count, cb)
+                values = bd.slice_pad_bins(coeff, start, count, cb)
+                q = ids.shape[1]
+                design = jnp.pad(design, ((0, 0), (0, q), (nlin, 0)))
+                design = design.at[
+                    jnp.arange(cb)[:, None, None], nz + jnp.arange(q)[None, :, None], ids
+                ].add(values)
+            bins = jnp.minimum(start + jnp.arange(cb), n - 1)
+            w = weights[:, bins, :].transpose(1, 0, 2)
+            # All padded design rows are zero, including the model rows.
+            lhs = design.reshape(-1, nlin + ns)
+            rhs = (w @ design).reshape(-1, nlin + ns)
+            return acc + lhs.T @ rhs
+
+        h = jax.lax.fori_loop(
+            0, (n + cb - 1) // cb, step,
+            jnp.zeros((ns + nlin, ns + nlin), dtype=weights.dtype)
+        )
+        if mode != "split":
+            h = vk.direct_hessian_add_diag_prior(h, prior.at[nlin:].add(correction))
+        return h
+
+    wrap = jax.jit if getattr(fit.options, "jitCompile", True) else (lambda fn: fn)
+    return wrap(build), wrap(project), ptr, ptr_f
+
+
+def _evaluate(fit, x, mode, split, table, cb, return_jax):
+    key = (mode, cb)
+    if key not in fit._direct_loo_kernels:
+        fit._direct_loo_kernels[key] = _factory(fit, mode, split, table, cb)
+    build, project, ptr, ptr_f = fit._direct_loo_kernels[key]
+    args = fit._current_args()
+    mt = args[-1]
+    w, d1, corr = build(x, *args)
+    covered = indices = pidx = coeff = None
+    prior = fit.cw[fit.nparams:]
+    nlin = 0
+    if table is not None:
+        covered, indices, lin, _, pidx, coeff = table
+        nlin = len(indices)
+        prior = jnp.concatenate([fit.cw[lin], prior])
+    h = project(w, d1, corr, mt[1], mt[3] if split else None, pidx, coeff, ptr, ptr_f, prior)
+    h.block_until_ready()
+    del w
+    chunk = {
+        "ordinary": fit._jit_hessp_ordinary_chunk,
+        "observed": fit._jit_hessp_chunk,
+        "fisher": fit._jit_hessp_fisher_deb_chunk,
+        "fisher_full": fit._jit_hessp_fisher_full_chunk,
+        "meat": fit._jit_hessp_meat_chunk,
+    }.get(mode)
+    if mode == "split":
+        chunk = fit._build_split_meat_chunk_kernel()
+
+    def model_rows(directions, current, tensors):
+        return chunk(current[0], directions, *current[1:], tensors)
+
+    return bd.finalize_bin_dgemm_matrix(
+        fit, h[nlin:, nlin:], model_rows, (x, *args[:-1]), mt, extra_factor=4.,
+        H_pt=h[:nlin, nlin:], H_pp=h[:nlin, :nlin],
+        lin_param_idxs=indices, covered_pm_mask=covered, return_jax=return_jax,
+    )
+
+
+def assemble(fit, x, mode, *, return_jax=False):
+    """Return None for cards requiring the general chunked HVP path."""
+    if not (fit._use_loo and fit._n_folds > 2 and fit._norm_folds_j is not None
+            and (mode == "ordinary" or fit._fold_debias_active())):
+        return None
+    if (fit.covarianceFit or fit._logk_is_sparse or not fit._has_logk or fit.nbins == 0
+            or fit.external_terms or fit.external_terms_non_mcstat
+            or fit.regularizer is not None or fit._regularizers
+            or (not fit._force_bin_dgemm and fit.nsyst < 256)):
+        return None
+    table = fit._get_log_linear_pm_table()
+    split = mode in ("observed", "fisher", "split") and fit._logk_folds_j is not None
+    dim = fit.nproc * (1 + fit._n_folds if split else 1)
+    columns = fit._logk_k_dim
+    if table is not None:
+        dim += int(table[3].size)
+        columns += len(table[1])
+    if fit.nbins * dim * dim * 8 > _MAX_LOCAL_BYTES:
+        return None
+    cb = vd.choose_fold_chunk_size_safe(fit.nbins, max(8, dim * columns * 8 * 4),
+                                        _CHUNK_BYTES, 2048)
+    while True:
+        try:
+            return _evaluate(fit, x, mode, split, table, cb, return_jax)
+        except Exception as exc:
+            if not bd._is_oom_error(exc):
+                raise
+            if cb <= 1:
+                logger.warning("Delete-one %s exceeded available memory, using chunked HVP", mode)
+                return None
+            cb = max(1, cb // 2)
+            logger.info("Retrying delete-one %s with %d bins per chunk", mode, cb)
