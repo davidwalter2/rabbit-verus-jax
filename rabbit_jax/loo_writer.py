@@ -175,7 +175,7 @@ def book_variation(writer, h, name, process, channel, fold_axis, *, mirror,
 
 def write_folds(writer, f, norm, logk, channels, procs, systs):
     """Store one replica at a time, in the same order as the main tensors."""
-    from .io_and_aux import _DEFAULT_COMPRESSION_KWARGS, write_flat_in_chunks
+    from .writer_sparse import dataset
 
     k = writer._fold_count
     if k is None:
@@ -190,65 +190,26 @@ def write_folds(writer, f, norm, logk, channels, procs, systs):
     blocks = [(spans[ch], columns[p], proc) for (ch, p), proc in writer._folded.items()]
     selected = {s for _, _, block in blocks for s, _ in block.variations}
     index = {s: i for i, s in enumerate(systs)}
-    sparse = writer.sparse
-    if sparse:
-        rows, cols = np.nonzero(norm)
-        pick = np.array([i for i, s in enumerate(systs) if s in selected], dtype=np.int64)
-        if selected:
-            if additive:
-                f.attrs["mcstat_fold_additive_delta"] = "full_normalization"
-            write_flat_in_chunks(pick, f, "hmcstat_folded_syst_idx", maxChunkBytes=writer.chunkSize)
-            packed = {systs[i]: j for j, i in enumerate(pick)}
-            # Map a channel/process block to its sparse coordinates just once.
-            groups = []
-            for span, col, proc in blocks:
-                entries = np.flatnonzero((cols == col) & (rows >= span.start) & (rows < span.stop))
-                groups.append((entries, rows[entries] - span.start, col, proc))
-
-    def dataset(name, shape):
-        size = math.prod(shape)
-        kwargs = {}
-        if size:
-            kwargs.update(_DEFAULT_COMPRESSION_KWARGS)
-            kwargs["chunks"] = (min(size, max(1, writer.chunkSize // writer.dtype.itemsize)),)
-        ds = f.create_dataset(name, (size,), dtype=writer.dtype, **kwargs)
-        ds.attrs["original_shape"] = np.array(shape, dtype=np.int64)
-        return ds
-
-    shape = (k, len(rows)) if sparse else (k, *norm.shape)
-    nh = dataset("hnorm_folds", shape)
-    vh = dataset("hsumw2_folds", shape)
+    shape = (k, *norm.shape)
+    nh = dataset(writer, f, "hnorm_folds", shape)
+    vh = dataset(writer, f, "hsumw2_folds", shape)
     if selected:
-        lh = (dataset("hlogk_folds_delta", (k, len(rows), len(pick))) if sparse
-              else dataset("hlogk_folds", (k, *logk.shape)))
+        lh = dataset(writer, f, "hlogk_folds", (k, *logk.shape))
     for r in range(k):
         y, v = norm / k, np.zeros_like(norm)
         for span, col, proc in blocks:
             y[span, col] = proc.nominal[r]
             v[span, col] = proc.variance[r]
-        if sparse:
-            y, v = y[rows, cols], v[rows, cols]
         off = slice(r * y.size, (r + 1) * y.size)
         nh[off], vh[off] = y.ravel(), v.ravel()
         if not selected:
             continue
-        if sparse:
-            variations = np.zeros((len(rows), len(pick)), dtype=writer.dtype)
-            for entries, local, col, proc in groups:
-                for (s, component), data in proc.variations.items():
-                    ref = (logk[rows[entries], col, index[s]] if writer.symmetric_tensor
-                           else logk[rows[entries], col, component, index[s]])
-                    values = data[r, local]
-                    if additive:
-                        values = np.asarray(vk.mcstat_loo_rescale(jnp.asarray(values), k))
-                    variations[entries, packed[s]] = values - ref
-        else:
-            variations = logk * ((k - 1.0) / k) if additive else logk.copy()
-            for span, col, proc in blocks:
-                for (s, component), data in proc.variations.items():
-                    if writer.symmetric_tensor:
-                        variations[span, col, index[s]] = data[r]
-                    else:
-                        variations[span, col, component, index[s]] = data[r]
+        variations = logk * ((k - 1.0) / k) if additive else logk.copy()
+        for span, col, proc in blocks:
+            for (s, component), data in proc.variations.items():
+                if writer.symmetric_tensor:
+                    variations[span, col, index[s]] = data[r]
+                else:
+                    variations[span, col, component, index[s]] = data[r]
         lh[r * variations.size:(r + 1) * variations.size] = variations.ravel()
         del variations

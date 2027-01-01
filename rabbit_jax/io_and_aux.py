@@ -2533,44 +2533,46 @@ class SimpleTensorWriter:
         )
         nbinsfull = sum(self.nbinschan[c] for c, _ in ordered_channels)
 
-        norm = np.zeros((nbinsfull, nproc), dtype=self.dtype)
-        sumw = np.zeros((nbinsfull, nproc), dtype=self.dtype)
-        sumw2 = np.zeros((nbinsfull, nproc), dtype=self.dtype)
         data_obs = np.zeros((nbins,), dtype=self.dtype)
         data_var = np.zeros((nbins,), dtype=self.dtype)
         pseudodata = np.empty((nbins, len(self.pseudodata_names)), dtype=self.dtype)
 
-        if self.symmetric_tensor:
-            logk = np.zeros((nbinsfull, nproc, nsyst), dtype=self.dtype)
-        else:
-            logk = np.zeros((nbinsfull, nproc, 2, nsyst), dtype=self.dtype)
+        if not self.sparse:
+            norm = np.zeros((nbinsfull, nproc), dtype=self.dtype)
+            sumw = np.zeros((nbinsfull, nproc), dtype=self.dtype)
+            sumw2 = np.zeros((nbinsfull, nproc), dtype=self.dtype)
+            if self.symmetric_tensor:
+                logk = np.zeros((nbinsfull, nproc, nsyst), dtype=self.dtype)
+            else:
+                logk = np.zeros((nbinsfull, nproc, 2, nsyst), dtype=self.dtype)
 
         ibin = 0
         for chan, info in ordered_channels:
             nb = self.nbinschan[chan]
-            for iproc, proc in enumerate(procs):
-                if proc not in self.dict_norm[chan]:
-                    continue
-                norm[ibin : ibin + nb, iproc] = self.dict_norm[chan][proc]
-                sumw[ibin : ibin + nb, iproc] = self.dict_norm[chan][proc]
-                sumw2[ibin : ibin + nb, iproc] = self.dict_sumw2[chan][proc]
-                for isyst, syst in enumerate(systs):
-                    if syst in self.dict_logkavg[chan][proc]:
-                        if self.symmetric_tensor:
-                            logk[ibin : ibin + nb, iproc, isyst] = self.dict_logkavg[
-                                chan
-                            ][proc][syst]
-                        else:
-                            logk[ibin : ibin + nb, iproc, 0, isyst] = self.dict_logkavg[
-                                chan
-                            ][proc][syst]
-                    if (
-                        not self.symmetric_tensor
-                        and syst in self.dict_logkhalfdiff[chan][proc]
-                    ):
-                        logk[ibin : ibin + nb, iproc, 1, isyst] = (
-                            self.dict_logkhalfdiff[chan][proc][syst]
-                        )
+            if not self.sparse:
+                for iproc, proc in enumerate(procs):
+                    if proc not in self.dict_norm[chan]:
+                        continue
+                    norm[ibin : ibin + nb, iproc] = self.dict_norm[chan][proc]
+                    sumw[ibin : ibin + nb, iproc] = self.dict_norm[chan][proc]
+                    sumw2[ibin : ibin + nb, iproc] = self.dict_sumw2[chan][proc]
+                    for isyst, syst in enumerate(systs):
+                        if syst in self.dict_logkavg[chan][proc]:
+                            if self.symmetric_tensor:
+                                logk[ibin : ibin + nb, iproc, isyst] = self.dict_logkavg[
+                                    chan
+                                ][proc][syst]
+                            else:
+                                logk[ibin : ibin + nb, iproc, 0, isyst] = self.dict_logkavg[
+                                    chan
+                                ][proc][syst]
+                        if (
+                            not self.symmetric_tensor
+                            and syst in self.dict_logkhalfdiff[chan][proc]
+                        ):
+                            logk[ibin : ibin + nb, iproc, 1, isyst] = (
+                                self.dict_logkhalfdiff[chan][proc][syst]
+                            )
             if not info["masked"]:
                 for idx, name in enumerate(self.pseudodata_names):
                     if name not in self.dict_pseudodata.get(chan, {}):
@@ -2586,7 +2588,8 @@ class SimpleTensorWriter:
 
         precision = _writer_covariance.precision(self, ordered_channels, data_var)
         # A zero nominal has no row in the sparse representation either.
-        logk[norm == 0] = 0.0
+        if not self.sparse:
+            logk[norm == 0] = 0.0
         os.makedirs(str(outfolder), exist_ok=True)
         outpath = os.path.join(str(outfolder), outfilename)
         if not outpath.endswith((".hdf5", ".h5")):
@@ -2674,46 +2677,12 @@ class SimpleTensorWriter:
             )
             if precision is not None:
                 write_flat_in_chunks(precision, f, "hdata_cov_inv", maxChunkBytes=self.chunkSize)
-            write_flat_in_chunks(sumw, f, "hsumw", maxChunkBytes=self.chunkSize)
-            write_flat_in_chunks(sumw2, f, "hsumw2", maxChunkBytes=self.chunkSize)
-
             if self.sparse:
-                nz_b, nz_p = np.nonzero(norm)
-                norm_indices = np.stack([nz_b, nz_p], axis=-1).astype(np.int64)
-                norm_values = norm[nz_b, nz_p]
-                write_sparse(
-                    norm_indices,
-                    norm_values,
-                    (nbinsfull, nproc),
-                    f,
-                    "hnorm_sparse",
-                    maxChunkBytes=self.chunkSize,
-                )
-                nnz_norm = int(norm_values.size)
-                if self.symmetric_tensor:
-                    lk_2d = logk[nz_b, nz_p, :]  # [nnz_norm, nsyst]
-                    lk_cols = nsyst
-                else:
-                    lk_avg = logk[nz_b, nz_p, 0, :]
-                    lk_hd = logk[nz_b, nz_p, 1, :]
-                    lk_2d = np.concatenate([lk_avg, lk_hd], axis=-1)
-                    lk_cols = 2 * nsyst
-                lk_r, lk_c = np.nonzero(lk_2d)
-                lk_indices = (
-                    np.stack([lk_r, lk_c], axis=-1).astype(np.int64)
-                    if lk_r.size > 0
-                    else np.zeros((0, 2), dtype=np.int64)
-                )
-                lk_values = lk_2d[lk_r, lk_c] if lk_r.size > 0 else np.zeros((0,), dtype=self.dtype)
-                write_sparse(
-                    lk_indices,
-                    lk_values,
-                    (nnz_norm, lk_cols),
-                    f,
-                    "hlogk_sparse",
-                    maxChunkBytes=self.chunkSize,
-                )
+                from . import writer_sparse
+                writer_sparse.write(self, f, ordered_channels, procs, systs)
             else:
+                write_flat_in_chunks(sumw, f, "hsumw", maxChunkBytes=self.chunkSize)
+                write_flat_in_chunks(sumw2, f, "hsumw2", maxChunkBytes=self.chunkSize)
                 if beta_responses is not None:
                     write_flat_in_chunks(
                         beta_responses, f, "hbetavariations", maxChunkBytes=self.chunkSize
@@ -2722,7 +2691,7 @@ class SimpleTensorWriter:
                 write_flat_in_chunks(norm, f, "hnorm", maxChunkBytes=self.chunkSize)
                 write_flat_in_chunks(logk, f, "hlogk", maxChunkBytes=self.chunkSize)
 
-            _folds.write_folds(self, f, norm, logk, ordered_channels, procs, systs)
+                _folds.write_folds(self, f, norm, logk, ordered_channels, procs, systs)
             _external_writer.write(self, f)
             write_auxiliary_to_h5(f, self.auxiliary, maxChunkBytes=self.chunkSize)
 

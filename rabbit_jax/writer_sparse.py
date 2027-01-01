@@ -1,0 +1,231 @@
+"""Serialize sparse process columns without expanding the channel grid."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import jax.numpy as jnp
+import numpy as np
+from scipy import sparse
+
+from . import _verified_kernels as vk
+
+
+def _entries(column):
+    """Nonzeros in increasing local bin order, including variance-only bins."""
+    if sparse.issparse(column):
+        csr = column.tocsr(copy=False)
+        if not csr.has_canonical_format:
+            csr = csr.copy()
+            csr.sum_duplicates()
+        keep = csr.data != 0
+        return csr.indices[keep], csr.data[keep]
+    bins = np.flatnonzero(column)
+    return bins, column[bins]
+
+
+def take(column, bins):
+    """Read only bins on the nominal support, preserving implicit zeros."""
+    if not sparse.issparse(column):
+        return column[bins]
+    rows, values = _entries(column)
+    pos = np.searchsorted(bins, rows)
+    valid = pos < len(bins)
+    pos, rows, values = pos[valid], rows[valid], values[valid]
+    valid = bins[pos] == rows
+    result = np.zeros(len(bins), dtype=column.dtype)
+    result[pos[valid]] = values[valid]
+    return result
+
+
+@dataclass
+class Block:
+    channel: str
+    process: str
+    bins: np.ndarray      # increasing local bin
+    entries: np.ndarray   # corresponding row in hnorm_sparse
+
+
+def _collect(writer, channels, procs, columns, *, map_rows):
+    offsets = {}
+    n = 0
+    for key, _ in channels:
+        offsets[key] = n
+        n += writer.nbinschan[key]
+    if n * len(procs) > np.iinfo(np.int64).max:
+        raise OverflowError("Sparse histogram layout exceeds int64")
+    proc_index = {p: j for j, p in enumerate(procs)}
+    slots, values, blocks = [], [], []
+    for key, _ in channels:
+        for proc, column in columns[key].items():
+            bins, data = _entries(column)
+            if not len(bins):
+                continue
+            if map_rows:
+                blocks.append((key, proc, bins))
+            slots.append((bins.astype(np.int64, copy=False) + offsets[key])
+                         * len(procs) + proc_index[proc])
+            values.append(data)
+    if not slots:
+        return np.empty(0, np.int64), np.empty(0, writer.dtype), []
+    flat = np.concatenate(slots)
+    order = np.argsort(flat)
+    result = []
+    if map_rows:
+        inverse = np.empty_like(order)
+        inverse[order] = np.arange(len(order))
+        start = 0
+        for key, proc, bins in blocks:
+            stop = start + len(bins)
+            result.append(Block(key, proc, bins, inverse[start:stop]))
+            start = stop
+    return flat[order], np.concatenate(values)[order], result
+
+
+def dataset(writer, f, name, shape):
+    """Flat HDF5 layout shared with the reference reader."""
+    from .io_and_aux import _DEFAULT_COMPRESSION_KWARGS
+
+    size = math.prod(map(int, shape))
+    kwargs = {}
+    if size:
+        kwargs.update(_DEFAULT_COMPRESSION_KWARGS)
+        kwargs["chunks"] = (min(size, max(1, writer.chunkSize // writer.dtype.itemsize)),)
+    ds = f.create_dataset(name, (size,), dtype=writer.dtype, **kwargs)
+    ds.attrs["original_shape"] = np.array(shape, dtype=np.int64)
+    return ds
+
+
+def _write_moment(writer, f, name, shape, flat, values):
+    # hsumw and hsumw2 are dense on disk in both Rabbit formats. Materialize
+    # only nonempty HDF5 chunks, with explicit zeros between active entries.
+    ds = dataset(writer, f, name, shape)
+    if not len(flat):
+        return
+    width = min(ds.chunks[0], max(1, (8 << 20) // writer.dtype.itemsize))
+    start = 0
+    while start < len(flat):
+        offset = int(flat[start]) // width * width
+        end = min(offset + width, ds.size)
+        stop = np.searchsorted(flat, end)
+        tile = np.zeros(end - offset, dtype=writer.dtype)
+        tile[flat[start:stop] - offset] = values[start:stop]
+        ds[offset:end] = tile
+        start = stop
+
+
+def _responses(writer, blocks, indices):
+    for block in blocks:
+        for component, responses in enumerate((writer.dict_logkavg, writer.dict_logkhalfdiff)):
+            if component and writer.symmetric_tensor:
+                break
+            for name, column in responses[block.channel][block.process].items():
+                if name not in indices:  # absorbed into the data covariance
+                    continue
+                values = take(column, block.bins)
+                nz = np.flatnonzero(values)
+                if len(nz):
+                    yield block.entries[nz], indices[name] + component * len(indices), values[nz]
+
+
+def write(writer, f, channels, procs, systs):
+    """Produce canonical row-major COO, storing only nonzero responses."""
+    from .io_and_aux import write_sparse
+
+    shape = (sum(writer.nbinschan[c] for c, _ in channels), len(procs))
+    flat, norm, blocks = _collect(writer, channels, procs, writer.dict_norm, map_rows=True)
+    _write_moment(writer, f, "hsumw", shape, flat, norm)
+    variance_slots, variance, _ = _collect(
+        writer, channels, procs, writer.dict_sumw2, map_rows=False,
+    )
+    _write_moment(writer, f, "hsumw2", shape, variance_slots, variance)
+    del variance_slots, variance
+    coords = np.column_stack(np.divmod(flat, len(procs))) if len(flat) else np.empty((0, 2), np.int64)
+    write_sparse(coords, norm, shape, f, "hnorm_sparse", maxChunkBytes=writer.chunkSize)
+    del flat, coords
+
+    columns = {s: i for i, s in enumerate(systs)}
+    width = len(columns) * (1 if writer.symmetric_tensor else 2)
+    # The two passes trade a second traversal for exact allocation, even for
+    # partially empty columns and asymmetric nuisance pairs.
+    count = sum(len(row) for row, _, _ in _responses(writer, blocks, columns))
+    idx = np.empty((count, 2), dtype=writer.idxdtype)
+    values = np.empty(count, dtype=writer.dtype)
+    start = 0
+    for rows, col, data in _responses(writer, blocks, columns):
+        stop = start + len(rows)
+        idx[start:stop, 0] = rows
+        idx[start:stop, 1] = col
+        values[start:stop] = data
+        start = stop
+    order = np.lexsort((idx[:, 1], idx[:, 0]))
+    write_sparse(idx[order], values[order], (len(norm), width), f,
+                 "hlogk_sparse", maxChunkBytes=writer.chunkSize)
+    del order, idx, values
+    if writer._fold_count is not None:
+        _write_folds(writer, f, blocks, norm, systs)
+
+
+def _write_folds(writer, f, blocks, norm, systs):
+    from .io_and_aux import write_flat_in_chunks
+
+    k = writer._fold_count
+    f.attrs["mcstat_fold_k"] = k
+    f.attrs["mcstat_fold_logk"] = "leave_one_out"
+    f.attrs["mcstat_fold_variation_policy"] = "shared_per_bin"
+    n = len(norm)
+    nh = dataset(writer, f, "hnorm_folds", (k, n))
+    vh = dataset(writer, f, "hsumw2_folds", (k, n))
+    active = [(bl, writer._folded[bl.channel, bl.process]) for bl in blocks
+              if (bl.channel, bl.process) in writer._folded]
+    for r in range(k):
+        y, v = norm / k, np.zeros_like(norm)
+        for bl, proc in active:
+            y[bl.entries] = proc.nominal[r, bl.bins]
+            v[bl.entries] = proc.variance[r, bl.bins]
+        nh[r*n:(r+1)*n], vh[r*n:(r+1)*n] = y, v
+        del y, v
+
+    selected = {s for proc in writer._folded.values() for s, _ in proc.variations}
+    if not selected:
+        return
+    pick = np.array([i for i, s in enumerate(systs) if s in selected], dtype=np.int64)
+    packed = {systs[i]: j for j, i in enumerate(pick)}
+    additive = writer.systematic_type == "normal"
+    if additive:
+        f.attrs["mcstat_fold_additive_delta"] = "full_normalization"
+    write_flat_in_chunks(pick, f, "hmcstat_folded_syst_idx", maxChunkBytes=writer.chunkSize)
+    width = len(pick)
+    ds = dataset(writer, f, "hlogk_folds_delta", (k, n, width))
+    # A replica may have a response even if its average is zero. Work on
+    # nominal support and bound temporary space by one tile or one wide row.
+    step = max(1, min(8 << 20, writer.chunkSize) // (max(1, width) * writer.dtype.itemsize))
+    by_tile = {}
+    for bl, proc in active:
+        if not proc.variations:
+            continue
+        ids = bl.entries // step
+        cuts = np.flatnonzero(ids[1:] != ids[:-1]) + 1
+        for a, b in zip(np.r_[0, cuts], np.r_[cuts, len(ids)]):
+            by_tile.setdefault(int(ids[a]), []).append((bl, proc, slice(a, b)))
+
+    for tile, members in by_tile.items():
+        start = tile * step
+        size = min(step, n - start)
+        for r in range(k):
+            delta = np.zeros((size, width), dtype=writer.dtype)
+            for bl, proc, part in members:
+                bins = bl.bins[part]
+                entries = bl.entries[part] - start
+                common = writer.dict_logkavg[bl.channel][bl.process]
+                for (s, component), data in proc.variations.items():
+                    if component or s not in packed:
+                        raise ValueError(f"Unsupported sparse folded response {s!r}")
+                    values = data[r, bins]
+                    if additive:
+                        values = np.asarray(vk.mcstat_loo_rescale(jnp.asarray(values), k))
+                    ref = take(common[s], bins) if s in common else 0.
+                    delta[entries, packed[s]] = values - ref
+            if np.count_nonzero(delta):
+                off = (r * n + start) * width
+                ds[off:off + delta.size] = delta.ravel()
