@@ -178,6 +178,39 @@ def _spectral_block(block):
     return eig, vectors, cutoff, units
 
 
+def _retry_scaled_cg(operator, gradient, initial):
+    """Retry the same equation with a diagonal preconditioner and bounded work.
+
+    For independent signs z with equal probabilities, the mean square of
+    (B z)[i] is the squared norm of row i. Use this to equilibrate
+    B = S H S symmetrically without storing any rows of H. The scale
+    affects the search directions only. Test the original residual and
+    compute the distance in the original coordinates.
+    """
+    from scipy.sparse.linalg import LinearOperator, cg
+
+    # A local fixed sequence keeps this independent of toy generation.
+    rng = np.random.default_rng(0)
+    scale = np.ones_like(gradient)
+    rounds, samples = 3, 16
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        for _round in range(rounds):
+            norms = np.zeros_like(scale)
+            for _ in range(samples):
+                signs = rng.choice((-1., 1.), size=scale.size)
+                product = scale * (operator @ (scale * signs))
+                np.hypot(norms, product, out=norms)
+            # A zero row may reflect an unconstrained, inactive nuisance.
+            scale /= np.sqrt(np.where(norms > 0., norms, 1.))
+        diagonal = scale * scale
+    if not np.all(np.isfinite(diagonal) & (diagonal > 0.)):
+        raise np.linalg.LinAlgError("Invalid preconditioner")
+    preconditioner = LinearOperator(operator.shape, matvec=lambda p: diagonal * p,
+                                    dtype=np.float64)
+    return cg(operator, gradient, x0=initial, M=preconditioner, maxiter=1024,
+              atol=0., rtol=1.e-7)
+
+
 def _stationary(fit, block, spectral=None):
     """Check a precision-limited optimizer stop without publishing a covariance.
 
@@ -198,8 +231,7 @@ def _stationary(fit, block, spectral=None):
         block = getattr(result, "hess", None)
     # A complete floating block tests flat and negative directions missed
     # by CG. Bound it to 8 MiB (1024 doubles per dimension), independently
-    # of the number of frozen parameters. The solver above that limit keeps
-    # its existing matrix-free budget.
+    # of the number of frozen parameters. Larger solves stay matrix-free.
     budget = 512
     if block is None and active.size <= 1024:
         assemble = getattr(fit, "_stationarity_block", None)
@@ -231,13 +263,20 @@ def _stationary(fit, block, spectral=None):
         # Check the actual residual as the CG recurrence can lose precision.
         try:
             step, failed = cg(operator, gradient, maxiter=budget, atol=0., rtol=1.e-7)
+            status = failed
+            if failed == budget and np.isfinite(step).all():
+                # Restart once from the finite iterate. A retry must
+                # satisfy the same convergence and residual checks.
+                logger.info("Stationarity check reached %d CG iterations. Retrying with scaling.", budget)
+                step, failed = _retry_scaled_cg(operator, gradient, step)
+                status = f"{status} then {failed}"
             if failed:
                 logger.warning("Matrix-free stationarity check failed (CG status %s). "
                                "If a dense Hessian fits in memory, try SciPy without preconditioning "
                                "(RABBIT_SCIPY_TRUST_EXACT=1 and --minimizerMethod trust-exact). "
                                "If already using that configuration, inspect the optimizer stop "
                                "and parameter scales before retrying.",
-                               failed)
+                               status)
                 return False
             if not np.isfinite(step).all():
                 logger.warning("Matrix-free stationarity check returned a non-finite step.")
@@ -245,7 +284,7 @@ def _stationary(fit, block, spectral=None):
             if np.linalg.norm(apply(step) - gradient) > 1.e-6 * np.linalg.norm(gradient):
                 logger.warning("Matrix-free stationarity check failed the residual test.")
                 return False
-        except np.linalg.LinAlgError:
+        except (np.linalg.LinAlgError, FloatingPointError):
             logger.warning("Matrix-free stationarity check found invalid curvature.")
             return False
     else:

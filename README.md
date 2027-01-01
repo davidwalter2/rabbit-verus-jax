@@ -242,8 +242,13 @@ significance fit, the check evaluates the observed curvature for up to
 Hessian-vector products where the model supports it. The temporary block occupies
 at most 8 MiB, plus work space for the products and eigensolver. This
 check does not compute a covariance. Above 1,024 floating parameters it
-uses at most 512 conjugate-gradient iterations and a residual
-check. If the iterative solve is inconclusive and a dense Hessian fits
+tries up to 512 conjugate-gradient iterations. If that limit is reached
+with a finite step, a single retry uses 48 products to estimate row
+scales and up to 1,024 preconditioned iterations. The probes use
+a fixed sequence independent of toy generation. The retry starts at
+the last iterate and uses the same tolerance. The final check uses the
+residual and distance in the original coordinates. If the iterative
+solve is inconclusive and a dense Hessian fits
 in memory, retry with `--minimizerMethod trust-exact` and omit
 `--precondition`. On a GPU, also set `RABBIT_SCIPY_TRUST_EXACT=1` in the
 environment. This selects the SciPy optimizer that returns its final

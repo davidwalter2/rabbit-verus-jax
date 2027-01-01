@@ -319,3 +319,82 @@ def test_stationarity_block_retries_and_callback_fallback(monkeypatch):
         with monkeypatch.context() as m:
             m.setattr(fit, field, [object()])
             assert fit._stationarity_block(active) is None
+
+
+@pytest.mark.parametrize("n", [1025, 6920])
+def test_matrix_free_retry_checks_original_distance(n, monkeypatch):
+    """The retry must agree with an independent solve in the original units."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+    import scipy.sparse.linalg as spla
+
+    weights = np.geomspace(1., 1.e8, n)
+    g = np.random.default_rng(11).normal(size=n)
+    g *= np.sqrt(.99e-5 / (.5 * np.sum(g*g / weights)))
+    calls = []
+    starts = []
+    original = spla.cg
+
+    def checked(op, score, **kwargs):
+        starts.append(kwargs)
+        result = original(op, score, **kwargs)
+        if len(starts) == 1:
+            assert result[1] == 512
+        return result
+
+    def product(v):
+        assert v[0] == 0.
+        calls.append(1)
+        return np.r_[np.nan, weights * v[1:]]
+
+    fit = SimpleNamespace(npar=n+1, frozen_mask=np.arange(n+1) == 0,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., np.r_[np.nan, g]), loss_hessp=product)
+    monkeypatch.setattr(spla, "cg", checked)
+    saved_rng = np.random.get_state()
+    assert _stationary(fit, None)
+    assert 512 < len(calls) <= 1586
+    assert len(starts) == 2 and starts[1]["maxiter"] == 1024
+    assert starts[1]["M"].shape == (n, n)
+    for before, after in zip(saved_rng, np.random.get_state(), strict=True):
+        np.testing.assert_array_equal(before, after)
+    g *= np.sqrt(1.01/.99)
+    assert .5 * np.sum(g*g / weights) > 1.e-5
+    assert not _stationary(fit, None)
+
+
+@pytest.mark.parametrize("cause", ["negative", "nan", "residual", "stop", "bad_step", "breakdown"])
+def test_matrix_free_retry_failure(cause, monkeypatch):
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    g = np.full(n, 1.e-5)
+    calls = []
+
+    def product(v):
+        if cause == "negative":
+            return -v
+        if cause == "nan":
+            return np.full_like(v, np.nan)
+        return v
+
+    def solve(op, score, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            if cause == "bad_step":
+                return np.full(n, np.inf), kwargs["maxiter"]
+            if cause == "breakdown":
+                return np.zeros(n), -1
+            return np.zeros(n), kwargs["maxiter"]
+        assert len(calls) == 2 and "M" in kwargs
+        if cause == "stop":
+            return g, kwargs["maxiter"]  # A correct step with a failed solver status.
+        return 2.*g, 0  # Tiny distance, failed residual.
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool), loss_hessp=product,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., g))
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    assert not _stationary(fit, None)
+    assert len(calls) == (2 if cause in ("residual", "stop") else 1)
