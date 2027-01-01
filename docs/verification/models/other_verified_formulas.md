@@ -2,7 +2,7 @@
 
 # Other Verified Formulas — `Rabbit (Profile Likelihood Fits)`
 
-> **105 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **106 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 
 **Symbols:** $\eta$: Rapidity evolution exponent · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
 
@@ -1172,3 +1172,18 @@ $$
 - **Edge-case / AD guards:** when $\mathrm{width} \le 0$, returns $1$ (AD-safe); when $\mathrm{smoothing} \le 0$, returns $1$ (AD-safe)
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 4 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_insitu_softplus_hinge`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`
+
+## `log_sinhc`
+*Logarithm of sinh(t)/t, including its analytic limit and derivatives at zero.*
+
+$$
+\begin{aligned}
+t_{1} &= \left|t\right| \\
+t_{2} &= \left(\begin{cases} t, & t_{1} < \frac{1}{100} \\ 0, & \text{otherwise} \end{cases}\right)^2 \\
+t_{3} &= 2 \cdot \begin{cases} 1, & t_{1} < \frac{1}{100} \\ t_{1}, & \text{otherwise} \end{cases} \\
+f(t) &= \begin{cases} t_{2} \cdot \left(\frac{1}{6} + t_{2} \cdot \left(-\frac{1}{180} + t_{2} \cdot \frac{1}{2835}\right)\right), & t_{1} < \frac{1}{100} \\ t_{1} + \ln\!\left(1 + \begin{cases} -\exp\!\left(\operatorname{clip}\!\left(-t_{3}, -500, 500\right)\right), & t_{1} \ge \frac{1}{100} \\ 0, & \text{otherwise} \end{cases}\right) - \ln\!\left(\begin{cases} t_{3}, & t_{1} \ge \frac{1}{100} \\ 1, & \text{otherwise} \end{cases}\right), & \text{otherwise} \end{cases}
+\end{aligned}
+$$
+
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 1 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_log_sinhc`](../../../verus/src/kernels.rs) · tests: `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`, `tests/fuzz_rabbit_adversarial.py::test_global_impacts_hard_error_zero_silent_fallback`

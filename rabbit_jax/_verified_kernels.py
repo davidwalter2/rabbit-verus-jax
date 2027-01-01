@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 177 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 178 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2090,6 +2090,37 @@ def insitu_softplus_hinge(factor, lower, width, smoothing):
     return _v12
 
 
+def log_sinhc(t):
+    _v1 = 1.0
+    _v2 = 2.0
+    _v3 = 0.0
+    _v4 = (1.0 / 100.0)
+    _v5 = (1.0 / 6.0)
+    _v6 = (-1.0 / 180.0)
+    _v7 = (1.0 / 2835.0)
+    _v8 = jnp.abs(t)
+    _v9 = (_v8 < _v4)
+    _v10 = (_v8 >= _v4)
+    _v11 = jnp.where(_v9, t, _v3)
+    _v12 = jnp.square(_v11)
+    _v13 = (_v12 * _v7)
+    _v14 = (_v6 + _v13)
+    _v15 = (_v12 * _v14)
+    _v16 = (_v5 + _v15)
+    _v17 = (_v12 * _v16)
+    _v18 = jnp.where(_v9, _v1, _v8)
+    _v19 = (_v2 * _v18)
+    _v20 = (-_v19)
+    _v21 = jnp.exp(jnp.clip(_v20, -500.0, 500.0))
+    _v22 = (-_v21)
+    _v23 = jnp.log1p(jnp.where(_v10, _v22, 0.0))
+    _v24 = jnp.log(jnp.where(_v10, _v19, 1.0))
+    _v25 = (_v18 + _v23)
+    _v26 = (_v25 - _v24)
+    _v27 = jnp.where(_v9, _v17, _v26)
+    return _v27
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2268,4 +2299,5 @@ __all__ = [
     "insitu_eff_fail",
     "insitu_rational_hinge",
     "insitu_softplus_hinge",
+    "log_sinhc",
 ]
