@@ -2136,7 +2136,9 @@ def tensor_writer_low_neff(sumw, sumw2, threshold):
     _v8 = (_v7 / jnp.where(_v6, sumw2, 1.0))
     _v9 = (_v8 < threshold)
     _v10 = (_v6 & _v9)
-    return _v10
+    _v11 = 1.0
+    _v12 = jnp.where(_v10, _v11, _v3)
+    return _v12
 
 
 __all__ = [

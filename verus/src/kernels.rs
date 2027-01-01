@@ -5098,7 +5098,10 @@ pub fn build_tensor_writer_low_neff() -> (k: Kernel)
     let sq = b.sq(sumw);
     let neff = b.safe_div(sq, sumw2, valid);
     let low = b.lt(neff, threshold);
-    let out = b.and_(valid, low);
+    let mask = b.and_(valid, low);
+    // The kernel interface differentiates real outputs, including indicators.
+    let one = b.c(ConstVal::Int(1));
+    let out = b.where_(mask, one, zero);
     b.finish(out, Rank::Any)
 }
 

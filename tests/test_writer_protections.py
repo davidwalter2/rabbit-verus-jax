@@ -79,3 +79,17 @@ def test_clip_precedes_symmetrization_and_low_neff_zeros_both_components(tmp_pat
 def test_bad_threshold(kw, bad):
     with pytest.raises(ValueError, match=kw):
         TensorWriter(**{kw:bad})
+
+
+def test_threshold_has_real_indicator_and_zero_tangent():
+    import jax
+    import jax.numpy as jnp
+    from rabbit_jax import _verified_kernels as vk
+    values = jnp.array([0., 0.5, 1., 2.], dtype=jnp.float64)
+    variance = jnp.array([0., 1., 1., 2.], dtype=jnp.float64)
+    f = lambda x, v: vk.tensor_writer_low_neff(x, v, 1.)
+    mask = f(values, variance)
+    assert jnp.issubdtype(mask.dtype, jnp.floating)
+    np.testing.assert_array_equal(mask, [0., 1., 0., 0.])
+    for derivative in jax.grad(lambda x, v: f(x, v).sum(), (0, 1))(values, variance):
+        np.testing.assert_array_equal(derivative, np.zeros(4))

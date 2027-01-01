@@ -1204,7 +1204,7 @@ $$
 $$
 \begin{aligned}
 t_{1} &= \left(\mathrm{sumw} > 0 \land sumw2 > 0\right) \\
-f(\mathrm{sumw}, sumw2, \mathrm{threshold}) &= \left(t_{1} \land \frac{\mathrm{sumw}^2}{\begin{cases} sumw2, & t_{1} \\ 1, & \text{otherwise} \end{cases}} < \mathrm{threshold}\right)
+f(\mathrm{sumw}, sumw2, \mathrm{threshold}) &= \begin{cases} 1, & \left(t_{1} \land \frac{\mathrm{sumw}^2}{\begin{cases} sumw2, & t_{1} \\ 1, & \text{otherwise} \end{cases}} < \mathrm{threshold}\right) \\ 0, & \text{otherwise} \end{cases}
 \end{aligned}
 $$
 

@@ -2436,7 +2436,7 @@ class SimpleTensorWriter:
                     jnp.asarray(nominal, dtype=jnp.float64),
                     jnp.asarray(variance, dtype=jnp.float64),
                     self.zeroSystLowNeff,
-                ))
+                ), dtype=bool)
                 if not low.any():
                     continue
                 counts[name] = counts.get(name, 0) + int(low.sum())
