@@ -225,8 +225,9 @@ when evaluated. Check the fit status before interpreting a minimum.
 When `--noFit` recalculates the EDM, it checks that the saved point
 is within 0.01 standard deviations of a minimum in the local quadratic
 approximation. A larger distance or an invalid EDM sets `status=1`
-and `covstatus=0`, warns and omits the profiled histogram χ². Refit
-interrupted runs or incomplete snapshots before using their postfit
+and `covstatus=0`, warns and omits the profiled histogram χ². The CLI
+also skips `--computeSaturatedProjectionTests` for a failed nominal fit.
+Refit interrupted runs or incomplete snapshots before using their postfit
 statistics. Reloading a complete covariance alone does not check that
 the original fit converged on this dataset.
 

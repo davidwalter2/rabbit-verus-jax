@@ -1543,7 +1543,10 @@ def _run_single_jax_dataset(
                     chi2_available=chi2_available,
                 )
 
-        if args.computeSaturatedProjectionTests:
+        if args.computeSaturatedProjectionTests and status != 0:
+            logger.warning("Skipping saturated projection tests because the nominal fit failed. "
+                           "Refit this dataset before interpreting likelihood ratios.")
+        elif args.computeSaturatedProjectionTests:
             eligible = False
             for mapping in mappings:
                 eligible |= _save_saturated_projection(args, mapping, fitter, mappings_out)

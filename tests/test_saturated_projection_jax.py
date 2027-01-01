@@ -414,3 +414,41 @@ def test_stationarity_requires_a_vanishing_null_score():
     fit.loss_val_grad = lambda: (1., np.array([.001, .001]))
     assert sat._stationary(fit, block)
     assert not sat._stationary(fit, np.diag([-1.e-11, 1.e11]))
+
+
+@pytest.mark.parametrize("kind", ["displaced", "periodic", "minimum"])
+def test_projected_test_needs_a_successful_parent(tmp_path, kind):
+    """A failed reference fit cannot define a projected likelihood ratio."""
+    import h5py
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+
+    writer = TensorWriter()
+    writer.add_channel([SimpleAxis.integer(0, 2, name=s) for s in ("a", "b")])
+    writer.add_data(DATA.reshape(2, 2), "ch0")
+    writer.add_process(YIELD.reshape(2, 2), "testsignal", signal=True)
+    card = writer.write(tmp_path)
+    src = tmp_path / "point.hdf5"
+    with h5py.File(src, "w") as f:
+        f["parms"] = np.array(["testsignal"], dtype="S")
+        f["x"] = [DATA.sum() / YIELD.sum() if kind == "minimum" else 1.25]
+        if kind == "periodic":
+            f.attrs["reason"] = "periodic"
+
+    flags = ["--noHessian"] if kind == "periodic" else []
+    cli = _load_rabbit_fit_module()
+    assert cli.main([str(card), "-o", str(tmp_path), "-t", "0", "--unblind", ".*",
+                     "--noBinByBinStat", "--allowNegativeParam",
+                     "--externalPostfit", str(src), "--noFit", "--saveHists",
+                     "-m", "Project", "ch0", "a", "--computeSaturatedProjectionTests",
+                     *flags]) == 0
+    out = io_tools.get_fitresult(tmp_path / "fitresults.hdf5")
+    bucket = out["mappings"]["Project ch0 a"]
+    assert "channels" in bucket
+    if kind == "minimum":
+        assert out["status"] == 0
+        assert np.isfinite(bucket["chi2_saturated"])
+        assert "saturated_fit" in bucket
+    else:
+        assert (out["status"], out["covstatus"]) == (1, 0)
+        assert "chi2" not in bucket
+        assert not any("saturated" in key for key in bucket)
