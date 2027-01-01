@@ -63,3 +63,41 @@ def test_only_explicit_module_paths_are_redirected(monkeypatch):
     monkeypatch.setenv("RABBIT_PARAM_MODEL_MODULES", "other.backend=x;other.backend=y")
     with pytest.raises(ValueError, match="conflicting"):
         load_model("other.backend.Mu", _card(2))
+
+
+@pytest.mark.parametrize("spec", [
+    ["AxisExpModel", "ss_failID", "Fake", "pt", "eta"],
+    ["ABCDIsoMT", "Fake", "ch4"],
+    ["ExtendedABCDIsoMT", "Fake", "ch4"],
+    ["SmoothABCDIsoMT", "Fake", "ch4"],
+    ["SmoothExtendedABCDIsoMT", "Fake", "ch4"],
+])
+@pytest.mark.parametrize("multi", [True, False])
+def test_raw_model_defaults_are_applied_before_composition(tmp_path, spec, multi):
+    from rabbit_jax.io_and_aux import JaxFitInputData
+    from tests.test_wz_direct_pm_hessian import _write_wz_multichannel_h5
+
+    data = JaxFitInputData(_write_wz_multichannel_h5(tmp_path / "control.hdf5"))
+    original = load_model(spec[0], data, *spec[1:])
+    name = original.params[1].decode()
+    specs = [["Mu"], spec] if multi else [spec]
+    model = load_models(specs, data, allowNegativeParam=True,
+                        expectSignal=[(name, .25), ("syst_0", .1)])
+    sub = model.param_models[-1] if multi else model
+    expected = np.array(original.xparamdefault)
+    expected[1] = .25
+    np.testing.assert_array_equal(sub.xparamdefault, expected)
+    assert model.xparamdefault[list(model.params).index(name.encode())] == .25
+    assert model._expect_signal_names == {name}
+
+
+def test_single_axis_norm_keeps_its_internal_sqrt(tmp_path):
+    from rabbit_jax.io_and_aux import JaxFitInputData
+    from tests.test_wz_direct_pm_hessian import _write_wz_multichannel_h5
+
+    data = JaxFitInputData(_write_wz_multichannel_h5(tmp_path / "norm.hdf5"))
+    spec = ["AxisNormModel", "ss_failID", "Fake", "eta"]
+    first = load_model(spec[0], data, *spec[1:]).params[0].decode()
+    model = load_models([spec], data, expectSignal=[(first, 4.), ("syst_0", .15)])
+    assert model.xparamdefault[0] == 2.
+    assert model._expect_signal_names == {first}

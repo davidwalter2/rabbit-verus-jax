@@ -3374,7 +3374,22 @@ def load_model(name: str, indata: Any, *args: Any, **kwargs: Any) -> JaxParamMod
                 f"Class {name} not found, available classes are {BASELINE_MODELS.keys()}"
             )
         cls = BASELINE_MODELS[name]
-    return cls.parse_args(indata, *args, **kwargs)
+    model = cls.parse_args(indata, *args, **kwargs)
+    # These models store log amplitudes, polynomial coefficients or ABCD
+    # factors directly in their fit coordinates. They may start from an
+    # auxiliary bundle, so replace only the named entries.
+    if kwargs.get("expectSignal") and isinstance(
+        model, (AxisExpModel, ABCD, ExtendedABCD, SmoothABCD, SmoothExtendedABCD)
+    ):
+        starts = np.asarray(model.xparamdefault, dtype=np.float64).copy()
+        names = [_decode_name(p) for p in model.params]
+        for param, value in kwargs["expectSignal"]:
+            key = _decode_name(param)
+            if names.count(key) != 1:
+                raise ValueError(f"Expected one match for --expectSignal {key!r}")
+            starts[names.index(key)] = float(value)
+        model.xparamdefault = jnp.asarray(starts, dtype=indata.dtype)
+    return model
 
 
 def load_models(
@@ -3383,14 +3398,12 @@ def load_models(
     """Load one or more param model specs, composing them if multiple."""
     if not specs:
         raise ValueError("At least one parameter model is required")
-    if len(specs) == 1:
-        return load_model(specs[0][0], indata, *specs[0][1:], **kwargs)
     # Discover ownership before forwarding overrides. A fake-rate model may
     # reject all --expectSignal options even when Mu consumes them.
     expected = kwargs.pop("expectSignal", None)
     models = [load_model(spec[0], indata, *spec[1:], **kwargs) for spec in specs]
     if not expected:
-        return CompositeParamModel(models)
+        return models[0] if len(models) == 1 else CompositeParamModel(models)
     owners = {}
     for i, model in enumerate(models):
         for p in model.params:
@@ -3410,7 +3423,7 @@ def load_models(
     for i, requested in requests.items():
         spec = specs[i]
         models[i] = load_model(spec[0], indata, *spec[1:], expectSignal=requested, **kwargs)
-    model = CompositeParamModel(models)
+    model = models[0] if len(models) == 1 else CompositeParamModel(models)
     model._expect_signal_names = frozenset(name for pairs in requests.values() for name, _ in pairs)
     return model
 

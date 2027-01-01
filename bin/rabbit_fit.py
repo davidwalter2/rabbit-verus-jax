@@ -1265,18 +1265,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"--expectSignal {pname} {val_s} requires --allowNegativeParam when value < 0"
                 )
 
-    if args.paramModel:
-        pm_kwargs: dict[str, Any] = {"allowNegativeParam": args.allowNegativeParam}
-        if args.expectSignal:
-            pm_kwargs["expectSignal"] = args.expectSignal
-        pm = rpm_helpers.load_models(args.paramModel, indata, **pm_kwargs)
-    else:
-        pm = rpm_helpers.load_model(
-            "Mu",
-            indata,
-            expectSignal=args.expectSignal,
-            allowNegativeParam=args.allowNegativeParam,
-        )
+    pm = rpm_helpers.load_models(
+        args.paramModel or [["Mu"]], indata, expectSignal=args.expectSignal,
+        allowNegativeParam=args.allowNegativeParam,
+    )
 
     cons = rcons_helpers.load_constraints(args.constraints, indata) if args.constraints else None
 
