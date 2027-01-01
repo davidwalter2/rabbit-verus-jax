@@ -123,3 +123,56 @@ def test_cli(tmp_path, linear):
         assert np.isfinite(h.values()).all()
     np.testing.assert_allclose(result["global_impacts_asym"].get().values()[0, :, 1],
                                [-.35, .35], atol=1.e-6)
+
+
+@pytest.mark.parametrize("events", [1.e4, 1.e6])
+def test_default_tolerances_at_high_statistics(events):
+    from rabbit.inputdata import FitInputData
+    rng = np.random.default_rng(141)
+    n, p = 35, 10
+    nominal = rng.uniform(.3, 1.5, (n, 2)) * events
+    card = FitInputData.from_arrays(
+        procs=["s", "b"], signals=["s"], systs=[f"u{i}" for i in range(p)],
+        data_obs=rng.poisson(nominal.sum(axis=1)).astype(float), norm=nominal,
+        logk=rng.normal(0., .03, (n, 2, p)), sumw2=nominal)
+    card.systgroups, card.systgroupidxs = ["all"], [np.arange(p)]
+    def fitter():
+        return JaxFitter(card, Mu(card, allowNegativeParam=True),
+                         _default_options(allowNegativeParam=True))
+    fit = fitter()
+    fit.minimize()
+    nominal_x = fit.x.copy()
+    labels, shifts, groups, grouped = fit.global_asym_impacts_parms()
+    assert len(labels) == p and len(groups) == 2
+    assert np.isfinite(shifts).all() and np.isfinite(grouped).all()
+    np.testing.assert_array_equal(fit.x, nominal_x)
+    # Explicit postfits at both shifts of every source. The EDM, in
+    # contrast to an absolute gradient, accounts for the scale of the fit.
+    ref = fitter()
+    for i in range(p):
+        for j, sign in enumerate((-1, 1)):
+            ref.x, ref.x0 = nominal_x.copy(), fit.x0.copy()
+            ref.x0[1 + i] += sign
+            ref.x[1 + i] += sign
+            ref.minimize(mcstat_warm_start=False)
+            assert ref.status == 0
+            np.testing.assert_allclose(shifts[i, j], ref.x - nominal_x, atol=2.e-8)
+
+
+def test_refit_edm_distinguishes_bad_displacements(monkeypatch):
+    fit = model()
+    x, centre = fit.x.copy(), fit.x0.copy()
+    minimize = fit.minimize
+    def interrupted(**kwargs):
+        minimize(**kwargs)
+        fit.status = 1
+        if fit.x0[1] > centre[1]:
+            fit.x[0] += .3
+    monkeypatch.setattr(fit, "minimize", interrupted)
+    _, shifts, _, _ = fit.global_asym_impacts_parms(include="tilt")
+    assert np.isfinite(shifts[0, 0]).all()
+    assert np.isnan(shifts[0, 1]).all()
+    np.testing.assert_array_equal(fit.x, x)
+    fit.options.noHessian = True
+    _, shifts, _, _ = fit.global_asym_impacts_parms(include="tilt")
+    assert np.isnan(shifts).all()

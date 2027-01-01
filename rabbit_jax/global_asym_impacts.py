@@ -57,6 +57,32 @@ def _sources(fit, include, exclude):
     return indices, labels, members
 
 
+def _converged(fit):
+    """Resolve inconclusive optimizer stops using the nominal EDM criterion."""
+    if not np.isfinite(fit.x).all():
+        return False
+    if fit.status == 0:
+        return np.isfinite(getattr(fit.minimizer_result, "fun", 0.))
+    if (fit.constraints or getattr(fit.options, "noHessian", False)
+            or getattr(fit.options, "noEDM", False)):
+        return False
+    # Near a high-statistics minimum even a tiny displacement can give
+    # a large gradient. Solve for that displacement with a single RHS,
+    # without forming the inverse or evaluating the sandwich covariance.
+    import scipy.linalg as sl
+    value, gradient, bread, _ = fit._postfit_bread(fit._postfit_plan())
+    if not np.isfinite(value):
+        return False
+    active = np.flatnonzero(~fit.frozen_mask)
+    block = bread[np.ix_(active, active)]
+    g = gradient[active]
+    factor = sl.cho_factor(.5 * (block + block.T), lower=True)
+    step = sl.cho_solve(factor, g)
+    edm = float(vk.edm_dot_half(jnp.asarray(g), jnp.asarray(step)))
+    logger.debug("Asymmetric impact refit status %s, EDM %.6g", fit.status, edm)
+    return 0. <= edm < 1.e-5
+
+
 def refit(fit, *, include=None, exclude=None, sigma=1., linear_warmstart=False):
     """Shift each constraint centre in units of its own prior standard error."""
     if not np.isfinite(sigma) or sigma <= 0.:
@@ -86,7 +112,7 @@ def refit(fit, *, include=None, exclude=None, sigma=1., linear_warmstart=False):
                 fit.x += np.where(fit.frozen_mask, 0., sign * sigma * start)
                 try:
                     fit.minimize(mcstat_warm_start=False, compute_postfit=False)
-                    if fit.status or not np.isfinite(fit.x).all():
+                    if not _converged(fit):
                         raise RuntimeError(f"unsuccessful fit (status={fit.status})")
                 except Exception as exc:
                     logger.warning("Refit of %s at %+g sigma failed (%s), recording NaN",

@@ -3453,12 +3453,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
 
     # --- Postfit Covariance & EDM (Observed, Fisher, Sandwich) -------------
 
-    def compute_postfit_covariances(
-        self, cov_mode: Optional[str] = None, *, keep_external_cov: bool = False
-    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-        """Compute `(edm, bread, cov_curv, cov_reported)` via Verus-verified `FitDispatchPlan`."""
+    def _postfit_plan(self, cov_mode=None):
         mode_str = self.covMode if cov_mode is None else str(cov_mode)
-        plan = _vd.build_fit_dispatch_plan(
+        return _vd.build_fit_dispatch_plan(
             _vd.FitDispatchRequest(
                 cov_mode=_vd.CovMode(mode_str),
                 debias_mode=_vd.DebiasMode(self.mcStatDebias),
@@ -3476,19 +3473,30 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                 is_asimov=bool(self._mcstat_asimov_g0_j is not None),
             )
         )
+
+
+    def _postfit_bread(self, plan):
+        if plan.effective_cov_mode == _vd.CovMode.FISHER:
+            value, g = self.loss_val_grad()
+            bread = self.fisher_curvature(debiased=True)
+            meat_mode = "fisher"
+        else:
+            value, g, bread = self.loss_val_grad_hess()
+            meat_mode = "observed"
+        return value, g, bread, meat_mode
+
+    def compute_postfit_covariances(
+        self, cov_mode: Optional[str] = None, *, keep_external_cov: bool = False
+    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+        """Compute `(edm, bread, cov_curv, cov_reported)` via Verus-verified `FitDispatchPlan`."""
+        plan = self._postfit_plan(cov_mode)
         if keep_external_cov and not (
             self.external_cov_loaded and plan.debias_active and plan.use_sandwich_cov
         ):
             raise ValueError("Preserving external covariance requires an adjusted MC-stat profile")
         active = np.where(~self.frozen_mask)[0]
 
-        if plan.effective_cov_mode == _vd.CovMode.FISHER:
-            _, g = self.loss_val_grad()
-            bread = self.fisher_curvature(debiased=True)
-            meat_mode = "fisher"
-        else:
-            _, g, bread = self.loss_val_grad_hess()
-            meat_mode = "observed"
+        _, g, bread, meat_mode = self._postfit_bread(plan)
 
         cov_curv = np.zeros((self.npar, self.npar), dtype=np.float64)
         edm = 0.0
