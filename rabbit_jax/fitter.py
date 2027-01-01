@@ -3069,10 +3069,14 @@ class JaxFitter(ObservableUncertaintyMixin):
         args: tuple[Any, ...],
         *,
         extra_factor: float = 1.0,
+        block: Optional[Sequence[int]] = None,
     ) -> np.ndarray:
-        """Assemble symmetric [npar, npar] Hessian using adaptive chunked HVPs with OOM halving retry."""
-        active = np.where(~self.frozen_mask)[0]
-        h_np = np.zeros((self.npar, self.npar), dtype=np.float64)
+        """Assemble a full Hessian or an ordered principal block, halving on OOM."""
+        active = np.flatnonzero(~self.frozen_mask) if block is None else np.asarray(block, dtype=int)
+        if active.ndim != 1 or np.any((active < 0) | (active >= self.npar)):
+            raise ValueError("Invalid Hessian block indices")
+        size = self.npar if block is None else active.size
+        h_np = np.zeros((size, size), dtype=np.float64)
         if active.size == 0:
             return h_np
 
@@ -3089,7 +3093,10 @@ class JaxFitter(ObservableUncertaintyMixin):
                         chunk_fn(xv, jnp.asarray(eye_buf, dtype=self.dtype), *args),
                         dtype=np.float64,
                     )
-                    h_np[sl, :] = hv_block[: sl.size, :]
+                    if block is None:
+                        h_np[sl, :] = hv_block[: sl.size, :]
+                    else:
+                        h_np[start : start + sl.size, :] = hv_block[: sl.size, active]
                 break
             except Exception as exc:
                 if _is_oom_error(exc) and chunk > 1:
@@ -3102,8 +3109,9 @@ class JaxFitter(ObservableUncertaintyMixin):
                 raise
 
         h_np = 0.5 * (h_np + h_np.T)
-        h_np[self.frozen_mask, :] = 0.0
-        h_np[:, self.frozen_mask] = 0.0
+        if block is None:
+            h_np[self.frozen_mask, :] = 0.0
+            h_np[:, self.frozen_mask] = 0.0
         return h_np
 
     def reduced_nll(self, x: Optional[Any] = None) -> float:
@@ -4418,29 +4426,10 @@ class JaxFitter(ObservableUncertaintyMixin):
         xv = jnp.asarray(x_np, dtype=self.dtype)
         nobs, lognobs, varnobs, x0, beta0, mt = self._current_args()
 
-        h_sub = np.zeros((nstat, nstat), dtype=np.float64)
-        chunk = max(1, min(64, nstat))
-        for start in range(0, nstat, chunk):
-            end = min(start + chunk, nstat)
-            e_blk = np.zeros((end - start, self.npar), dtype=np.float64)
-            for k, col_idx in enumerate(s_idx[start:end]):
-                e_blk[k, col_idx] = 1.0
-            hv_blk = np.asarray(
-                self._jit_hessp_no_bbb_chunk(
-                    xv,
-                    jnp.asarray(e_blk, dtype=self.dtype),
-                    nobs,
-                    lognobs,
-                    varnobs,
-                    x0,
-                    beta0,
-                    fixed_beta_j,
-                    mt,
-                ),
-                dtype=np.float64,
-            )
-            h_sub[:, start:end] = hv_blk[:, s_idx].T
-        return 0.5 * (h_sub + h_sub.T)
+        return self._assemble_hessian_chunked(
+            self._jit_hessp_no_bbb_chunk, xv,
+            (nobs, lognobs, varnobs, x0, beta0, fixed_beta_j, mt), block=s_idx,
+        )
 
     def global_impact_group_labels(self, *, has_mcstat_extra: bool = False) -> list[str]:
         """Exact upstream `getGroupedImpactsAxes` column ordering for global impacts."""
