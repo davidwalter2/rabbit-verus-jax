@@ -422,8 +422,10 @@ dependent, the fitter retries the rank check after rescaling each row by
 a power of two. It uses the new basis if the rank increases, including
 when some of the equations repeat. For dependent bounds it minimizes
 the norm of the multipliers in the original units. It selects independent
-directions within the numerical row space, gives priority to the
-strongest remaining normal in input units and uses a QR solve.
+directions within the numerical row space, measuring the size of
+each remaining normal in that space with its original input units.
+It solves for the multipliers by QR and uses the same rank cutoff
+on the scaled rows as the tangent basis.
 It also uses the
 recovered rank for parameter groups and for releasing one bound at
 a time. Repeating a constraint leaves the number of fixed directions

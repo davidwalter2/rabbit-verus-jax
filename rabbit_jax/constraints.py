@@ -1267,7 +1267,7 @@ def _active_tolerances(jac, released):
     return units * (1.e-5 * widths)
 
 
-def _dependent_multipliers(rows, units, rank, score):
+def _dependent_multipliers(rows, units, rank, score, decomposition):
     """Minimum-norm multipliers in the original units of dependent rows.
 
     In an orthonormal basis Q of the scaled row space we need to solve
@@ -1279,7 +1279,7 @@ def _dependent_multipliers(rows, units, rank, score):
     # Stay in the rank already established by the scaled SVD. In the
     # ambient space roundoff from two nearly parallel rows could otherwise
     # promote their linear combination to a spurious pivot.
-    left, sv, right = scipy.linalg.svd(rows, full_matrices=False)
+    left, sv, right = decomposition
     if rank < n:
         span = right[:rank].T
         if sv[rank-1] < _FACE_REFINEMENT_RATIO * sv[0]:
@@ -1300,7 +1300,10 @@ def _dependent_multipliers(rows, units, rank, score):
     rhs = np.empty(rank)
     residual = rows.copy()
     for j in range(rank):
-        norms = np.linalg.norm(residual, axis=1)
+        # Size candidates only in the retained space. A discarded
+        # direction can dominate a residual in the original units.
+        projected = residual @ span if rank < n else residual
+        norms = np.linalg.norm(projected, axis=1)
         quality = np.where(available, norms / growth, 0.)
         live = quality > min(tol, .5 * quality.max())
         candidates = np.flatnonzero(live)
@@ -1315,7 +1318,7 @@ def _dependent_multipliers(rows, units, rank, score):
         pivot = residual[i].copy()
         # Project the pivot, leaving the input rows in their original
         # coordinates for accurate subtraction of nearly equal normals.
-        direction = span @ (span.T @ pivot) if rank < n else pivot
+        direction = span @ projected[i] if rank < n else pivot
         length = np.linalg.norm(direction)
         if not np.isfinite(length) or length == 0.:
             raise ValueError("Could not project a constraint into the retained row space")
@@ -1381,14 +1384,24 @@ def active_faces(
         units = _face_units(normals.T, rank)
         if units is not None:
             normals = np.ldexp(normals, -units)
-            mu, _, rank, sv = np.linalg.lstsq(normals, g[F], rcond=None)
+            # Use the same row SVD and rank rule as the tangent basis.
+            # A least-squares solve on the transpose can classify a
+            # singular value on the other side of the cutoff.
+            decomposition = scipy.linalg.svd(normals.T, full_matrices=False)
+            left, sv, right = decomposition
+            rank = int(np.sum(sv > np.finfo(float).eps * max(normals.shape) * sv[0]))
+            if rank == len(active):
+                mu = left @ ((right @ g[F]) / sv)
         if rank == len(active) and sv[-1] < _FACE_REFINEMENT_RATIO * sv[0]:
             # The gradient may have a component along the faces. Solving
             # again in the original ill-conditioned basis can turn a small
             # part of that component into a large spurious multiplier.
             # Change coordinates in the full-rank normal space, and reuse
             # the resulting thin QR to refine the solution once.
-            _, _, rotation = scipy.linalg.svd(normals, full_matrices=False)
+            if units is None:
+                _, _, rotation = scipy.linalg.svd(normals, full_matrices=False)
+            else:
+                rotation = left.T
             basis = _face_product(rotation, normals.T) / sv[:, None]
             Q, R = scipy.linalg.qr(basis.T, mode="economic")
 
@@ -1405,7 +1418,7 @@ def active_faces(
             if rank == len(active):
                 mu = np.ldexp(mu, -units)
             else:
-                mu = _dependent_multipliers(normals.T, units, rank, g[F])
+                mu = _dependent_multipliers(normals.T, units, rank, g[F], decomposition)
         wrong = ((side[active] == 1) & (mu < 0)) | ((side[active] == -1) & (mu > 0))
         if not wrong.any():
             if (units is not None and np.any(side[active] == 0)

@@ -1010,3 +1010,27 @@ def test_wide_product_keeps_first_correction(precision, monkeypatch):
     # Each middle entry fits in the first correction term. The second
     # correction is exact, so none of the columns needs the fsum fallback.
     np.testing.assert_array_equal(constraints._face_product(weights, rows)[0], small)
+
+
+@pytest.mark.parametrize("weak,strong", [(3., 6.), (2.75, 4.25)])
+def test_dependent_pivots_ignore_discarded_singular_direction(weak, strong):
+    from itertools import permutations
+    from rabbit_jax.constraints import active_faces
+
+    # The scaled rows have singular values proportional to 1, 1,
+    # strong*eps and weak*eps. The cutoff is 4*eps. The first pair
+    # has a large separation in the discarded direction in input units.
+    a, b = np.finfo(float).eps * np.array([weak, strong])
+    large = 2.**20
+    rows = np.array([[large, 0., 0., large*a], [large, 0., 0., -large*a],
+                     [0., 1., b, 0.], [0., 1., -b, 0.]])
+    score = np.array([1., 1., 2.*b, 0.])
+    # The equal first pair shares the x force. The other two
+    # multipliers have sum 1 and difference 2 in the retained space.
+    expected = np.array([.5/large, .5/large, 1.5, -.5])
+    z = np.zeros(4)
+    for order in permutations(range(4)):
+        idx = list(order)
+        active, mu, _ = active_faces(score, z, rows[idx], z, z, np.arange(4), 0.)
+        np.testing.assert_array_equal(active, np.arange(4))
+        np.testing.assert_allclose(mu, expected[idx], rtol=1.e-11, atol=0.)
