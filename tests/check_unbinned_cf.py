@@ -26,7 +26,16 @@ def sample(cf, mode):
              im=(rng.uniform(-.01, .01, (n,1))*t**3).astype(np.float32)),
     ]
     extra = {}
-    if mode == "grid":
+    if mode in ("window", "pull_window"):
+        fixed = dict(name="fixed", kind="tab", re=-.002 * np.broadcast_to(t**2, (3, len(t))))
+        norm = {"class": np.arange(n) % 3, "sigma": [.6, .7, .8], "vgf": [.8, 1., .9],
+                "families": [dict(name="tail", re=families[1]["re"][:3], im=families[1]["im"][:3])],
+                "fixed": [fixed]}
+        pull = mode == "pull_window"
+        extra.update(phik=(tt, phi.real, phi.imag), norm=norm,
+                     norm_window=(-2., 1.7) if pull else (89.2, 92.5), norm_tpoints=257,
+                     norm_window_sigma=pull)
+    elif mode == "grid":
         grid = t[None, :] / sig[:, None]
         extra.update(phik_grid=(np.interp(grid, tt, phi.real), np.interp(grid, tt, phi.imag)))
     elif mode in ("exact", "shift"):
@@ -73,7 +82,7 @@ if __name__ == "__main__":
     assert backend in ("tf", "jax")
     fields = ("density", "nll", "gradient", "hessian")
     results = {}
-    for mode in ("none", "grid", "shift", "exact"):
+    for mode in ("none", "grid", "shift", "exact", "window", "pull_window"):
         for key, value in zip(fields, evaluate(backend, mode), strict=True):
             assert np.all(np.isfinite(value))
             results[f"{mode}_{key}"] = value

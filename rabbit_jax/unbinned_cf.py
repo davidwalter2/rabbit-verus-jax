@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from . import _verified_kernels as vk
+from . import cf_window
 
 
 ALPHA_UNIT = FBKG_UNIT = 1.e-3
@@ -342,8 +343,8 @@ class MassCFTerm:
         self.norm_window_sigma = bool(norm_window_sigma)
         self.norm_tpoints = int(norm_tpoints)
         self.norm_fixed = []
-        if norm_window is not None or norm is not None:
-            raise NotImplementedError("Unbinned window normalization is not supported")
+        if norm_window is None and norm is not None:
+            raise ValueError("Resolution classes require norm_window")
         if corr_form != "residual" or vpow is not None:
             raise NotImplementedError("Unbinned fluctuation correction is not supported")
         if jensen_mode not in ("off", "shift", "exact"):
@@ -402,6 +403,8 @@ class MassCFTerm:
             if (self.upsample > 1 or self._dyn_sigma) and not np.allclose(step, step[0]):
                 raise ValueError("A moving grid requires a uniformly spaced kernel CF table")
             aux["phik"] = tab
+        if norm_window is not None:
+            cf_window.prepare(self, norm)
         if jac is not None:
             aux["jac"] = _jacobian(jac, self.n, len(self.jac_params))
 
@@ -488,6 +491,13 @@ class MassCFTerm:
 
     def operands(self):
         return jax.tree_util.tree_map(jnp.asarray, (self._rows, self._aux))
+
+    def _norm_z(self, values, aux=None):
+        if aux is None:
+            window = jax.tree_util.tree_map(jnp.asarray, self._aux["window"])
+        else:
+            window = aux["window"]
+        return cf_window.integrate(self, values, window)
 
     def _mass_shift(self, values):
         """Predicted mass minus ``m_ref``: the scalar (candidate-independent) part."""
@@ -607,6 +617,7 @@ class MassCFTerm:
         zero = jnp.zeros((), dtype=self.dtype)
         if not self.n:
             return zero
+        z = self._norm_z(values, aux) if self.norm_window is not None else None
 
         def step(i, total):
             first = i * self.chunk
@@ -616,9 +627,15 @@ class MassCFTerm:
             chunk = jax.tree_util.tree_map(
                 lambda a: jax.lax.dynamic_slice_in_dim(a, lo, self.chunk), rows)
             signal, logjac = self._density(values, chunk, aux)
+            if z is not None:
+                prob = z[chunk["norm_class"]]
+                signal = vk.cf_conditional_density(signal, prob)
             density = self._mixture(values, chunk, signal)
             losses = vk.cf_candidate_nll(density, logjac, chunk.get("weights", 1.))
-            losses = jnp.where((density > 0.) & jnp.isfinite(density), losses, jnp.inf)
+            valid_density = (density > 0.) & jnp.isfinite(density)
+            if z is not None:
+                valid_density &= (prob > 0.) & jnp.isfinite(prob)
+            losses = jnp.where(valid_density, losses, jnp.inf)
             valid = lo + jnp.arange(self.chunk) >= first
             return total + jnp.sum(jnp.where(valid, losses, 0.))
 
@@ -690,8 +707,6 @@ def from_record(record):
     kind = cfg.pop("kind", "MassCF")
     if kind != "MassCF":
         raise NotImplementedError(f"Unsupported unbinned likelihood {kind!r}")
-    if cfg.get("norm_window") is not None:
-        raise NotImplementedError("Unbinned window normalization is not supported")
     families = []
     for f in cfg.pop("families"):
         item = dict(f)
@@ -700,7 +715,7 @@ def from_record(record):
             if key in data:
                 item[comp] = data.pop(key)
         families.append(item)
-    extras = {}
+    extras = {"norm": cf_window.from_card(cfg, families, data)}
     for key, fields in (("phik", ("phik_t", "phik_re", "phik_im")),
                         ("phik_grid", ("phik_grid_re", "phik_grid_im")),
                         ("jac", ("jac_indices", "jac_values", "jac_shape"))):

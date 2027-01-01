@@ -2,7 +2,7 @@
 
 # Other Verified Formulas — `Rabbit (Profile Likelihood Fits)`
 
-> **119 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
+> **121 Verus-emitted formulas** (`_verified_kernels.py`). Verus proves structural IR well-formedness and byte-checked code generation; physics correctness and gradients are verified numerically by `verikon`.
 
 **Symbols:** $\eta$: Rapidity evolution exponent · $x_{\mathrm{phys}}$: Constrained physical nuisance parameter · $x_0$: Nominal (prior mean) nuisance value · $w_c$: Constraint weight (inverse prior variance) · $\mu$: Renormalization / factorization scale
 
@@ -1345,3 +1345,29 @@ $$
 
 - **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
 - **Navigate:** [`verus/src/kernels.rs::build_cf_jensen_logjac`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `cf_window_integrand`
+*Midpoint Fourier contribution to the probability in a shifted mass or pull window.*
+
+$$
+\begin{aligned}
+t_{1} &= s_{\mathrm{im}} - \mathrm{effective}_{\mathrm{t}} \cdot \mathrm{dlo} \\
+t_{2} &= s_{\mathrm{im}} - \mathrm{effective}_{\mathrm{t}} \cdot \mathrm{dhi} \\
+f(\mathrm{effective}_{\mathrm{t}}, \mathrm{frequency}, \mathrm{dlo}, \mathrm{dhi}, s_{\mathrm{re}}, s_{\mathrm{im}}, \mathrm{phase}_{\mathrm{re}}, \mathrm{phase}_{\mathrm{im}}) &= \frac{\exp\!\left(\operatorname{clip}\!\left(s_{\mathrm{re}}, -500, 500\right)\right) \cdot \left(\mathrm{phase}_{\mathrm{re}} \cdot \sin\!\left(t_{1}\right) + \mathrm{phase}_{\mathrm{im}} \cdot \cos\!\left(t_{1}\right) - \left(\mathrm{phase}_{\mathrm{re}} \cdot \sin\!\left(t_{2}\right) + \mathrm{phase}_{\mathrm{im}} \cdot \cos\!\left(t_{2}\right)\right)\right)}{\mathrm{frequency}}
+\end{aligned}
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{frequency} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 8 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_window_integrand`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`
+
+## `cf_conditional_density`
+*Condition a candidate density on its positive resolution-class selection probability.*
+
+$$
+f(\mathrm{signal}, \mathrm{probability}) = \frac{\mathrm{signal}}{\mathrm{probability}}
+$$
+
+- **Edge-case / AD guards:** when $\mathrm{probability} \le 0$, returns $1$ (AD-safe)
+- **Structurally proved (Verus):** AD-safe (finite value and reverse-mode gradient on all inputs); well-scoped IR and valid op arity; scalar or array output; 2 inputs
+- **Navigate:** [`verus/src/kernels.rs::build_cf_conditional_density`](../../../verus/src/kernels.rs) · tests: `tests/check_unbinned_cf.py`, `tests/fuzz_rabbit_adversarial.py::test_adversarial_matrix_cov_modes_debias_and_impacts`

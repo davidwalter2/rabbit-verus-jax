@@ -1,7 +1,7 @@
 """AUTO-GENERATED FROM VERUS-VERIFIED IR — DO NOT EDIT BY HAND.
 
 Generated deterministically by `verus_jax` (`emit_rabbit_jax`).
-All 191 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
+All 193 core Rabbit statistical, parametric-model, direct-Hessian, MC-stat,
 morphing, Barlow-Beeston, constraint, diagnostic, and impact kernels below
 are verified in Verus (well-scoped SSA, static rank soundness, AD/NaN-safety
 guards, C^2 hinge, Baker-Cousins Taylor non-negativity, Barlow-Beeston
@@ -2296,6 +2296,37 @@ def cf_jensen_logjac(disc, clipped):
     return _v8
 
 
+def cf_window_integrand(effective_t, frequency, dlo, dhi, s_re, s_im, phase_re, phase_im):
+    _v8 = (effective_t * dlo)
+    _v9 = (effective_t * dhi)
+    _v10 = (s_im - _v8)
+    _v11 = (s_im - _v9)
+    _v12 = jnp.sin(_v10)
+    _v13 = jnp.cos(_v10)
+    _v14 = jnp.sin(_v11)
+    _v15 = jnp.cos(_v11)
+    _v16 = (phase_re * _v12)
+    _v17 = (phase_im * _v13)
+    _v18 = (phase_re * _v14)
+    _v19 = (phase_im * _v15)
+    _v20 = (_v16 + _v17)
+    _v21 = (_v18 + _v19)
+    _v22 = (_v20 - _v21)
+    _v23 = jnp.exp(jnp.clip(s_re, -500.0, 500.0))
+    _v24 = (_v23 * _v22)
+    _v25 = 0.0
+    _v26 = (frequency > _v25)
+    _v27 = (_v24 / jnp.where(_v26, frequency, 1.0))
+    return _v27
+
+
+def cf_conditional_density(signal, probability):
+    _v2 = 0.0
+    _v3 = (probability > _v2)
+    _v4 = (signal / jnp.where(_v3, probability, 1.0))
+    return _v4
+
+
 __all__ = [
     "rabbit_half_mthetaalpha",
     "expected_norm_dense_log_normal",
@@ -2488,4 +2519,6 @@ __all__ = [
     "cf_jensen_disc",
     "cf_jensen_residual",
     "cf_jensen_logjac",
+    "cf_window_integrand",
+    "cf_conditional_density",
 ]
