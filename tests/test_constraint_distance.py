@@ -853,3 +853,20 @@ def test_roundoff_in_almost_redundant_equalities(caplog, delta, warning):
     active_faces(np.ones(2), np.zeros(2), rows, np.zeros(2), np.zeros(2),
                  np.arange(2), 0.)
     assert ("Check input precision" in caplog.text) == warning
+
+
+@pytest.mark.parametrize("precision", ["native", "float64"])
+def test_tangent_projection_between_refinement_thresholds(monkeypatch, precision):
+    from rabbit_jax.constraints import face_tangent_basis
+
+    if precision == "float64":
+        monkeypatch.setattr("rabbit_jax.constraints._FACE_DTYPE", np.float64)
+    # The two rows span a and b regardless of their separation.
+    # Test the projector independently of the multiplier calculation.
+    a = np.array([1., 1., 2., 0.])
+    b = np.array([-1., 1., 0., 0.])
+    expected = np.eye(4) - np.outer(a, a)/6. - np.outer(b, b)/2.
+    for power in (20, 22, 24):
+        rows = np.stack([a, a + 2.**-power * b])
+        z = face_tangent_basis(rows)
+        np.testing.assert_allclose(z @ z.T, expected, rtol=0., atol=1.e-12)
