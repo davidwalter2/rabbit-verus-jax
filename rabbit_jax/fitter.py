@@ -203,7 +203,7 @@ def _saved_freeze_masks(meta, names, result, cov):
     if not isinstance(patterns, (list, tuple, np.ndarray)):
         return None, prior_rows
     mask = np.isin(names, match_regexp_params(patterns, names))
-    if np.any(mask) and "parms_prefit" in result:
+    if cov is not None and np.any(mask) and "parms_prefit" in result:
         entry = result["parms_prefit"]
         pre = entry.get() if hasattr(entry, "get") else entry
         variances = pre.variances()
@@ -383,6 +383,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.external_cov_loaded: bool = False
         self.external_cov_mask: Optional[np.ndarray] = None
         self._external_frozen_mask: Optional[np.ndarray] = None
+        self._external_point_complete = False
         self.minimizer_result: Any = None
         self._last_minimizer_method: str = ""
         self.status: int = 0
@@ -968,6 +969,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         self.external_cov_loaded = False
         self.external_cov_mask = None
         self._external_frozen_mask = None
+        self._external_point_complete = False
 
     def defaultassign(self) -> None:
         self.xdefaultassign()
@@ -1049,6 +1051,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         metadata = None
         saved_frozen = None
         prior_rows = None
+        point_ok = True
 
         with h5py.File(str(fitresult_file), "r") as fext:
             if "x" in fext.keys() and "parms" in fext.keys():
@@ -1102,11 +1105,17 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
                         and np.any(cov_cand != 0.0)
                     ):
                         cov_ext = cov_cand
-                        if isinstance(metadata, dict):
-                            saved_frozen, prior_rows = _saved_freeze_masks(
-                                metadata, parms_ext, res_ext, cov_ext
-                            )
+                point_ok = res_ext.get("status", 0) == 0
+                if isinstance(metadata, dict):
+                    saved_frozen, prior_rows = _saved_freeze_masks(
+                        metadata, parms_ext, res_ext, cov_ext
+                    )
 
+        if (parms_ext.ndim != 1 or x_ext.size != parms_ext.size
+                or np.unique(parms_ext).size != parms_ext.size):
+            raise ValueError("A saved point requires one value per distinct parameter name")
+        if cov_ext is not None and cov_ext.shape != (x_ext.size, x_ext.size):
+            raise ValueError("Saved covariance shape does not match the parameter list")
         parms_cur = np.array([str(p) for p in self.parms], dtype=str)
         _, idxs, idxs_ext = np.intersect1d(
             parms_cur, parms_ext, assume_unique=True, return_indices=True
@@ -1121,6 +1130,15 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             logger.info(
                 f"Loaded {int(idxs.size)}/{int(parms_cur.size)} parameter values from {fitresult_file}"
             )
+
+        # A parameter-only snapshot can support a profiled score test.
+        # An incomplete transfer cannot substitute defaults for fitted values.
+        self._external_point_complete = bool(
+            point_ok and idxs.size == parms_cur.size == parms_ext.size
+            and np.all(np.isfinite(x_ext))
+            and (saved_frozen is None
+                 or np.array_equal(saved_frozen[idxs_ext], self.frozen_mask[idxs]))
+        )
 
         # A saved fit only provides the reported covariance. Never reuse
         # curvature from a previous minimum after restoring parameters.
@@ -4100,7 +4118,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
         keys = ("x", "x0", "frozen_mask", "frozen_params", "_has_frozen", "cov", "cov_curv",
                 "bread", "mcstat_extra_var", "minimizer_result", "status", "edmval",
                 "_last_minimizer_method", "snapshot_file", "external_cov_loaded", "external_cov_mask",
-                 "_external_frozen_mask")
+                "_external_frozen_mask", "_external_point_complete")
         saved = {k: getattr(self, k) for k in keys}
         beta = self.bbstat.beta if self.bbstat.enabled else None
         try:

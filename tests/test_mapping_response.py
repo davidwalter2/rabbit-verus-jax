@@ -1193,3 +1193,81 @@ def test_fixed_beta_statistical_block_tracks_toy_centres():
     default = fit.hess_stat_no_bbb([1])
     expected = np.sum(norm.sum(axis=1) * saved * slopes**2)
     np.testing.assert_allclose(default, [[expected]], rtol=1.e-12)
+
+
+@pytest.mark.parametrize("flag", ["--noHessian", "--noEDM"])
+@pytest.mark.parametrize("source", ["snapshot", "incomplete", "output", "different_freeze", "failed"])
+def test_ordinary_score_from_saved_parameters(source, flag, tmp_path, monkeypatch):
+    """An ordinary profiled residual test needs the point but no parameter errors."""
+    import h5py
+    from rabbit import io_tools
+    from tests.test_david_report_fixes import _load_rabbit_fit_module
+    from tests.test_loo_parity import _card
+
+    cli = _load_rabbit_fit_module()
+
+    class Bins(_Identity):
+        def get_data(self, counts, **kwargs):
+            return counts, counts, np.diag(counts)
+
+    def never(*a, **kw):
+        pytest.fail("A parameter-only score test must not recompute the covariance")
+
+    monkeypatch.setattr(cli, "_save_observed_hists", lambda *a: None)
+    monkeypatch.setattr(cli, "_add_expected_hists_to_bucket", lambda *a, **kw: None)
+    card = _card(4)
+    fit = JaxFitter(card, Mu(card, allowNegativeParam=True), _default_options(
+        allowNegativeParam=True, noHessian=flag == "--noHessian", noEDM=flag == "--noEDM",
+    ))
+    monkeypatch.setattr(fit, "compute_postfit_covariances", never)
+    path = tmp_path / "point.h5"
+    fit.set_nobs(card.data_obs)
+    fit.minimize(method="trust-exact", compute_postfit=False)
+    point = fit.x.copy()
+    control = fit.mapping_chi2(Bins())
+    assert control[0] > 0. and control[1] > 0
+    if source in ("snapshot", "incomplete"):
+        n = 1 if source == "incomplete" else fit.npar
+        with h5py.File(path, "w") as saved:
+            saved["x"] = point[:n][::-1]
+            saved["parms"] = np.asarray(fit.parms[:n][::-1], dtype="S")
+    else:
+        result = dict(param_names=list(fit.parms), params=point, variances=np.full(2, np.nan),
+                      prefit_params=np.array([1., 0.]), prefit_variances=np.array([0., 1.]),
+                      nllvalreduced=fit.reduced_nll(), edmval=0.,
+                      status=int(source == "failed"), covstatus=0, cov=None)
+        frozen = ["tilt"] if source == "different_freeze" else []
+        io_tools.write_fitresults_hdf5(path, {"results": result}, {"frozen_parameters": frozen})
+
+    args = cli.make_parser().parse_args([
+        "input.h5", "--noFit", "--externalPostfit", str(path), "--saveHists", flag,
+    ])
+    out = cli._run_single_jax_dataset(
+        fit, card, args, dataset_kind="data", nobs=card.data_obs,
+        varnobs=None, do_blinding=False, mappings=[Bins()],
+    )
+    bins = out["mappings"]["bins"]
+    assert np.isfinite(bins["chi2_prefit"])
+    assert out["cov"] is None and out["covstatus"] == 0
+    assert np.isnan(out["variances"]).all()
+    if source in ("snapshot", "output"):
+        assert bins["ndf"] == control[1]
+        np.testing.assert_allclose(bins["chi2"], control[0], rtol=1.e-12)
+    else:
+        assert "chi2" not in bins
+
+
+@pytest.mark.parametrize("fault", ["name", "value", "covariance"])
+def test_invalid_snapshot_layout(fault, tmp_path):
+    import h5py
+    fit = _debiased(2, "none", batch=None)
+    path = tmp_path / "snapshot.h5"
+    with h5py.File(path, "w") as saved:
+        saved["parms"] = [b"sig", b"sig" if fault == "name" else b"tilt"]
+        saved["x"] = [0.] if fault == "value" else [0., 0.]
+        if fault == "covariance":
+            saved["cov"] = np.eye(3)
+    initial = fit.x.copy()
+    with pytest.raises(ValueError, match="distinct parameter name|covariance shape"):
+        fit.load_fitresult(path)
+    np.testing.assert_array_equal(fit.x, initial)

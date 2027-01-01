@@ -157,9 +157,12 @@ histogram χ² directly from the fitted scores. Use `--saveHists --noChi2`
 for central histograms alone. In a second pass with `--externalPostfit FILE --noFit`,
 a complete stored covariance can supply error bars. Leave Hessian
 evaluation enabled for the full set of diagnostics. When the fit skips
-the covariance, the saved parameter variances are NaN. Histograms can
-still be written, with postfit χ² omitted if no complete covariance is
-available.
+the covariance, the saved parameter variances are NaN. For an ordinary
+profiled score test, a parameter-only snapshot of the minimum also works
+with `--noHessian` or `--noEDM`. Use the same model, observations and
+frozen parameters. The test checks the score at the supplied point.
+Incomplete transfers and changes to the recorded freeze selection do
+not qualify for this exception.
 
 With `--prefitOnly`, the fitter omits parameter impacts and keeps
 requested prefit histogram impacts. Scans and significances need a

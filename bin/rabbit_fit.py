@@ -1440,8 +1440,11 @@ def _run_single_jax_dataset(
                     prefit=False, profile=not bool(args.noPostfitProfileBB),
                     gaussian_response=gaussian_response,
                     chi2_available=write_cov or (
-                        plan.run_minimize and not args.noPostfitProfileBB
-                        and fitter._uses_score_chi2()
+                        not args.noPostfitProfileBB and fitter._uses_score_chi2()
+                        and (plan.run_minimize or (
+                            args.noFit and not fitter.external_cov_loaded
+                            and fitter._external_point_complete
+                        ))
                     ),
                 )
 
