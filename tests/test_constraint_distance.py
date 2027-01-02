@@ -2102,3 +2102,32 @@ def test_second_polish_requires_a_binding_bound(monkeypatch):
     assert not result["success"] and result["nit"] == 2
     np.testing.assert_array_equal(result["x"], start)
     np.testing.assert_array_equal(points, [start, start])
+
+
+def test_three_newton_solves_at_bound(monkeypatch):
+    """A free prediction must leave enough products for both tangent steps."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    # A binding upper limit and 42 independent cubic nuisance terms.
+    # Each solve takes about 54 CG iterations. The first tangent step
+    # alone leaves a gradient above the post-correction tolerance.
+    scale = np.geomspace(1., 10., 42)
+    start = np.r_[-.001, .1/np.sqrt(len(scale))/scale]
+
+    def loss(x):
+        y = scale*x[1:]
+        return .5*(x[0]-.4)**2 + jnp.sum(y*y*(.5 + .03*y))
+
+    _stall_barrier(monkeypatch, .4)
+    points = []
+    res = solve_trust_constr(
+        loss, start, [LinearConstraint({"x": 1.}, upper=0.)],
+        parms=["x"] + [f"n{i}" for i in range(len(scale))],
+        compute_postfit=False, maxiter=4, on_iterate=points.append)
+    assert res["success"] and res["nit"] == len(points) == 4
+    assert res["hess"] is None
+    assert points[-2][0] == res["x"][0] == 0.
+    assert np.linalg.norm(scale**2 * points[-2][1:]) > 1.e-6
+    np.testing.assert_allclose(res["x"], 0., atol=1.e-9)
+    assert res["multipliers"][0] == pytest.approx(.4)

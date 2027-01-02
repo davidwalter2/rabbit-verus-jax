@@ -2611,10 +2611,6 @@ def solve_trust_constr(
         # not determine which side of the face the minimum lies on.
         zero = np.zeros_like(g)
         normal = zero
-        # Share the existing 128 CG products across the free,
-        # projected, and optional second tangent solves. Reserve
-        # four more products for the shift and the loss checks.
-        remaining = 128
 
         def tangent(v):
             # Reproject to suppress leakage from a large normal force.
@@ -2623,19 +2619,18 @@ def solve_trust_constr(
 
         def direction(at, grad, shift, image):
             def matvec(v):
-                nonlocal remaining
-                remaining -= 1
                 product = tangent(hvp(at, tangent(v)))
                 if not 0. < v @ product < np.inf:
                     raise np.linalg.LinAlgError("Invalid tangent curvature")
                 return product
 
-            if remaining <= 0:
-                return None
+            # The free prediction and the two tangent solves each
+            # get their own 64 products. A difficult prediction must
+            # not use up the budget for the final tangent step.
             H = scipy.sparse.linalg.LinearOperator((n, n), matvec=matvec, dtype=np.float64)
             try:
                 z, failed = scipy.sparse.linalg.cg(
-                    H, -tangent(grad + image), rtol=1.e-9, atol=0., maxiter=min(2*n, 64, remaining))
+                    H, -tangent(grad + image), rtol=1.e-9, atol=0., maxiter=min(2*n, 64))
             except np.linalg.LinAlgError:
                 return None
             step = shift + tangent(z)

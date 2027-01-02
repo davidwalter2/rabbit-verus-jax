@@ -525,9 +525,10 @@ parameter, including in the interior. The solver can keep the first
 step if the Newton equation in the remaining directions passes an
 independent residual check at `1e-6` relative precision and the
 remaining distance is below `1e-8` standard deviations.
-The correction uses at most 132 Hessian-vector products. The fit checks
-the step size, feasibility, loss, multiplier sign and gradient at
-each trial point.
+The free prediction and each of the two tangent solves can use up to
+64 Hessian-vector products apiece. Including the shift and the loss
+checks, the correction uses at most 196 products. The fit checks the
+step size, feasibility, loss, multiplier sign and gradient at each trial point.
 The displacement must be below one local standard deviation. For a
 predicted gain or quadratic step cost of at least `1e-5`, the observed
 gain must reach at least half of the prediction.
