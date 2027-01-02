@@ -351,7 +351,14 @@ negative curvature measurement in fit coordinates, both beyond eight
 machine epsilons times the largest absolute projected eigenvalue. A
 negative measurement smaller in magnitude than `1e-8` of that scale
 must also exceed `1e-8` times the sum of the absolute terms in its
-dot product. Running out of products during a check rejects the point.
+dot product. When either negative value is within the dense relative
+tolerance of `1e-8`, Rabbit also tests the actual loss on both sides
+of the point. It uses a step with predicted quadratic decrease `1e-5`
+and rejects for this weak mode only if a finite loss falls by at least
+`5e-6`. This allows a small remaining score along a curved family of
+equivalent normalizations. The three searches together use at most six
+trial loss evaluations. Running out of products during a check rejects
+the point.
 The overall limit is still 1,586. These searches can miss a saddle
 outside the sampled directions. If the iterative solve is inconclusive
 and a dense Hessian fits in memory, retry with

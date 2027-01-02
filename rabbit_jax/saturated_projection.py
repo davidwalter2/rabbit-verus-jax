@@ -358,7 +358,7 @@ def _prior_scale(product, n, scale):
     return np.sqrt(scale) / np.sqrt(np.abs(estimate))
 
 
-def _negative_ritz(product, rng, n, scale, steps):
+def _negative_ritz(product, rng, n, scale, steps, confirm=None):
     """Find a negative Ritz value and confirm it in the fit coordinates."""
     q = rng.normal(size=n)
     q /= np.linalg.norm(q)
@@ -405,10 +405,16 @@ def _negative_ritz(product, rng, n, scale, steps):
     if not np.isfinite(magnitude):
         raise np.linalg.LinAlgError("Non-finite curvature scale")
     tolerance = max(cutoff, _FLAT_RTOL * min(peak, magnitude))
-    return curvature < -tolerance, len(rows), weak_tail
+    negative = curvature < -tolerance
+    if negative and confirm is not None and max(eig[0], curvature) >= -_FLAT_RTOL * peak:
+        # A residual score on a curved set of equivalent normalizations
+        # can lift a flat direction just below zero. Resolve these weak
+        # modes against the objective before calling them saddles.
+        negative = confirm(direction, curvature)
+    return negative, len(rows), weak_tail
 
 
-def _negative_curvature(product, n, scale, remaining):
+def _negative_curvature(product, n, scale, remaining, confirm=None):
     """Screen for saddles independently of the score, within the HVP budget.
 
     Row scaling resolves weak individual coordinates but can spread a
@@ -424,7 +430,7 @@ def _negative_curvature(product, n, scale, remaining):
         a, b = (product(rng.choice((-1., 1.), size=n)) for _ in range(2))
         norms = np.maximum(np.abs(a), np.abs(b))
         scale = 1. / np.sqrt(np.where(norms > 0., norms, 1.))
-    negative, used, _ = _negative_ritz(product, rng, n, scale, 8)
+    negative, used, _ = _negative_ritz(product, rng, n, scale, 8, confirm)
     # Keep the original screen near the work limit. Its two scaling
     # probes, eight directions and confirmation cost at most 11 HVPs.
     # An early invariant subspace already captured the sampled spectrum.
@@ -432,7 +438,7 @@ def _negative_curvature(product, n, scale, remaining):
         return negative
     # One common factor preserves eigenvalue multiplicities and keeps
     # the product scales bounded even for very large curvatures.
-    negative, used, weak = _negative_ritz(product, rng, n, scale.min(), 32)
+    negative, used, weak = _negative_ritz(product, rng, n, scale.min(), 32, confirm)
     # The prior search is optional. Only start it with room for both
     # half-probes and the full independent confirmation. Cap storage
     # for the response matrix at 4.5 MiB and the Ritz basis at 4 MiB.
@@ -442,7 +448,7 @@ def _negative_curvature(product, n, scale, remaining):
     units = _prior_scale(product, n, scale)
     if units is None:
         return False
-    return _negative_ritz(product, rng, n, units, 64)[0]
+    return _negative_ritz(product, rng, n, units, 64, confirm)[0]
 
 
 def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, threshold,
@@ -585,7 +591,8 @@ def _stationary(fit, block, spectral=None):
     if result is None or not np.isfinite(getattr(result, "fun", np.nan)):
         return False
     active = np.flatnonzero(~fit.frozen_mask)
-    gradient = fit.loss_val_grad()[1][active]
+    value, gradient = fit.loss_val_grad()
+    gradient = gradient[active]
     if not np.isfinite(gradient).all():
         return False
     if not active.size:
@@ -707,7 +714,26 @@ def _stationary(fit, block, spectral=None):
                                          remaining_products, threshold, projected_product=multiply):
                 logger.warning("Matrix-free residual search failed the distance test.")
                 return False
-            if _negative_curvature(multiply, len(active), scale, remaining_products):
+
+            def downhill(direction, curvature):
+                # A quadratic along this direction would fall by at least
+                # threshold on one side. Keep frozen coordinates untouched.
+                # With access only to products keep the curvature rejection.
+                if not hasattr(fit, "loss_val") or not np.isfinite(value):
+                    return True
+                with np.errstate(over="raise", invalid="raise", divide="raise"):
+                    offset = direction * (np.sqrt(2. * threshold) / np.sqrt(-curvature))
+                for change in (offset, -offset):
+                    trial = fit.x.copy()
+                    trial[active] += change
+                    if not np.isfinite(trial).all():
+                        continue
+                    loss = fit.loss_val(trial)
+                    if np.isfinite(loss) and value - loss >= .5 * threshold:
+                        return True
+                return False
+
+            if _negative_curvature(multiply, len(active), scale, remaining_products, downhill):
                 logger.warning("Matrix-free stationarity check found negative curvature.")
                 return False
         except (np.linalg.LinAlgError, FloatingPointError) as exc:

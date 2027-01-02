@@ -1579,7 +1579,7 @@ def test_prior_search_limits(monkeypatch, n, left, weak, used, extra):
         calls += 1
         return v
 
-    def search(f, rng, size, scale, steps):
+    def search(f, rng, size, scale, steps, confirm=None):
         for _ in range(steps+1):
             f(np.ones(size))
         return steps == 64, used if steps == 32 else steps, weak
@@ -1698,3 +1698,106 @@ def test_indistinguishable_free_rates(edm, noise, ok):
                           loss_val_grad=lambda: (1., score), loss_hessp=product)
     assert _stationary(fit, None) == ok
     assert calls <= 1586
+
+
+@pytest.mark.parametrize("model", ["normalization", "quadratic", "outside"])
+def test_flat_curve_weak_curvature(model):
+    """A free rate times free group scales has a curved set of equivalent points."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n, y, score = 1025, 1.e7, 1.e-4
+    group = np.arange(8) % 2
+    k = .003 * np.cos(np.outer(np.arange(1, 9), np.arange(n) + .5) * (np.pi / n))
+    design = np.column_stack((np.ones(8), np.eye(2)[group], k))
+    gradient = score * design.sum(axis=0)
+    diagonal = np.r_[-8*score, -4*score, -4*score, np.ones(n)]
+    start = np.r_[np.ones(3), np.zeros(n), 17.]
+    trials = []
+
+    def image(v):
+        return y * (design.T @ (design @ v)) + diagonal * v
+
+    def loss(x):
+        assert x[-1] == start[-1]
+        trials.append(x)
+        if model == "outside":
+            return np.inf
+        if model == "quadratic":
+            d = (x - start)[:-1]
+            return d @ (gradient + .5 * image(d))
+        theta = x[3:-1]
+        t = np.log(x[0] * x[1:3][group]) + k @ theta
+        return y * (np.expm1(t) - t).sum() + score * t.sum() + .5 * (theta @ theta)
+
+    # Identical score and Hessian. Only the quadratic has a downhill
+    # direction at a scale comparable with the distance tolerance.
+    fit = SimpleNamespace(
+        x=start.copy(), npar=len(start), minimizer_result=SimpleNamespace(fun=0.),
+        frozen_mask=np.arange(len(start)) == len(start)-1,
+        loss_val_grad=lambda: (0., np.r_[gradient, 0.]),
+        loss_hessp=lambda v: np.r_[image(v[:-1]), 0.], loss_val=loss,
+    )
+    assert bool(_stationary(fit, None)) == (model != "quadratic")
+    np.testing.assert_array_equal(fit.x, start)
+    assert 1 <= len(trials) <= 6
+    if model != "quadratic":
+        np.testing.assert_allclose(trials[0]-start, start-trials[1], atol=3.e-16)
+
+
+def test_exact_flat_ritz_roundoff(monkeypatch):
+    """A few ulps in the projected zero eigenvalue should never trigger a probe."""
+    from rabbit_jax.saturated_projection import _negative_ritz
+
+    diagonal = np.array([1., 0.])
+    eigh = np.linalg.eigh
+    calls = 0
+
+    def rounded(block):
+        eig, vectors = eigh(block)
+        assert abs(eig[0]) < 8. * np.finfo(float).eps
+        eig[0] = -4. * np.finfo(float).eps
+        return eig, vectors
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        return diagonal * v
+
+    monkeypatch.setattr(np.linalg, "eigh", rounded)
+    found, used, _ = _negative_ritz(product, np.random.default_rng(7), 2, 1., 2)
+    assert not found and used == calls == 2
+
+
+@pytest.mark.parametrize("ratio,drop,accepted", [
+    (1.e-4, 0., False), (1.e-10, 4.9e-6, True), (1.e-10, 5.1e-6, False),
+])
+def test_weak_loss_threshold(ratio, drop, accepted):
+    """Strong negative directions still fail even if the loss probe would not."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    together = np.r_[1., 1., np.zeros(n-2)]
+
+    def image(v):
+        return v - .5 * (1. + ratio) * (v[0] + v[1]) * together
+
+    trials = []
+
+    def loss(x):
+        trials.append(x.copy())
+        return np.nan if x[0] > 0. else 10. - drop
+
+    fit = SimpleNamespace(
+        x=np.zeros(n), npar=n, frozen_mask=np.zeros(n, dtype=bool),
+        minimizer_result=SimpleNamespace(fun=-1.), loss_val_grad=lambda: (10., np.zeros(n)),
+        loss_hessp=image, loss_val=loss,
+    )
+    assert bool(_stationary(fit, None)) == accepted
+    if ratio > 1.e-8:
+        assert not trials
+    else:
+        assert any(x[0] < 0. for x in trials)
+        for x in trials:
+            np.testing.assert_allclose(x @ image(x), -2.e-5, rtol=1.e-5)
