@@ -1294,6 +1294,20 @@ def _constraint_units(jac):
     return np.ldexp(np.ones_like(size), np.where(size > 0., exponents - 1, 0))
 
 
+def _solver_row_units(values, jac, lower, upper):
+    """Keep steep, violated rows visible at startup and on every restart."""
+    units = _constraint_units(jac)
+    nearest = np.clip(values, lower, upper)
+    size = np.maximum(np.abs(values), np.abs(nearest))
+    # Near a domain boundary (e.g. -log(x) at small x), scaling by
+    # the derivative alone can make the violation appear negligible.
+    outside = (values != nearest) & (size < units/16.) & np.any(jac != 0., axis=1)
+    if outside.any():
+        # Bound the scaled derivative even for tiny violations.
+        units[outside] = np.maximum(_constraint_units(size[outside, None]), units[outside]/2.**16)
+    return units
+
+
 def _active_tolerances(jac, released):
     """Use a fraction of the local unconstrained width for each bound."""
     units = _constraint_units(jac)
@@ -2166,18 +2180,8 @@ def solve_trust_constr(
         initial_jac[:, ~fmask] = 0.
         if not np.isfinite(initial_values).all():
             raise ValueError("Non-finite initial constraint values")
-        units = _constraint_units(initial_jac)
+        units = _solver_row_units(initial_values, initial_jac, comp.lower, comp.upper)
         fixed_rows = None
-        # An infeasible point can have a huge derivative near a domain
-        # boundary, for example -log(x) at small x. Preserve a meaningful
-        # residual in the solver's first interior-point subproblem.
-        nearest = np.clip(initial_values, comp.lower, comp.upper)
-        size = np.maximum(np.abs(initial_values), np.abs(nearest))
-        outside = (initial_values != nearest) & ~flat & (size < units/16.)
-        if outside.any():
-            # Avoid an unbounded Jacobian if the initial violation
-            # happens to be arbitrarily close to zero.
-            units[outside] = np.maximum(_constraint_units(size[outside, None]), units[outside]/2.**16)
         if flat.any():
             # Use the value and the nearest finite nonzero endpoint for
             # initially flat rows. This also keeps the feasibility test
@@ -2333,8 +2337,8 @@ def solve_trust_constr(
                     base_slope = slope
                 elif np.any((slope > 0.) & ((slope <= base_slope/16.)
                                            | (slope/16. >= base_slope))):
-                    _, jac = eval_c_val_jac(fit_point(xk))
-                    local = _constraint_units(jac)
+                    values, jac = eval_c_val_jac(fit_point(xk))
+                    local = _solver_row_units(values, jac, comp.lower, comp.upper)
                     changed = np.any(jac != 0., axis=1) & (
                         (local <= units/16.) | (local/16. >= units)
                     )
