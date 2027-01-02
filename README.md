@@ -406,10 +406,11 @@ def _external_rates_jvp(primals, tangents):
 The constrained solver rescales each row by a power of two from its
 initial derivatives in floating parameters. For steep rows that start
 outside their bounds, it also considers the row value and the nearest
-bound so the violation stays visible. If a constraint is still
-violated after a slope falls by a factor of 16 or more, the solver can
-restart with local row scales up to eight times within the same iteration
-budget. Units stay fixed within each SciPy call. The final point has
+bound so the violation stays visible. While the point is infeasible and on the first step
+back into the allowed region, the solver checks for slopes that rise or fall
+by a factor of 16 or more. It can restart with local row scales up to eight
+times within the same iteration budget. On a warm start, a violated
+inequality keeps SciPy's initial slack so the fit can move into the interior. Units stay fixed within each SciPy call. The final point has
 to pass the same feasibility check in the original units as a saved fit.
 For rows with zero
 initial derivative it considers the value, the nearest nonzero bound

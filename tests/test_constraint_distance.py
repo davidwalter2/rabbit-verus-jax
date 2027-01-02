@@ -1366,3 +1366,62 @@ def test_frozen_equality_in_shifted_coordinates(power, mode):
             out = solve()
             assert out["success"]
             np.testing.assert_allclose(out["x"], [0., 0., 0., .25], atol=1.e-10)
+
+
+@pytest.mark.parametrize("kind,start", [
+    ("exp", -.5), ("exp", -4.), ("exp", -16.), ("cube", .05), ("tanh", -8.)])
+@pytest.mark.parametrize("mode,power", [("cold", 0), ("warm", -80), ("precondition", 60)])
+def test_growing_slope_crosses_into_interior(kind, start, mode, power):
+    import jax.numpy as jnp
+    from rabbit.preconditioner import Preconditioner
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    # All three inequalities have the form x >= boundary.
+    # Starting outside should not trap the fit at the boundary
+    # when the minimum is in the interior.
+    unit = 2.**power
+    function, lower, boundary = {
+        "exp": (jnp.exp, 1., 0.),
+        "cube": (lambda x: x**3, 1., 1.),
+        "tanh": (jnp.tanh, 0., 0.),
+    }[kind]
+    bound = NonlinearConstraint(lambda x: unit*function(x[0]), lower=unit*lower)
+    initial = np.array([start, 3.])
+    pc = (Preconditioner.from_hessian(np.diag([4., 1.]), initial, [[0]])
+          if mode == "precondition" else None)
+    target = boundary + 1.
+
+    def solve(cap):
+        points = []
+        out = solve_trust_constr(
+            lambda x: .5*(x[0]-target)**2, initial, [bound],
+            warm_start=mode == "warm", maxiter=cap, preconditioner=pc,
+            floating_mask=[True, False], on_iterate=points.append)
+        assert len(points) == len(out["loss_history"]) == out["nit"] <= cap
+        assert all(p[1] == 3. for p in points)
+        return out
+
+    out = solve(200)
+    assert out["success"] and out["constr_violation"] == 0.
+    np.testing.assert_allclose(out["x"], [target, 3.], atol=1.e-6, rtol=0.)
+    assert not out["postfit"]["active"] and out["postfit"]["edm_tangent"] < 5.e-9
+    np.testing.assert_array_equal(out["postfit"]["cov_held"], np.diag([1., 0.]))
+    if start <= -4.:
+        assert not solve(2)["success"]
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("root", [.1, .01])
+def test_growing_slope_at_offset_equality(power, root):
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    # Initially the derivative vanishes. Scaling by the large offset
+    # alone would make the final feasibility check fail in physical units.
+    unit = 2.**power
+    end = unit*(1.e4 + root**2)
+    constraint = NonlinearConstraint(lambda x: unit*(1.e4 + x[0]**2), lower=end, upper=end)
+    out = solve_trust_constr(lambda x: .5*((x[0]-2.)**2 + (x[1]-.3)**2),
+                             np.zeros(2), [constraint], maxiter=500)
+    assert out["success"] and out["constr_violation"]/unit < 1.e-9
+    np.testing.assert_allclose(out["x"], [root, .3], rtol=0., atol=1.e-8)
+    np.testing.assert_allclose(out["postfit"]["cov_held"], np.diag([0., 1.]), atol=1.e-14)

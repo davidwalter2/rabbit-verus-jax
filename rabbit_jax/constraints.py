@@ -682,7 +682,7 @@ def scipy_supports_slack_override() -> tuple[bool, str]:
 
 @contextlib.contextmanager
 def consistent_slacks(floor: float | np.ndarray):
-    """Within the block, trust-constr starts each slack at ``max(c - lb, floor)``."""
+    """Start feasible inequalities at their slack, keeping SciPy's start for violated ones."""
     ok, why = scipy_supports_slack_override()
     if not ok:
         raise RuntimeError(f"cannot set trust-constr's starting slacks: {why}")
@@ -695,7 +695,9 @@ def consistent_slacks(floor: float | np.ndarray):
             bound = sig.bind(self, *args, **kwargs)
             s0 = bound.arguments["s0"]
             c_ineq0 = np.asarray(bound.arguments["constr_ineq0"], dtype=np.float64)
-            s0[:] = np.maximum(-c_ineq0, floor)
+            # Starting an infeasible row with vanishing slack can
+            # suppress the motion into the interior at a crossing.
+            s0[:] = np.where(c_ineq0 > 0., s0, np.maximum(-c_ineq0, floor))
             super().__init__(*args, **kwargs)
 
     tip.BarrierSubproblem = _ConsistentSlackSubproblem
@@ -2014,7 +2016,8 @@ def solve_trust_constr(
     - Handles non-finite trial steps by returning ``(+inf, zeros)`` so the trust
       radius shrinks instead of NaN-stalling.
     - Warm-start mode (``warm_start=True`` under ``warm_start_mode="auto"`` or
-      ``"on"``): sets consistent initial slacks, centres the initial barrier
+      ``"on"``): sets consistent initial slacks for feasible rows,
+      centres the initial barrier
       parameter on ``max_i mu_i * s_i``, detects releasing faces after a warm
       leg, takes a Newton release step along :func:`release_direction` with
       backtracking, and falls back to a cold release leg only if needed.
@@ -2308,9 +2311,10 @@ def solve_trust_constr(
                 opts[key] = min(opts[key], 1.e-13)
             opts["gtol"] = min(opts["gtol"], 1.e-14)
         base_slope = next_units = None
+        was_infeasible = False
 
         def cb(xk: np.ndarray, state: Any = None) -> bool:
-            nonlocal base_slope, next_units
+            nonlocal base_slope, next_units, was_infeasible
             if state is not None and hasattr(state, "fun"):
                 loss_history.append(float(state.fun))
             else:
@@ -2318,17 +2322,22 @@ def solve_trust_constr(
                 loss_history.append(v)
             if on_iterate is not None:
                 on_iterate(fit_point(xk))
-            # Use the Jacobian already computed by SciPy to detect a
-            # large decrease. Update the scale only between solves.
+            # Check the first feasible iterate too. A large increase
+            # in slope can occur on the step across the boundary.
+            # Keep the units fixed within each SciPy solve.
             if (rescale and scipy_cons and state is not None and state.nit < remaining
-                    and (base_slope is None or state.constr_violation > 0.)):
+                    and (base_slope is None or was_infeasible or state.constr_violation > 0.)):
+                was_infeasible = state.constr_violation > 0.
                 slope = np.max(np.abs(state.jac[0]), axis=1, initial=0.)
                 if base_slope is None:
                     base_slope = slope
-                elif np.any((slope > 0.) & (slope < base_slope/16.)):
+                elif np.any((slope > 0.) & ((slope <= base_slope/16.)
+                                           | (slope/16. >= base_slope))):
                     _, jac = eval_c_val_jac(fit_point(xk))
                     local = _constraint_units(jac)
-                    changed = np.any(jac != 0., axis=1) & (local <= units/16.)
+                    changed = np.any(jac != 0., axis=1) & (
+                        (local <= units/16.) | (local/16. >= units)
+                    )
                     if changed.any():
                         next_units = np.where(changed, local, units)
                         return True
