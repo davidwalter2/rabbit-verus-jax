@@ -299,10 +299,16 @@ If 80 or more directions fit, it runs a GMRES cycle with at most
 keeps a weak component visible among strongly measured combinations.
 The cycle targets the smaller of one millionth of the residual norm
 and the distance-weighted floor used to start the search. After an
-incomplete cycle the check can use one more cycle on the residual at
-the minimum along the first direction. Both decreases count toward
-the same threshold. With less space or fewer products at the start,
-Rabbit uses at most 1,024 conjugate gradient
+incomplete cycle Rabbit updates the residual at the minimum along
+the verified direction. It projects new directions away from earlier
+ones using their Hessian products and measures each gain independently.
+The gains count toward the same threshold. After two partial cycles
+Rabbit can divide the remaining work between two more. Short cycles
+can leave room for further attempts, up to 12 cycles in total. The
+saved directions and products share the 16 MiB basis limit. The
+search uses at most 1,025 products including the independent checks.
+With less space or fewer products at the start, Rabbit uses at most
+1,024 conjugate gradient
 iterations targeting the same floor or half the residual norm,
 whichever is smaller.
 

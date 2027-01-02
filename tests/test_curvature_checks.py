@@ -1297,6 +1297,8 @@ def test_residual_second_cycle_uses_line_minimum(monkeypatch, left, cycles, ok):
     def cycle(op, rhs, **kw):
         calls.append(kw["restart"])
         assert kw["maxiter"] == 1
+        for _ in range(kw["restart"] + 2):
+            op @ rhs
         expected = residual.copy()
         if len(calls) == 2:
             expected[1] = 0.
@@ -1308,8 +1310,8 @@ def test_residual_second_cycle_uses_line_minimum(monkeypatch, left, cycles, ok):
     monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
     operator = LinearOperator((n, n), matvec=mv, dtype=float)
     assert _residual_distance_ok(operator, step+residual, step, residual, 8.e-6, left, 1.e-5) == ok
-    assert calls == cycles and len(products) == len(cycles)
-    assert sum(width+3 for width in cycles) + 44 <= left
+    assert calls == cycles and len(products) == sum(width+3 for width in cycles)
+    assert len(products) + 44 <= left
     np.testing.assert_array_equal(residual[1:3], [3.e-10, 3.e-10])
 
 
@@ -1370,3 +1372,140 @@ def test_cycle_correction_uses_true_residual(monkeypatch, case):
     np.testing.assert_array_equal(r, initial)
     assert status == (766 if case == "stopped" else 0)
     np.testing.assert_allclose(H @ delta, initial, atol=1.e-14)
+
+
+@pytest.mark.parametrize("extra", [1.9e-6, 2.1e-6])
+def test_mixed_residual_directions(extra):
+    """Four weak orthogonal components sit under twelve much larger ones."""
+    from scipy.linalg import hadamard
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    # The exact rotation uses only binary fractions. Evaluate the gain
+    # in this basis without forming a cancellation-prone dense matrix.
+    n = 1025
+    rotation = hadamard(16)*.25
+    curvature = np.r_[np.geomspace(1.e-9, 1.e-4, 4), np.geomspace(.1, 1.e12, 12)]
+    components = np.random.default_rng(4).normal(size=16)
+    components[:4] *= np.sqrt(curvature[:4])
+    components[4:] *= 1.e-5
+    components *= np.sqrt(2.*extra/(components @ (components/curvature)))
+    step = np.zeros(n)
+    step[-1] = .004
+    residual = np.zeros(n)
+    residual[:16] = rotation.T @ components
+    score = step + residual
+    projected = rotation @ score[:16]
+    exact = 8.e-6 + .5*(projected @ (projected/curvature))
+    assert exact == pytest.approx(8.e-6+extra, abs=1.e-15)
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        out = v.copy()
+        out[:16] = rotation.T @ (curvature*(rotation @ v[:16]))
+        return out
+
+    op = LinearOperator((n, n), matvec=product, dtype=float)
+    before = residual.copy()
+    assert _residual_distance_ok(op, score, step, residual, 8.e-6, 1500, 1.e-5) == (exact < 1.e-5)
+    np.testing.assert_array_equal(residual, before)
+    assert calls <= 1025
+
+
+@pytest.mark.parametrize("left,ok", [(165, True), (166, False)])
+def test_short_residual_cycles_share_products(monkeypatch, left, ok):
+    """Only the fourth independent direction puts the gain over the limit."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    n = 1025
+    step, residual = np.zeros(n), np.zeros(n)
+    step[0] = .004
+    residual[1:5] = 3.e-10
+    diagonal = np.ones(n)
+    diagonal[1:5] = (3.e-10)**2/(2.*.51e-6)
+    cycles = []
+    products = []
+
+    def product(v):
+        products.append(1)
+        return diagonal*v
+
+    def cycle(op, rhs, **kw):
+        cycles.append(kw["restart"])
+        k = len(cycles)
+        assert k <= 4
+        np.testing.assert_allclose(rhs[1:k], 0., atol=1.e-22)
+        for _ in range(12):
+            op @ rhs
+        # Reintroduce directions from all previous line minima.
+        direction = np.zeros(n)
+        direction[1:k] = 10.
+        direction[k] = -1.
+        return direction, 1
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    op = LinearOperator((n, n), matvec=product, dtype=float)
+    assert _residual_distance_ok(op, step+residual, step, residual, 8.e-6, left, 1.e-5) == ok
+    assert len(cycles) == (3 if ok else 4)
+    assert 13*len(cycles) == len(products) <= left-44
+
+
+@pytest.mark.parametrize("n,left,expected", [
+    (1025, 727, [256, 256, 162]),
+    (1025, 728, [256, 256, 80, 80]),
+    (16384, 1500, list(range(127, 103, -2))),
+])
+def test_residual_cycle_storage_and_work(monkeypatch, n, left, expected):
+    """Retained vectors share the basis budget. Count short and full cycles."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    widths = []
+    products = 0
+    residual = np.zeros(n)
+    residual[1:15] = 1.e-9
+    step = np.zeros(n)
+    step[0] = .004
+
+    def cycle(op, rhs, **kw):
+        k = len(widths)
+        width = kw["restart"]
+        widths.append(width)
+        assert (width + 1 + 2*k)*rhs.nbytes <= 16 << 20
+        for _ in range(width+2 if n == 1025 else 1):
+            op @ rhs
+        d = np.zeros(n)
+        d[k+1] = 1.
+        return d, 1
+
+    def product(v):
+        nonlocal products
+        products += 1
+        return v.copy()
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    op = LinearOperator((n, n), matvec=product, dtype=float)
+    assert _residual_distance_ok(op, step+residual, step, residual, 8.e-6, left, 1.e-5)
+    assert widths == expected
+    assert products == (left-44 if n == 1025 else 24)
+
+
+def test_residual_cycle_counts_every_product(monkeypatch):
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    def cycle(op, rhs, **kw):
+        for _ in range(83):
+            op @ rhs
+        pytest.fail("unused curvature products borrowed by residual cycle")
+
+    n = 1025
+    residual = np.full(n, 1.e-9)
+    step = np.zeros(n)
+    op = LinearOperator((n, n), matvec=lambda v: v.copy(), dtype=float)
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    with pytest.raises(np.linalg.LinAlgError, match="product limit"):
+        _residual_distance_ok(op, residual, step, residual, 8.e-6, 127, 1.e-5)

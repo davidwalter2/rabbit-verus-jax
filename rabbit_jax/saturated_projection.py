@@ -178,9 +178,9 @@ def _spectral_block(block):
     return eig, vectors, cutoff, units
 
 
-def _cycle_width(n):
-    """Keep up to 256 directions plus the next vector in a 16 MiB basis."""
-    return min(n, 256, (16 << 20) // (n * 8) - 1)
+def _cycle_width(n, saved=0):
+    """Fit the new basis, next vector and saved vectors in 16 MiB."""
+    return min(n, 256, (16 << 20) // (n * 8) - 1 - saved)
 
 
 def _retry_scaled_cg(operator, residual, gradient, *, converged, spare=0):
@@ -376,7 +376,7 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     truncated CG search can disprove stationarity. Never substitute its
     approximate solution into the original EDM or residual checks.
     """
-    from scipy.sparse.linalg import cg, gmres
+    from scipy.sparse.linalg import LinearOperator, cg, gmres
 
     # Leave 44 products for both curvature screens and one for checking
     # the direction. Skip negligible residuals, weighting by how close
@@ -408,10 +408,26 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     # products and one independent curvature check.
     current = .5 * (step @ (gradient + residual))
     width = min(_cycle_width(len(step)), budget - 2)
-    for attempt in range(2):
+
+    # GMRES can return a partial direction before using its full
+    # restart width. Count actual products so the unused work can
+    # resolve other weak combinations. Always reserve the independent
+    # product, even if GMRES reports convergence.
+    def counted(v):
+        nonlocal budget
+        if budget <= 0:
+            raise np.linalg.LinAlgError("Residual search product limit reached")
+        budget -= 1
+        return operator @ v
+
+    if width >= 80:
+        search = LinearOperator((len(step), len(step)), matvec=counted, dtype=np.float64)
+    previous = []
+    cycles = 12
+    for attempt in range(cycles):
         if width >= 80:
             tolerance = min(tolerance, 1.e-6 * residual_norm)
-            direction, info = gmres(operator, residual, restart=width, maxiter=1,
+            direction, info = gmres(search, residual, restart=width, maxiter=1,
                                     atol=tolerance, rtol=0.)
         else:
             direction, info = cg(operator, residual, maxiter=budget, atol=tolerance, rtol=0.)
@@ -419,6 +435,13 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
         if info < 0 or not 0. < peak < np.inf:
             return False
         direction = direction / peak
+        # A partial solve can point back along a mode already tested.
+        # Subtract its H-projection using stored products. The line
+        # gain below uses a fresh product on the resulting direction
+        # and does not assume exact conjugacy.
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            for p, hp, cost in previous:
+                direction = direction - p * ((hp @ direction) / cost)
         image = operator @ direction
         curvature = direction @ image
         if not 0. < curvature < np.inf:
@@ -429,15 +452,18 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
             current += .5 * gain * gain
             if not 0. <= current < threshold:
                 return False
-            # A truncated cycle can mix a very weak mode with another
-            # direction. Search once more from the residual of the
-            # verified line minimum, without changing the fitted step.
-            if info == 0 or attempt or width < 80:
+            if info == 0 or width < 80 or attempt + 1 == cycles:
                 break
-            # Charge this cycle including its verified product, then
-            # allow for the two residual products of the next one.
-            budget -= width + 3
-            width = min(width, budget - 2)
+            # Charge the independent product. After two partial cycles
+            # leave room for a further pair if both can use at least
+            # 80 directions. The saved directions and their images
+            # share the 16 MiB basis allowance with GMRES.
+            budget -= 1
+            previous.append((direction, image, curvature))
+            width = min(width, budget - 2, _cycle_width(len(step), 2 * len(previous)))
+            pair_width = (budget + 1) // 2 - 3
+            if attempt == 1 and pair_width >= 80:
+                width = min(width, pair_width)
             if width < 80:
                 break
             residual = residual - (force / curvature) * image
