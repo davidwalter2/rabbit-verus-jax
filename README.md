@@ -255,13 +255,28 @@ measured directions while retaining accurate solutions in models
 with unit priors and a few strongly measured directions.
 
 Scaling takes 48 products from a fixed sequence independent of toy
-generation. A correction gets up to 1,024 iterations. After a first
-solve that reaches its iteration limit, Rabbit uses diagonal
-preconditioning for the whole correction. After a converged first
-solve with a weak component, it tries 256 preconditioned iterations.
-If those reach the limit with a finite step, it restarts the same
-correction from zero for up to 768 iterations without preconditioning.
-This preserves repeated unit-prior eigenvalues on the last attempt.
+generation. For a diagonal Hessian the first two products multiplied
+by their respective probe signs are identical. If their difference
+exceeds half the larger norm, Rabbit can try one GMRES cycle in the
+original coordinates. This can resolve a few strongly measured
+combinations without changing the repeated curvature of unit priors.
+The cycle uses up to 256 directions, with a 16 MiB limit on its basis
+vectors. Rabbit skips the cycle if fewer than 80 directions fit.
+When the initial solve converged, the target also accounts for the
+largest diagonal scale. The result must pass the same distance and residual
+checks as any other correction.
+
+If GMRES reaches its limit with a finite step, Rabbit starts over
+with conjugate gradients. After all 512 initial iterations, the
+correction gets 1,024 products including the GMRES allowance (one per
+direction plus two for residuals). For a geometric standard deviation
+of the diagonal scales above eight, Rabbit instead reserves the full
+1,024 iterations for diagonally preconditioned conjugate gradients.
+When the first solve converged with a weak component, GMRES can only
+use products left over from the initial 512. That preserves the full
+budget for 256 preconditioned iterations followed, on a finite
+iteration-limit stop, by up to 768 iterations from zero without
+preconditioning.
 Whenever Rabbit estimates row scales the relative residual must be
 at most 0.000001 in both original and scaled coordinates.
 The distance always uses the original coordinates.
@@ -273,9 +288,9 @@ for up to 1,024 more iterations within the same overall product limit.
 It reserves 44 products for curvature checks and one to measure the
 curvature of the direction it found. Even a partial search can rule
 out the point if moving along that direction would give a quadratic
-decrease of at least `1e-5` in total. The search starts and stops at
-the same absolute residual scale, relative to the full score and
-weighted by the estimated distance. This helps resolve a weak mode
+decrease of at least `1e-5` in total. The search uses a scale relative
+to the full score and weighted by the estimated distance. It always
+requests at least a factor of two reduction once the search starts. This helps resolve a weak mode
 when another contribution dominates the residual. The search can miss
 directions below that scale or outside its budget. It never changes
 the fitted point or relaxes any acceptance test.

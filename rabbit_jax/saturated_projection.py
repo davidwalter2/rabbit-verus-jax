@@ -178,8 +178,8 @@ def _spectral_block(block):
     return eig, vectors, cutoff, units
 
 
-def _retry_scaled_cg(operator, residual, gradient, *, converged):
-    """Retry the same equation with a diagonal preconditioner and bounded work.
+def _retry_scaled_cg(operator, residual, gradient, *, converged, spare=0):
+    """Retry the same equation within fixed work and memory limits.
 
     For independent signs z with equal probabilities, the mean square of
     (B z)[i] is the squared norm of row i. Use this to equilibrate
@@ -193,13 +193,25 @@ def _retry_scaled_cg(operator, residual, gradient, *, converged):
     rng = np.random.default_rng(0)
     scale = np.ones_like(residual)
     rounds, samples = 3, 16
+    coupled = False
     for _round in range(rounds):
         norms = np.zeros_like(scale)
-        for _ in range(samples):
+        for sample in range(samples):
             signs = rng.choice((-1., 1.), size=scale.size)
             # Leave the caller's floating-point policy in effect while
             # evaluating the model, just as in the original CG solve.
             product = operator @ (scale * signs)
+            # For a diagonal Hessian the signed products are identical.
+            # A large difference indicates coupling. Reuse two unscaled
+            # probes to select a solver, never to accept a point.
+            if _round == 0 and sample == 0:
+                first = signs * product
+            elif _round == 0 and sample == 1:
+                second = signs * product
+                peak = max(np.max(np.abs(first)), np.max(np.abs(second)))
+                if peak > 0.:
+                    a, b = first / peak, second / peak
+                    coupled = np.linalg.norm(a-b) > .5 * max(np.linalg.norm(a), np.linalg.norm(b))
             with np.errstate(over="raise", invalid="raise"):
                 np.hypot(norms, scale * product, out=norms)
         # A zero row may reflect an unconstrained, inactive nuisance.
@@ -214,21 +226,50 @@ def _retry_scaled_cg(operator, residual, gradient, *, converged):
     # which passes both actual residual checks needs no correction.
     if converged and _scaled_residual_ok(scale, gradient, residual):
         return None, 0, scale
-    # At the iteration cap keep the full-score tolerance. When the first
+    # At the iteration cap keep the full-score CG tolerance. When the first
     # solve converged but left an unresolved weak direction, target the
     # remaining score so CG does not immediately accept a zero correction.
     tolerance = 1.e-7 * np.linalg.norm(residual if converged else gradient)
+    limit = 1024
+    # Keep space for width + 1 double-precision basis vectors.
+    width = min(256, (16 << 20) // (len(scale) * 8) - 1)
+    if converged:
+        width = min(width, spare - 2)
+    # After a timeout, preserve all of the diagonal retry on widely
+    # varying scales (geometric standard deviation above eight).
+    if coupled and width >= 80 and (converged or np.std(np.log2(scale)) <= 3.):
+        # A strong low-rank update to unit priors has few distinct
+        # eigenvalues. Diagonal scaling can spread the repeated one.
+        # Try one orthogonalized cycle in the original coordinates.
+        # Reserve the basis products plus initial and final residuals.
+        from scipy.sparse.linalg import gmres
+
+        # On a weak component, translate the scaled residual limit
+        # into original units using ||S d|| <= max(S) ||d||.
+        # Always verify both true residuals after the correction.
+        target = min(5.e-9 * np.linalg.norm(gradient), .02 * np.linalg.norm(residual))
+        if converged:
+            target = min(target, 1.e-6 * np.linalg.norm((scale / scale.max()) * gradient))
+        delta, failed = gmres(operator, residual, restart=width, maxiter=1,
+                              rtol=1.e-7, atol=target)
+        if failed != 1 or not np.isfinite(delta).all():
+            return delta, failed, scale
+        # When the first CG solve converged, spend only its unused
+        # products so a stalled cycle cannot shorten either retry.
+        if not converged:
+            limit -= width + 2
+
     # When the first solve converged, try a short scaled correction
     # first. This is effective on weak, nearly independent parameters.
     # On a stall, solve the same residual from zero without changing
     # the clustered spectrum of models with unit priors.
-    budget = 256 if converged else 1024
+    budget = 256 if converged else limit
     preconditioner = LinearOperator(operator.shape, matvec=lambda p: diagonal * p,
                                     dtype=np.float64)
     delta, failed = cg(operator, residual, M=preconditioner, maxiter=budget,
                        atol=tolerance, rtol=0.)
     if converged and failed == budget and np.isfinite(delta).all():
-        delta, failed = cg(operator, residual, maxiter=1024 - budget, atol=tolerance, rtol=0.)
+        delta, failed = cg(operator, residual, maxiter=limit - budget, atol=tolerance, rtol=0.)
     return delta, failed, scale
 
 
@@ -321,7 +362,8 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
         return True
     score = np.linalg.norm(gradient)
     weight = np.sqrt(edm / threshold)
-    size = np.linalg.norm(residual) * weight
+    residual_norm = np.linalg.norm(residual)
+    size = residual_norm * weight
     if not np.isfinite(score) or not np.isfinite(size):
         return False
     floor = np.finfo(float).eps**(2./3.) * score
@@ -332,7 +374,10 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     # relative tolerance on r alone can hide a weak score a second
     # time behind an intermediate mode. Check the resulting direction
     # with an independent HVP even if the search hit its budget.
-    direction, info = cg(operator, residual, maxiter=budget, atol=floor/weight, rtol=0.)
+    # Near the trigger, rounding floor/weight back into score units
+    # must not let CG accept a zero direction without iterating.
+    tolerance = min(floor / weight, .5 * residual_norm)
+    direction, info = cg(operator, residual, maxiter=budget, atol=tolerance, rtol=0.)
     peak = np.max(np.abs(direction))
     if info < 0 or not 0. < peak < np.inf:
         return False
@@ -427,7 +472,8 @@ def _stationary(fit, block, spectral=None):
                 if failed or (small and np.any(weak)):
                     logger.info("Checking scaled stationarity residual (CG status %s).", failed)
                     delta, failed, scale = _retry_scaled_cg(
-                        operator, residual, gradient, converged=(failed == 0))
+                        operator, residual, gradient, converged=(failed == 0),
+                        spare=remaining_products - (48 + 1024 + 1))
                     if delta is not None:
                         step = step + delta
                         status = f"{status} then {failed}"

@@ -980,3 +980,186 @@ def test_matrix_free_hidden_score_in_residual(middle, weak):
                           minimizer_result=SimpleNamespace(fun=1.),
                           loss_val_grad=lambda: (1., score), loss_hessp=product)
     assert _stationary(fit, None) == (exact < 1.e-5)
+
+
+@pytest.mark.parametrize("edm", [1.e-7, .99e-5, 1.01e-5])
+@pytest.mark.parametrize("density", [.2, 1.])
+def test_matrix_free_coupled_priors(density, edm):
+    """Sixty measured combinations with unit priors and one weak contrast."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    rng = np.random.default_rng(7)
+    rows = rng.normal(size=(60, n)) * np.geomspace(.1, 1.e3, 60)[:, None]
+    rows *= (rng.random(rows.shape) < density)*np.geomspace(.01, 1., n)
+    weak = np.zeros(n)
+    weak[[1, 30]] = [1., -1.]
+    weak /= np.linalg.norm(weak)
+
+    def project(x):
+        return x - weak*(weak @ x)
+
+    def hessian(x):
+        y = project(x)
+        return project(y + rows.T @ (rows @ y)) + 1.e-6*weak*(weak @ x)
+
+    # Construct a score with exactly 30% of its distance in the weak mode.
+    z = project(rng.normal(size=n))
+    score = hessian(z)
+    score *= np.sqrt(.7*edm/(.5*(z @ score)))
+    score += np.sqrt(.6*edm*1.e-6)*weak
+    calls = 0
+
+    def product(x):
+        nonlocal calls
+        calls += 1
+        return hessian(x)
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool), loss_hessp=product,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score))
+    assert _stationary(fit, None) == (edm < 1.e-5)
+    assert calls <= 1586
+
+
+@pytest.mark.parametrize("converged,spare,width,limits", [
+    (False, 0, 256, [766]), (True, 81, 0, [256, 768]), (True, 82, 80, [256, 768]),
+    (True, 400, 256, [256, 768])])
+def test_matrix_free_orthogonal_retry_budget(monkeypatch, converged, spare, width, limits):
+    """A finite GMRES timeout restarts from zero within the same total budget."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _retry_scaled_cg
+
+    n = 1025
+    g = np.ones(n)
+    r = g * 1.e-4
+    # The all-ones rank-one update makes the first two signed probes differ.
+    H = LinearOperator((n, n), matvec=lambda v: v + v.sum(), dtype=float)
+    cycles = []
+    starts = []
+
+    def cycle(op, rhs, **kw):
+        np.testing.assert_array_equal(rhs, r)
+        assert op is H and kw.get("x0") is None and kw["maxiter"] == 1
+        assert kw["restart"] == width and kw["rtol"] == 1.e-7
+        target = 5.e-9*np.linalg.norm(g)
+        assert kw["atol"] == pytest.approx(target, abs=0.)
+        cycles.append(1)
+        return -rhs, 1
+
+    def solve(op, rhs, **kw):
+        np.testing.assert_array_equal(rhs, r)
+        assert op is H and kw.get("x0") is None
+        assert ("M" in kw) == (not starts)
+        starts.append(kw["maxiter"])
+        if len(starts) < len(limits):
+            return -rhs, starts[-1]
+        return rhs/(1.+n), 0
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    delta, status, _ = _retry_scaled_cg(H, r, g, converged=converged, spare=spare)
+    assert not status and len(cycles) == int(width != 0) and starts == limits
+    np.testing.assert_allclose(H @ delta, r, rtol=1.e-13)
+
+
+@pytest.mark.parametrize("failure", ["breakdown", "nan", "inaccurate", "wrong_distance"])
+def test_matrix_free_orthogonal_retry_failure(monkeypatch, failure):
+    """No GMRES candidate bypasses the original residual and EDM checks."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    score = np.ones(n) * (.01 if failure == "wrong_distance" else 1.e-5)
+    cycles = []
+
+    def solve(op, rhs, **kw):
+        assert "M" not in kw and kw["maxiter"] == 512
+        return np.zeros_like(rhs), 512
+
+    def cycle(op, rhs, **kw):
+        cycles.append(1)
+        step = rhs / (n + 1.)
+        if failure == "nan":
+            return step * np.nan, 1
+        if failure == "inaccurate":
+            return step * 1.01, 0
+        return step, -1 if failure == "breakdown" else 0
+
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=lambda v: v + v.sum())
+    assert not _stationary(fit, None)
+    assert len(cycles) == 1
+
+
+def test_residual_search_starts_below_initial_norm(monkeypatch):
+    """Rounding the trigger back to score units must not cause a zero-step stop."""
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    def solve(op, rhs, **kw):
+        assert kw["atol"] < np.linalg.norm(rhs)
+        return rhs.copy(), 0
+
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    score = np.array([1., 0.])
+    floor = np.finfo(float).eps**(2./3.)
+    for length in (floor/np.sqrt(.37), 1.01*floor/np.sqrt(.37)):
+        residual = np.array([0., length])
+        assert _residual_distance_ok(np.eye(2), score, score-residual, residual, .5, 128, .5/.37)
+
+
+@pytest.mark.parametrize("n,spread,width", [(1025, True, 0), (16384, False, 127),
+                                            (26000, False, 0)])
+def test_matrix_free_cycle_scale_and_memory(monkeypatch, n, spread, width):
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _retry_scaled_cg
+
+    s = np.geomspace(1.e-6, 1.e6, n) if spread else np.ones(n)
+    H = LinearOperator((n, n), matvec=lambda v: s*(s*v + (s @ v)), dtype=float)
+    cycles = []
+    starts = []
+
+    def cycle(op, rhs, **kw):
+        cycles.append(kw["restart"])
+        assert (kw["restart"]+1)*rhs.nbytes <= 16 << 20
+        return rhs, 1
+
+    def solve(op, rhs, **kw):
+        starts.append(kw["maxiter"])
+        return rhs, kw["maxiter"]
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    _retry_scaled_cg(H, s, s, converged=False)
+    assert cycles == ([width] if width else [])
+    assert starts == [1024 - (width + 2 if width else 0)]
+
+
+def test_matrix_free_cycle_respects_scaled_residual(monkeypatch):
+    """A small raw residual can become large after diagonal scaling."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _retry_scaled_cg
+
+    n = 1025
+    s = np.geomspace(1.e-6, 1., n)
+    H = LinearOperator((n, n), matvec=lambda v: s*(s*v + (s @ v)), dtype=float)
+    g = np.zeros(n)
+    g[-1] = 1.
+    r = np.zeros(n)
+    r[0] = 1.e-7
+    targets = []
+
+    def cycle(op, rhs, **kw):
+        targets.append(kw["atol"])
+        return rhs, -1
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    _, status, scale = _retry_scaled_cg(H, r, g, converged=True, spare=300)
+    assert status == -1
+    expected = 1.e-6 * np.linalg.norm(scale*g)/scale.max()
+    assert expected < .02 * np.linalg.norm(r)
+    assert targets == pytest.approx([expected], abs=0.)
