@@ -619,8 +619,9 @@ each coefficient with the largest one takes at most 63 directional
 derivatives per endpoint. A discrepancy beyond roundoff rejects the
 correction. Larger rows and custom reverse rules without forward
 derivatives keep the projected gradient check.
-A second tangent step can retain the first step's rounding error at
-the bound, subject to the same slope cap and multiplier check.
+A second tangent step can carry the first step's observed slack plus
+roundoff from the second update. Their sum remains subject to the
+same slope cap and multiplier check.
 Each linear solve can use up to 128 Hessian-vector products. An interior
 correction gets at most three solves. A binding correction can use four
 for the free prediction, two tangent steps and the endpoint check.

@@ -2708,10 +2708,11 @@ def solve_trust_constr(
                     update = (8.*np.finfo(float).eps*np.abs(row)) @ np.abs(at)
                     if not np.isfinite(update):
                         return None
-                    # A tangent step can carry the first step's rounding
-                    # at the origin. Allow no increase from that source
-                    # and retain the exit check's slope cap.
-                    tol = max(tol, min(max(update, previous_slack), 1.e-8*np.max(np.abs(row))))
+                    # Add only this update's rounding to the previous
+                    # slack. Cap each term before adding to avoid overflow.
+                    cap = 1.e-8*np.max(np.abs(row))
+                    carried = min(previous_slack, cap) + min(update, cap)
+                    tol = max(tol, min(carried, cap))
                 if not (np.isfinite(tol) and slack <= tol and np.array_equal(jac[i], row)):
                     return None
             elif release:

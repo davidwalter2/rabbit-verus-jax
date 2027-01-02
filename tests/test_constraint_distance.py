@@ -2891,3 +2891,30 @@ def test_binding_score_derivative_checks(monkeypatch, mode):
     else:
         assert result["success"]
         np.testing.assert_allclose(result["x"], np.r_[np.zeros(n), 17.], atol=1.e-12)
+
+
+@pytest.mark.parametrize("power,side", [(-80, -1.), (0, 1.), (60, 1.)])
+def test_second_correction_at_origin(monkeypatch, power, side):
+    """A second update can round on top of the first step's rounding."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    a, b = np.ones(3), np.array([0., 1., -1.])
+    start = -.08*a/(a @ a) - .1*b/(b @ b)
+    names = ["x", "y", "z"]
+    unit = 2.**power
+    bound = LinearConstraint(dict(zip(names, side*unit*a)),
+                             **({"upper": 0.} if side > 0. else {"lower": 0.}))
+
+    def loss(x):
+        z = b @ x
+        return .5*(a @ x - .25)**2 + .5*z*z + .02*z**3/3.
+
+    _stall_barrier(monkeypatch, side*.25)
+    points = []
+    result = solve_trust_constr(loss, start, [bound], parms=names, maxiter=4,
+                               on_iterate=points.append, compute_postfit=False)
+    assert result["success"] and result["nit"] == len(points) == 4
+    assert abs(b @ points[-2]) > 1.e-6
+    assert abs(b @ points[-1]) < 1.e-9
+    assert abs(a @ result["x"]) < 1.e-15
+    assert result["multipliers"][0]*unit == pytest.approx(side*.25)
