@@ -651,12 +651,20 @@ also checks for cancellation at each trial endpoint. When roundoff
 in the normal force could affect the tangent equation at its relative
 tolerance, it differentiates the loss directly along the face. Pairing
 each coefficient with the largest one takes at most 63 directional
-derivatives per endpoint. When many bins contribute to the loss,
-their rounding errors can exceed the tolerance based on the much
-smaller net gradient. On the first disagreement Rabbit checks the
-opposite direction once and keeps the original projected score if
-the two finite slopes agree up to sign. Nonfinite slopes or failure
-of this check reject the correction. When just two parameters float
+derivatives per endpoint before cross-checks. When many bins
+contribute to the loss, their rounding errors can exceed the tolerance
+based on the much smaller net gradient. On the first disagreement
+Rabbit checks the opposite direction and keeps the original projected
+score if the two finite slopes agree up to sign. Sparse GPU reductions
+can sum bins in a different order on each call. If the two slopes
+have opposite signs and their mismatch is within the local CG accuracy
+scale (1e-9 times the larger gradient contribution along the pair),
+Rabbit can repeat each direction up to four times. One repeat must
+confirm an original slope in the opposite direction within 32 machine
+epsilons in relative terms. Nonfinite results, sign changes, variation
+above the local limit or a failed cross-check reject the correction.
+This takes at most 72 directional derivatives per endpoint including
+all checks. When just two parameters float
 and both enter the bound, a single contrast spans the tangent space.
 After a direct score check Rabbit also computes the curvature along that
 contrast and checks the resulting Newton step with a second directional

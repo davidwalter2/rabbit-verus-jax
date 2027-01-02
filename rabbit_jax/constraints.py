@@ -2637,9 +2637,29 @@ def solve_trust_constr(
                     other = float(derivative_jit(jnp.asarray(at), jnp.asarray(-v)))
                     total_njev += 1
                     total_nfev += 1
-                    if not np.isfinite(other) or abs(other + slope) > (32.*eps)*abs(slope):
+                    if not np.isfinite(other):
                         return None, None
-                    return score, None
+                    if abs(other + slope) <= (32.*eps)*abs(slope):
+                        return score, None
+                    # Sparse GPU reductions can sum the same bins in a
+                    # different order on successive calls. Only retry
+                    # opposite signs within the local CG accuracy scale.
+                    limit = (1.e-9*abs(a[pivot]))*max(abs(grad[j]), abs(common))
+                    if np.sign(slope) != -np.sign(other) or abs(other + slope) > limit:
+                        return None, None
+                    # Confirm one of the two original measurements at
+                    # the original tolerance. Never average the slopes.
+                    for _ in range(4):
+                        for d, original, opposite in ((-v, other, slope), (v, slope, other)):
+                            check = float(derivative_jit(jnp.asarray(at), jnp.asarray(d)))
+                            total_njev += 1
+                            total_nfev += 1
+                            if (not np.isfinite(check) or np.sign(check) != np.sign(original)
+                                    or abs(check - original) > limit):
+                                return None, None
+                            if abs(check + opposite) <= (32.*eps)*min(abs(check), abs(opposite)):
+                                return score, None
+                    return None, None
             # With exactly two floating parameters this tangent spans
             # the entire face. Reuse it for the curvature check.
             return tangent(reduced), v if len(floating_idx) == 2 else None

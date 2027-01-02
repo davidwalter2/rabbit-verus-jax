@@ -3165,3 +3165,66 @@ def test_fixed_offset_slack_limits(monkeypatch, end, gap):
         floating_mask=np.array([0]), compute_postfit=False, maxiter=4)
     assert not result["success"] and result["nit"] == 2
     np.testing.assert_array_equal(result["x"], start)
+
+
+@pytest.mark.parametrize("readings,success", [
+    ([1., -.96875, -1.], True),
+    ([1., -.96875, -.96875, .96875], True),
+    ([1., -.96875, -(1.+2.**-48)], True),
+    ([1., -.96875] + [-.96875, 1.]*3 + [-.96875, .96875], True),
+    ([0.]*62 + [1., -.96875] + [-.96875, 1.]*3 + [-.96875, .96875], True),
+    ([1., -.96875] + [-.96875, 1.]*4, False),
+    ([1., -.96875] + [-(1.+2.**-46), 1.]*4, False),
+    ([1., -.96875] + [-.5, .5]*4, False),
+    ([1., -.96875, np.nan], False),
+    ([1., -.96875, -.96875, np.inf], False),
+    ([1., -.96875, 1.], False),
+    ([1., -.96875, -32.], False),
+    ([1., -32.], False),
+    ([1., 0.], False),
+])
+def test_sparse_endpoint_repeats(monkeypatch, readings, success):
+    """Different scatter orders can give different sums at the same endpoint."""
+    import jax
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    def loss(x):
+        return .5*(jnp.sum(x[:-1]) - 1.)**2 + .5*(x[:-1] @ x[:-1]) + x[-1]
+
+    jit, probes = jax.jit, []
+
+    def record(fn, *args, **kwargs):
+        if getattr(fn, "__name__", "") != "derivative_jit":
+            return jit(fn, *args, **kwargs)
+
+        def derivative(x, v):
+            probes.append((np.asarray(x), np.asarray(v)))
+            return readings[len(probes)-1]*2.**-34
+
+        return derivative
+
+    _stall_barrier(monkeypatch, 1.)
+    monkeypatch.setattr(jax, "jit", record)
+    n = 64 if len(readings) == 72 else 3
+    names = [f"x{i}" for i in range(n)] + ["fixed"]
+    start = np.r_[np.full(n, -.125/n), 17.]
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint(dict.fromkeys(names, 1.), upper=17.)],
+        parms=names, floating_mask=np.arange(n), compute_postfit=False, maxiter=4)
+    assert len(probes) == len(readings)
+    assert result["nfev"] == result["njev"] == 4 + len(readings)
+    # The 64-term row reaches the last pair after 62 clean probes.
+    tail = probes[62:] if n == 64 else probes
+    point, direction = tail[0]
+    for x, v in probes:
+        np.testing.assert_array_equal(x, point)
+        assert v[-1] == 0. and v.sum() == 0. and np.count_nonzero(v) == 2
+    np.testing.assert_array_equal(tail[1][1], -direction)
+    for i, (_, v) in enumerate(tail[2:]):
+        np.testing.assert_array_equal(v, direction if i%2 else -direction)
+    assert result["success"] == success
+    if success:
+        np.testing.assert_allclose(result["x"], np.r_[np.zeros(n), 17.], atol=1.e-12)
+    else:
+        np.testing.assert_array_equal(result["x"], start)
