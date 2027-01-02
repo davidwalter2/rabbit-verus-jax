@@ -2452,7 +2452,7 @@ def solve_trust_constr(
         x_curr = x_base
         return False
 
-    def _release_distance(drop, pc, budget=_RELEASE_PRODUCT_LIMIT):
+    def _release_distance(drop, pc):
         """Estimate the loss decrease after dropping suspect barrier forces.
 
         Work in the coordinates of the last SciPy solve. Form the
@@ -2467,7 +2467,7 @@ def solve_trust_constr(
         norm = np.linalg.norm(r)
         if not np.any(r):
             return 0.
-        if budget < 3 or not 0. < norm < np.inf:
+        if not 0. < norm < np.inf:
             return np.inf
 
         def product(p):
@@ -2498,7 +2498,8 @@ def solve_trust_constr(
                 scale[signs == 0.] = 1.
                 M = scipy.sparse.linalg.LinearOperator(
                     (n, n), matvec=lambda p: p / scale, dtype=np.float64)
-            step, info = scipy.sparse.linalg.cg(H, r, M=M, rtol=1.e-7, atol=0., maxiter=budget-2)
+            step, info = scipy.sparse.linalg.cg(
+                H, r, M=M, rtol=1.e-7, atol=0., maxiter=_RELEASE_PRODUCT_LIMIT-2)
             if info or not np.isfinite(step).all():
                 return np.inf
             if not np.linalg.norm(product(step) - r) <= 1.e-6 * norm:
@@ -2942,7 +2943,6 @@ def solve_trust_constr(
                 if not corrected:
                     drop, _ = _barrier_rows(last_res, lower, upper, last_live, _BARRIER_EDM_TOL)
                     if drop.any():
-                        before = total_nhev
                         distance = _release_distance(drop, refined)
                         if _BARRIER_EDM_TOL <= distance < np.inf:
                             # Other slack inequalities can still carry enough
@@ -2952,8 +2952,10 @@ def solve_trust_constr(
                             # suffices. Never retry an unconfirmed solve.
                             inequalities = lower[last_live] < upper[last_live]
                             if np.any(inequalities & ~drop & (last_res.v[0] != 0.)):
-                                left = _RELEASE_PRODUCT_LIMIT - (total_nhev - before)
-                                distance = _release_distance(inequalities, refined, left)
+                                # Both equations can involve the same
+                                # long correlation chain. Give each its
+                                # own bounded solve.
+                                distance = _release_distance(inequalities, refined)
                         bad = not distance < _BARRIER_EDM_TOL
                         out["nhev"] = total_nhev
             if bad:

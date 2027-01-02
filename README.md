@@ -594,8 +594,10 @@ multipliers and keeping the other forces, including equalities. The
 estimated decrease must be below `1e-5` using the same 512-product
 distance check as for a wrong sign. Other inactive inequalities can
 still carry small residual forces. If the measured distance is too
-large, Rabbit can use the remaining products to check the distance
-without any inequality forces. Both checks keep the equality forces.
+large and another inequality carries a force, Rabbit can check the
+distance without any inequality forces. Each check can need the same
+long chain of correlated parameters, so each has its own limit of
+512 products (1,024 in total). Both keep the equality forces.
 A failed solve, an infeasible solution or a budget too small to run
 the refinement still fails.
 

@@ -2312,7 +2312,7 @@ def test_correlated_release_distance(monkeypatch, gap, n, edm, ok):
 
 @pytest.mark.parametrize("case,ok", [
     ("near", True), ("far", False), ("first_timeout", False),
-    ("second_timeout", False), ("residual", False), ("budget", False)])
+    ("second_timeout", False), ("residual", False), ("budget", True)])
 def test_mixed_gap_release_distance(monkeypatch, case, ok):
     """A small force on a second slack bound can dominate the distance."""
     import jax.numpy as jnp
@@ -2329,7 +2329,7 @@ def test_mixed_gap_release_distance(monkeypatch, case, ok):
     center = np.sqrt(2.*edm)
 
     # Count actual products, including a long first solve, and check
-    # the second solve can use only the remainder.
+    # the second solve still gets its full iteration budget.
     cg = scipy.sparse.linalg.cg
     limits = []
 
@@ -2358,7 +2358,7 @@ def test_mixed_gap_release_distance(monkeypatch, case, ok):
     assert result["nit"] == 2 and result["hess"] is None
     np.testing.assert_array_equal(result["x"], np.zeros(3))
     np.testing.assert_array_equal(result["multipliers"], [2., .006, .5])
-    assert limits == ([510] if case in ("first_timeout", "budget") else [510, 507])
+    assert limits == ([510] if case == "first_timeout" else [510, 510])
     if not ok:
         assert "Unresolved inequality" in result["message"]
 
@@ -2444,3 +2444,49 @@ def test_warm_release_keeps_opposite_bound(monkeypatch):
     np.testing.assert_array_equal(starts[:2], [[0.], [0.]])
     assert result["x"][0] == pytest.approx(.25, abs=1.e-6)
     assert result["multipliers"][0] == pytest.approx(.15, abs=1.e-6)
+
+
+@pytest.mark.parametrize("edm,ok", [(.99e-5, True), (1.01e-5, False)])
+def test_two_correlated_release_checks(monkeypatch, edm, ok):
+    """Each distance check needs more than half of a single CG budget."""
+    import jax.numpy as jnp
+    import scipy.optimize
+    import scipy.sparse.linalg
+    from rabbit_jax.constraints import BoundsConstraint, solve_trust_constr
+
+    n = 280
+    force = np.sqrt(2.*edm/n)
+
+    def loss(x):
+        # The chain has exact unconstrained decrease n*force**2/2.
+        # The independent last coordinate is already at its minimum.
+        return .5*(jnp.sum((x[1:n]-x[:n-1])**2) + x[n-1]**2 + x[n]**2) + force*x[0]
+
+    _stall_barrier(monkeypatch, [2., .006])
+    minimize, cg = scipy.optimize.minimize, scipy.sparse.linalg.cg
+    work, steps = [], []
+
+    def record(*args, **kwargs):
+        out = minimize(*args, **kwargs)
+        work.append(out.nhev)
+        return out
+
+    def solve(op, rhs, **kwargs):
+        steps.append(0)
+
+        def count(x):
+            steps[-1] += 1
+
+        return cg(op, rhs, callback=count, **kwargs)
+
+    monkeypatch.setattr(scipy.optimize, "minimize", record)
+    monkeypatch.setattr(scipy.sparse.linalg, "cg", solve)
+    # Dropping only the first force leaves a spurious .006**2/2.
+    bound = BoundsConstraint(indices=[0, n], upper=[.01, .001])
+    x = np.zeros(n+1)
+    result = solve_trust_constr(loss, x, [bound], maxiter=4, compute_postfit=False)
+    assert result["success"] == ok
+    assert len(steps) == 2 and all(256 < k < 510 for k in steps)
+    assert result["nhev"] == sum(work) + sum(steps) + 4
+    assert result["nit"] == len(work) == 2
+    np.testing.assert_array_equal(result["x"], x)
