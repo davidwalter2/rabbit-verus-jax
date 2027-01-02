@@ -273,8 +273,11 @@ for up to 1,024 more iterations within the same overall product limit.
 It reserves 44 products for curvature checks and one to measure the
 curvature of the direction it found. Even a partial search can rule
 out the point if moving along that direction would give a quadratic
-decrease of at least `1e-5` in total. The search skips negligible
-residuals and can miss directions outside its budget. It never changes
+decrease of at least `1e-5` in total. The search starts and stops at
+the same absolute residual scale, relative to the full score and
+weighted by the estimated distance. This helps resolve a weak mode
+when another contribution dominates the residual. The search can miss
+directions below that scale or outside its budget. It never changes
 the fitted point or relaxes any acceptance test.
 
 Before accepting a small distance, the matrix-free check searches for

@@ -951,3 +951,32 @@ def test_matrix_free_distance_lower_bound(monkeypatch, outcome):
     assert op.calls == int(outcome in ("partial", "large"))
     assert _residual_distance_ok(op, score, step, residual, 8.e-6, 46, 2.e-5) == (
         outcome in ("partial", "large"))
+
+
+@pytest.mark.parametrize("middle", [0., 2.**-25])
+@pytest.mark.parametrize("weak", [0., 2.**-31])
+def test_matrix_free_hidden_score_in_residual(middle, weak):
+    """An intermediate mode can hide a weak score even on the second solve."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    # Orthonormal columns. The first CG step resolves the common mode.
+    # In its residual, the weak score can be about 1.6% of the norm.
+    basis = .5 * np.array([[1., 1., 1., 1.], [1., 1., -1., -1.],
+                           [1., -1., 1., -1.], [1., -1., -1., 1.]])
+    spectrum = np.array([2.**16, 2.**10, 2.**-40, 1.])
+    modes = 2. * np.array([.5703125, middle, weak, 0.])
+    exact = .5 * np.sum(modes**2 / spectrum)
+    assert (exact > 1.e-5) == bool(weak)
+    score = np.zeros(1025)
+    score[:4] = basis @ modes
+
+    def product(v):
+        result = v.copy()
+        result[:4] = basis @ (spectrum * (basis.T @ v[:4]))
+        return result
+
+    fit = SimpleNamespace(npar=len(score), frozen_mask=np.zeros(len(score), bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product)
+    assert _stationary(fit, None) == (exact < 1.e-5)

@@ -320,15 +320,19 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     if budget <= 0:
         return True
     score = np.linalg.norm(gradient)
-    size = np.linalg.norm(residual) * np.sqrt(edm / threshold)
+    weight = np.sqrt(edm / threshold)
+    size = np.linalg.norm(residual) * weight
     if not np.isfinite(score) or not np.isfinite(size):
         return False
-    if size <= np.finfo(float).eps**(2./3.) * score:
+    floor = np.finfo(float).eps**(2./3.) * score
+    if size <= floor:
         return True
 
-    # Only the direction matters. A coarse solve keeps the cost small
-    # for well-conditioned problems. Check it with an independent HVP.
-    direction, info = cg(operator, residual, maxiter=budget, atol=0., rtol=.02)
+    # Target the same absolute floor that triggered the search. A
+    # relative tolerance on r alone can hide a weak score a second
+    # time behind an intermediate mode. Check the resulting direction
+    # with an independent HVP even if the search hit its budget.
+    direction, info = cg(operator, residual, maxiter=budget, atol=floor/weight, rtol=0.)
     peak = np.max(np.abs(direction))
     if info < 0 or not 0. < peak < np.inf:
         return False
