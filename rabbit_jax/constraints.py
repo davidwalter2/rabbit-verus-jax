@@ -1966,6 +1966,7 @@ class _RefinedCoordinates:
 
 
 _BARRIER_EDM_TOL = 1.e-5
+_RELEASE_PRODUCT_LIMIT = 512
 
 
 def _barrier_rows(result, lower, upper, live, limit):
@@ -2480,7 +2481,7 @@ def solve_trust_constr(
                 break
             warm_info["legs"].append("release-step")
 
-    def _release_distance(drop, pc):
+    def _release_distance(drop, pc, budget=_RELEASE_PRODUCT_LIMIT):
         """Estimate the loss decrease after dropping suspect barrier forces.
 
         Work in the coordinates of the last SciPy solve. Form the
@@ -2495,7 +2496,7 @@ def solve_trust_constr(
         norm = np.linalg.norm(r)
         if not np.any(r):
             return 0.
-        if not 0. < norm < np.inf:
+        if budget < 3 or not 0. < norm < np.inf:
             return np.inf
 
         def product(p):
@@ -2517,8 +2518,8 @@ def solve_trust_constr(
             # It is only a preconditioner. Check the actual equation
             # separately. Long chains of correlated parameters can need
             # hundreds of CG iterations even for a small residual.
-            # Reserve one of 512 products for the probe and one
-            # for the independent residual check.
+            # Reserve one product for the probe and one for the
+            # independent residual check.
             signs = np.sign(r)
             scale = signs * product(signs)
             M = None
@@ -2526,7 +2527,7 @@ def solve_trust_constr(
                 scale[signs == 0.] = 1.
                 M = scipy.sparse.linalg.LinearOperator(
                     (n, n), matvec=lambda p: p / scale, dtype=np.float64)
-            step, info = scipy.sparse.linalg.cg(H, r, M=M, rtol=1.e-7, atol=0., maxiter=510)
+            step, info = scipy.sparse.linalg.cg(H, r, M=M, rtol=1.e-7, atol=0., maxiter=budget-2)
             if info or not np.isfinite(step).all():
                 return np.inf
             if not np.linalg.norm(product(step) - r) <= 1.e-6 * norm:
@@ -2909,7 +2910,19 @@ def solve_trust_constr(
                 if not corrected:
                     drop, _ = _barrier_rows(last_res, lower, upper, last_live, _BARRIER_EDM_TOL)
                     if drop.any():
-                        bad = _release_distance(drop, refined) >= _BARRIER_EDM_TOL
+                        before = total_nhev
+                        distance = _release_distance(drop, refined)
+                        if _BARRIER_EDM_TOL <= distance < np.inf:
+                            # Other slack inequalities can still carry enough
+                            # spurious force to dominate the distance. Check
+                            # the larger space without any inequality forces,
+                            # retaining equalities. A small decrease even there
+                            # suffices. Never retry an unconfirmed solve.
+                            inequalities = lower[last_live] < upper[last_live]
+                            if np.any(inequalities & ~drop & (last_res.v[0] != 0.)):
+                                left = _RELEASE_PRODUCT_LIMIT - (total_nhev - before)
+                                distance = _release_distance(inequalities, refined, left)
+                        bad = not distance < _BARRIER_EDM_TOL
                         out["nhev"] = total_nhev
             if bad:
                 out.update(success=False, status=0, message="Unresolved inequality after constrained minimization.")

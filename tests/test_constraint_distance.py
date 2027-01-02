@@ -2282,3 +2282,74 @@ def test_correlated_release_distance(monkeypatch, gap, n, edm, ok):
     # refinement. A timed-out solve skips the final residual product.
     cost = n + 2 if n < 510 else 511
     assert result["nhev"] == sum(products) + (1 if gap else 2)*cost
+
+
+@pytest.mark.parametrize("case,ok", [
+    ("near", True), ("far", False), ("first_timeout", False),
+    ("second_timeout", False), ("residual", False), ("budget", False)])
+def test_mixed_gap_release_distance(monkeypatch, case, ok):
+    """A small force on a second slack bound can dominate the distance."""
+    import jax.numpy as jnp
+    import scipy.sparse.linalg
+    from rabbit_jax.constraints import BoundsConstraint, solve_trust_constr
+
+    # Only the first gap exceeds 1e-5. The second has gap times
+    # multiplier 6e-6 but the spurious force alone costs 1.8e-5.
+    # The equality force must survive both checks.
+    _stall_barrier(monkeypatch, [2., .006, .5])
+    bounds = BoundsConstraint(indices=[0, 1, 2], lower=[-np.inf, -np.inf, 0.],
+                              upper=[.01, .001, 0.])
+    edm = (1.01 if case == "far" else .99)*1.e-5
+    center = np.sqrt(2.*edm)
+
+    # Count actual products, including a long first solve, and check
+    # the second solve can use only the remainder.
+    cg = scipy.sparse.linalg.cg
+    limits = []
+
+    def solve(operator, rhs, **kw):
+        limits.append(kw["maxiter"])
+        if len(limits) == 1:
+            if case == "first_timeout":
+                return rhs, 1
+            if case == "budget":
+                for _ in range(507):
+                    operator @ rhs
+        elif case == "second_timeout":
+            return rhs, 1
+        x, info = cg(operator, rhs, **kw)
+        if case == "residual" and len(limits) == 2:
+            x *= .99
+        return x, info
+
+    monkeypatch.setattr(scipy.sparse.linalg, "cg", solve)
+
+    def loss(x):
+        return .5*jnp.sum((x + jnp.array([center, 0., -.5]))**2)
+
+    result = solve_trust_constr(loss, np.zeros(3), [bounds], compute_postfit=False, maxiter=4)
+    assert result["success"] == ok
+    assert result["nit"] == 2 and result["hess"] is None
+    np.testing.assert_array_equal(result["x"], np.zeros(3))
+    np.testing.assert_array_equal(result["multipliers"], [2., .006, .5])
+    assert limits == ([510] if case in ("first_timeout", "budget") else [510, 507])
+    if not ok:
+        assert "Unresolved inequality" in result["message"]
+
+
+def test_correlated_release_distance_toeplitz(monkeypatch):
+    """The fit stops at its minimum. One inactive bound has a wrong sign of rounding size."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, -2.e-6)
+    n = 300
+    H = .95**np.abs(np.subtract.outer(np.arange(n), np.arange(n)))
+    start = np.linspace(.5, 1.5, n)
+    mean = start - 1.e-6*np.cos(np.arange(n))
+    res = solve_trust_constr(
+        lambda x: .5*(x-mean)@jnp.asarray(H)@(x-mean), start,
+        [LinearConstraint({"p0": 1.}, upper=start[0]+1.e-8)],
+        parms=["p%d" % i for i in range(n)], compute_postfit=False, maxiter=4)
+    assert res["success"] and res["nit"] == 1
+    np.testing.assert_array_equal(res["x"], start)

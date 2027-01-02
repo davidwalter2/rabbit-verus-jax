@@ -553,8 +553,12 @@ tangent EDM below `1e-5`. Without a postfit Hessian, Rabbit checks any
 remaining gap above `1e-5` in loss units by dropping the corresponding
 multipliers and keeping the other forces, including equalities. The
 estimated decrease must be below `1e-5` using the same 512-product
-distance check as for a wrong sign. An optimizer failure, an infeasible
-solution or a budget too small to run the refinement still fails.
+distance check as for a wrong sign. Other inactive inequalities can
+still carry small residual forces. If the measured distance is too
+large, Rabbit can use the remaining products to check the distance
+without any inequality forces. Both checks keep the equality forces.
+A failed solve, an infeasible solution or a budget too small to run
+the refinement still fails.
 
 By default, the fit and covariance recovery count a bound as reached
 within `1e-5` of its local unconstrained standard deviation. If the
