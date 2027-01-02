@@ -323,11 +323,26 @@ negative curvature independently of the score. It first explores up to
 eight directions after row scaling. If it uses all eight and the budget
 permits, a second search explores up to 32 directions with one common
 scale. This preserves the repeated curvature of independent unit priors
-when a few combinations are strongly measured. Each search verifies a
-candidate negative direction in the original coordinates. Together they
-use up to 44 products within the same overall limit of 1,586. Running
-out of products during a check rejects the point. A saddle can still
-lie outside both sampled spaces. If the iterative solve is inconclusive
+when a few combinations are strongly measured. Together these two
+searches use at most 44 products. When both run to their limits and
+the last product has norm below 1/32 of the largest absolute Ritz
+value in the second search, Rabbit can also look for unequal prior
+scales. It probes each half of the parameters and combines responses
+that nearly cancel on the opposite half. For a diagonal plus low-rank
+Hessian, this can reveal the diagonal part. These estimates only
+choose units for up to 64 additional search directions. This optional
+search requires at most 8,192 floating parameters and room for all
+209 extra products, including up to 72 probes per half and a final
+confirmation.
+
+Every candidate needs a negative projected eigenvalue and an independent
+negative curvature measurement in fit coordinates, both beyond eight
+machine epsilons times the largest absolute projected eigenvalue. A
+negative measurement smaller in magnitude than `1e-8` of that scale
+must also exceed `1e-8` times the sum of the absolute terms in its
+dot product. Running out of products during a check rejects the point.
+The overall limit is still 1,586. These searches can miss a saddle
+outside the sampled directions. If the iterative solve is inconclusive
 and a dense Hessian fits in memory, retry with
 `--minimizerMethod trust-exact` and omit
 `--precondition`. On a GPU, also set `RABBIT_SCIPY_TRUST_EXACT=1` in the

@@ -305,6 +305,59 @@ def _scaled_residual_ok(scale, gradient, residual):
         return np.isfinite(norm) and np.linalg.norm(scale * residual) <= 1.e-6 * norm
 
 
+_PRIOR_PROBES = 72
+
+
+def _prior_scale(product, n, scale):
+    """Estimate diagonal prior units when the measured part has low rank.
+
+    For H = D + U C U.T and probes X supported on one half of the
+    parameters, the other half of H X sees only the update. Combinations
+    nulling that response also remove the update on the probed half
+    when both halves span the measured directions. Use this only as a
+    scaling heuristic for an independently verified curvature search.
+    """
+    rng = np.random.default_rng(2)
+    perm = rng.permutation(n)
+    estimate = np.empty(n)
+    probe = np.zeros(n)
+    for order, k in ((perm, n // 2), (perm[::-1], n - n // 2)):
+        active = order[:k]
+        x = rng.choice((-1., 1.), size=(k, _PRIOR_PROBES))
+        y = np.empty((n, _PRIOR_PROBES))
+        probe.fill(0.)
+        for j in range(_PRIOR_PROBES):
+            probe[active] = scale[active] * x[:, j]
+            y[:, j] = product(probe)[order]
+            # Stop early once at least eight near-null combinations
+            # are available. Work with a small triangular factor.
+            width = j + 1
+            if width % 24:
+                continue
+            cross = y[k:, :width]
+            peak = np.max(np.abs(cross), axis=1)
+            cross = cross / np.where(peak > 0., peak, 1.)[:, None]
+            _, sv, vh = np.linalg.svd(np.linalg.qr(cross, mode="r"), full_matrices=False)
+            if not sv[0]:
+                return None
+            if sv[-8] <= 1.e-10 * sv[0]:
+                break
+        else:
+            return None
+        # Fit the response to the unscaled signs. The measured
+        # coefficient includes the initial multiplier on each probe.
+        weights = vh[-8:].T
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            a, b = x[:, :width] @ weights, y[:k, :width] @ weights
+            denom = np.sum(a*a, axis=1)
+            if not np.all(denom > 0.):
+                return None
+            estimate[active] = np.sum(a*b, axis=1) / denom
+    if not np.isfinite(estimate).all() or not np.all(estimate):
+        return None
+    return np.sqrt(scale) / np.sqrt(np.abs(estimate))
+
+
 def _negative_ritz(product, rng, n, scale, steps):
     """Find a negative Ritz value and confirm it in the fit coordinates."""
     q = rng.normal(size=n)
@@ -330,14 +383,29 @@ def _negative_ritz(product, rng, n, scale, steps):
     eig, vectors = np.linalg.eigh(.5 * small + .5 * small.T)
     if not np.isfinite(eig).all():
         raise np.linalg.LinAlgError("Non-finite projected spectrum")
-    cutoff = _FLAT_RTOL * np.max(np.abs(eig))
+    peak = np.max(np.abs(eig))
+    # A small final product after a large one suggests a few measured
+    # directions over a much weaker background. Only a heuristic for
+    # deciding whether to spend more products on a new scaling.
+    weak_tail = np.linalg.norm(images[i]) < peak / steps
+    # A measured direction can exceed a prior curvature by many
+    # orders of magnitude. Screen above a roundoff floor, then check
+    # cancellation in the individual terms of the true Rayleigh sum.
+    cutoff = 8. * np.finfo(float).eps * peak
     if eig[0] >= -cutoff:
-        return False, len(rows)
+        return False, len(rows), weak_tail
     direction = scale * (vectors[:, 0] @ rows)
-    curvature = direction @ product(direction)
+    image = product(direction)
+    curvature = direction @ image
     if not np.isfinite(curvature):
         raise np.linalg.LinAlgError("Non-finite curvature")
-    return curvature < -cutoff, len(rows)
+    # Keep all previous rejections. For smaller modes require a
+    # negative sum large relative to its absolute terms, too.
+    magnitude = np.abs(direction) @ np.abs(image)
+    if not np.isfinite(magnitude):
+        raise np.linalg.LinAlgError("Non-finite curvature scale")
+    tolerance = max(cutoff, _FLAT_RTOL * min(peak, magnitude))
+    return curvature < -tolerance, len(rows), weak_tail
 
 
 def _negative_curvature(product, n, scale, remaining):
@@ -346,8 +414,8 @@ def _negative_curvature(product, n, scale, remaining):
     Row scaling resolves weak individual coordinates but can spread a
     repeated eigenvalue from unit priors over the whole spectrum. In
     that case a second Krylov search in the original coordinates can
-    separate the few measured modes. Neither search certifies the full
-    Hessian is positive semidefinite.
+    separate the few measured modes. Unequal parameter units can also
+    hide that structure. None of the searches certifies definiteness.
     """
     rng = np.random.default_rng(1)
     if scale is None:
@@ -356,7 +424,7 @@ def _negative_curvature(product, n, scale, remaining):
         a, b = (product(rng.choice((-1., 1.), size=n)) for _ in range(2))
         norms = np.maximum(np.abs(a), np.abs(b))
         scale = 1. / np.sqrt(np.where(norms > 0., norms, 1.))
-    negative, used = _negative_ritz(product, rng, n, scale, 8)
+    negative, used, _ = _negative_ritz(product, rng, n, scale, 8)
     # Keep the original screen near the work limit. Its two scaling
     # probes, eight directions and confirmation cost at most 11 HVPs.
     # An early invariant subspace already captured the sampled spectrum.
@@ -364,7 +432,17 @@ def _negative_curvature(product, n, scale, remaining):
         return negative
     # One common factor preserves eigenvalue multiplicities and keeps
     # the product scales bounded even for very large curvatures.
-    return _negative_ritz(product, rng, n, scale.min(), 32)[0]
+    negative, used, weak = _negative_ritz(product, rng, n, scale.min(), 32)
+    # The prior search is optional. Only start it with room for both
+    # half-probes and the full independent confirmation. Cap storage
+    # for the response matrix at 4.5 MiB and the Ritz basis at 4 MiB.
+    required = 44 + 2 * _PRIOR_PROBES + 64 + 1
+    if negative or used < 32 or not weak or remaining < required or n > 8192:
+        return negative
+    units = _prior_scale(product, n, scale)
+    if units is None:
+        return False
+    return _negative_ritz(product, rng, n, units, 64)[0]
 
 
 def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, threshold):

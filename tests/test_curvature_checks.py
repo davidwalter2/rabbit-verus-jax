@@ -810,7 +810,7 @@ def test_ritz_direction_is_rechecked_in_fit_coordinates(confirm):
             return v
         return -v / scale**2
 
-    negative, used = _negative_ritz(product, np.random.default_rng(1), 2, scale, 8)
+    negative, used, _ = _negative_ritz(product, np.random.default_rng(1), 2, scale, 8)
     assert negative == confirm and used == 1
     assert len(probes) == 2
     assert np.linalg.norm(probes[-1] / scale) == pytest.approx(1.)
@@ -1509,3 +1509,114 @@ def test_residual_cycle_counts_every_product(monkeypatch):
     monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
     with pytest.raises(np.linalg.LinAlgError, match="product limit"):
         _residual_distance_ok(op, residual, step, residual, 8.e-6, 127, 1.e-5)
+
+
+@pytest.mark.parametrize("rank,spread", [(3, 0), (10, 4), (60, 0), (60, 4)])
+@pytest.mark.parametrize("exceptional", [-1.e-5, 0., 1.])
+def test_saddle_in_different_prior_units(rank, spread, exceptional):
+    """A diagonal change of coordinates leaves the inertia unchanged."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    rng = np.random.default_rng(17)
+    q = np.linalg.qr(rng.normal(size=(n-1, rank+1)), mode="reduced")[0]
+    d = 10.**rng.uniform(-spread, spread, n-1)
+    update = np.r_[np.geomspace(10., 1.e8, rank), exceptional - 1.]
+    score = np.zeros(n)
+    score[-1] = .001
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        z = d*v[:-1]
+        out = v.copy()
+        out[:-1] = d*(z + q @ (update * (q.T @ z)))
+        return out
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product)
+    assert _stationary(fit, None) == (exceptional >= 0.)
+    assert calls <= 2 + 253
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_weak_ritz_recheck(cancel):
+    """Resolve a small negative mode only if its independent sum is reliable."""
+    from rabbit_jax.saturated_projection import _negative_ritz
+
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        # Eigenvalues 1 and -1e-10. In the third product a spurious
+        # large orthogonal term leaves almost complete cancellation.
+        y = v - .5*(1.+1.e-10)*v.sum()
+        if cancel and calls == 3:
+            y += np.array([v[1], -v[0]])
+        return y
+
+    found, used, _ = _negative_ritz(product, np.random.default_rng(7), 2, 1., 2)
+    assert calls == 3 and used == 2
+    assert found == (not cancel)
+
+
+@pytest.mark.parametrize("n,left,weak,used,extra", [
+    (1025, 252, True, 32, False), (8192, 253, True, 32, True),
+    (8193, 253, True, 32, False), (1025, 253, False, 32, False),
+    (1025, 253, True, 31, False),
+])
+def test_prior_search_limits(monkeypatch, n, left, weak, used, extra):
+    from rabbit_jax import saturated_projection as sp
+
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        return v
+
+    def search(f, rng, size, scale, steps):
+        for _ in range(steps+1):
+            f(np.ones(size))
+        return steps == 64, used if steps == 32 else steps, weak
+
+    def probe(f, size, scale):
+        for _ in range(2*72):
+            f(scale)
+        return np.ones(size)
+
+    monkeypatch.setattr(sp, "_negative_ritz", search)
+    monkeypatch.setattr(sp, "_prior_scale", probe)
+    assert sp._negative_curvature(product, n, None, left) == extra
+    assert calls == (253 if extra else 44)
+    assert calls <= left
+
+
+@pytest.mark.parametrize("rank,calls", [(0, 24), (5, 48), (30, 96), (60, 144), (100, 72)])
+def test_cross_block_prior_scale(rank, calls):
+    from rabbit_jax.saturated_projection import _prior_scale
+
+    n = 1025
+    rng = np.random.default_rng(9)
+    u = rng.normal(size=(n, rank))/np.sqrt(n)
+    d = 10.**rng.uniform(-2., 2., n)
+    samples = 0
+
+    def product(v):
+        nonlocal samples
+        samples += 1
+        z = d*v
+        return d*(z + u @ (u.T @ z))
+
+    initial = np.ones(n)
+    scale = _prior_scale(product, n, initial)
+    assert samples == calls
+    np.testing.assert_array_equal(initial, np.ones(n))
+    if rank in (0, 100):
+        assert scale is None
+    else:
+        np.testing.assert_allclose(scale*d, 1., rtol=1.e-9)
