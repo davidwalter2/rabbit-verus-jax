@@ -850,6 +850,14 @@ def validate_minimizer_method(method: str, has_constraints: bool) -> None:
         )
 
 
+def _constraint_term_sizes(jac, point):
+    """Row scale before cancellation, including the frozen coordinates."""
+    sizes = np.abs(jac) @ np.abs(point)
+    if not np.isfinite(sizes).all():
+        raise ValueError("Non-finite constraint evaluation scale")
+    return sizes
+
+
 def _fixed_constraint_rows(constraint, floating):
     """Find constant rows from their physical parameter dependencies."""
     if not np.any(floating):
@@ -877,11 +885,14 @@ def build_nonlinear_constraints(
     hessp_to_internal: Callable[[np.ndarray, Callable], np.ndarray] | None = None,
     hold_feasible: bool = True,
     fixed_rows: np.ndarray | None = None,
+    fixed_scale: np.ndarray | None = None,
 ) -> tuple[list[scipy.optimize.NonlinearConstraint], dict[str, Any]]:
     """Build the SciPy constraints for ``lower <= c(x) <= upper``.
 
     Only rows known to be constant in all optimizer coordinates can be
     dropped. Pass their boolean mask as ``fixed_rows`` when available.
+    ``fixed_scale`` gives the size of the terms in those rows before
+    cancellation, expressed in the same units as the bounds.
     """
     if to_physical is None:
 
@@ -918,7 +929,12 @@ def build_nonlinear_constraints(
         # An unrelated, distant endpoint cannot set the tolerance of a
         # violated bound. Compare in the units of the nearer endpoint.
         nearest = np.clip(c_all, lb_all, ub_all)
-        tol = 1.e-12 * np.maximum(np.abs(c_all), np.abs(nearest))
+        size = np.maximum(np.abs(c_all), np.abs(nearest))
+        if fixed_scale is not None:
+            if fixed_scale.shape != size.shape or not np.all(np.isfinite(fixed_scale) & (fixed_scale >= 0.)):
+                raise ValueError("Invalid fixed constraint scales")
+            size = np.maximum(size, fixed_scale)
+        tol = 1.e-12 * size
         dead_bad = int(np.sum((~live) & (np.abs(c_all - nearest) > tol)))
         if dead_bad:
             raise ValueError(
@@ -1999,7 +2015,9 @@ def solve_trust_constr(
 
     if has_constraints and comp is not None:
         c_val_jit = jax.jit(constr_values_raw)
-        c_jac_jit = jax.jit(jax.jacrev(constr_values_raw))
+        # Preserve frozen derivatives until we have estimated the
+        # evaluation scale. Never pass those columns to the solver.
+        c_jac_jit = jax.jit(jax.jacrev(lambda x: comp.values(phys_map(x))))
 
         @jax.jit
         def c_hvp_jit(
@@ -2010,11 +2028,12 @@ def solve_trust_constr(
             _, hv = jax.jvp(g_wc, (x_raw,), (p_eff,))
             return jnp.where(fmask_jax, hv, 0.0)
 
-        def eval_c_val_jac(x_np: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        def eval_c_val_jac(x_np: np.ndarray, *, mask=True) -> tuple[np.ndarray, np.ndarray]:
             xj = jnp.asarray(x_np, dtype=jnp.float64)
             cv = np.asarray(c_val_jit(xj), dtype=np.float64).reshape(-1)
             cj = np.array(c_jac_jit(xj), dtype=np.float64, copy=True).reshape(len(cv), n)
-            cj[:, ~fmask] = 0.0
+            if mask:
+                cj[:, ~fmask] = 0.0
             return cv, cj
 
         def eval_c_hvp(
@@ -2058,12 +2077,16 @@ def solve_trust_constr(
     # caller's units. Changing the scale during a leg would give the
     # solver a Jacobian inconsistent with its constraint values.
     if has_constraints:
-        initial_values, initial_jac = eval_c_val_jac(x_init)
+        initial_values, initial_jac = eval_c_val_jac(x_init, mask=False)
+        flat = ~np.any(initial_jac[:, fmask] != 0., axis=1)
+        term_sizes = np.zeros_like(initial_values)
+        if flat.any():
+            term_sizes[flat] = _constraint_term_sizes(initial_jac[flat], x_init)
+        initial_jac[:, ~fmask] = 0.
         if not np.isfinite(initial_values).all():
             raise ValueError("Non-finite initial constraint values")
         units = _constraint_units(initial_jac)
         fixed_rows = None
-        flat = ~np.any(initial_jac != 0., axis=1)
         if flat.any():
             # Use the value and the nearest finite nonzero endpoint for
             # initially flat rows. This also keeps the feasibility test
@@ -2071,6 +2094,9 @@ def solve_trust_constr(
             ends = np.abs(np.stack((comp.lower, comp.upper)))
             end = np.min(np.where(ends > 0., ends, np.inf), axis=0)
             sizes = np.maximum(np.abs(initial_values), np.where(np.isfinite(end), end, 0.))
+            # A small residual from e.g. p + q - r = 0 must not be
+            # rescaled into a unit violation in a mixed constraint.
+            sizes = np.maximum(sizes, term_sizes)
             units[flat] = _constraint_units(sizes[flat, None])
             if to_physical is None or coordinatewise or not fmask.any():
                 fixed_rows = _fixed_constraint_rows(comp, fmask)
@@ -2154,6 +2180,7 @@ def solve_trust_constr(
                 comp.labels,
                 hold_feasible=(tc_start == "cold"),
                 fixed_rows=fixed_rows,
+                fixed_scale=term_sizes / units if fixed_rows is not None else None,
             )
             last_live = c_info.get("live")
 

@@ -395,8 +395,13 @@ def _external_rates_jvp(primals, tangents):
 
 The constrained solver rescales each row by a fixed power of two from
 its initial derivatives in floating parameters. For rows with zero
-initial derivative it uses the value and the nearest nonzero bound to
-set the scale. A row such as `x² ≤ 1` stays in the fit at `x = 0`.
+initial derivative it considers the value, the nearest nonzero bound
+and the size of individual terms before cancellation. Feasibility
+checks at frozen and saved points include a roundoff allowance of
+`1e-12` times the sum of `|xᵢ ∂c/∂xᵢ|`, including frozen coordinates.
+This allows a relation such as `0.1 + 0.2 − 0.3 = 0` without giving
+a small constraint an absolute tolerance in unrelated units.
+A row such as `x² ≤ 1` stays in the fit at `x = 0`.
 Only rows known to be constant in the free parameters can be dropped,
 after a feasibility check. The solver uses a small initial
 barrier on cold starts so a binding inequality can reach its boundary.

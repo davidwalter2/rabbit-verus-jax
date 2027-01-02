@@ -1034,3 +1034,82 @@ def test_dependent_pivots_ignore_discarded_singular_direction(weak, strong):
         active, mu, _ = active_faces(score, z, rows[idx], z, z, np.arange(4), 0.)
         np.testing.assert_array_equal(active, np.arange(4))
         np.testing.assert_allclose(mu, expected[idx], rtol=1.e-11, atol=0.)
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("kind", ["linear", "mixed", "nonlinear"])
+def test_frozen_equality_cancellation(tmp_path, monkeypatch, power, kind):
+    """Reload, then refit a fitted value represented in binary64."""
+    from rabbit_jax.constraints import NonlinearConstraint
+
+    unit = 2.**power
+    names = ["p", "q", "r", "t"]
+    writer = TensorWriter()
+    writer.add_channel([SimpleAxis(name="bin", size=4)])
+    writer.add_data(np.array([10., 20., 30., 100.]), "ch0")
+    for name, rate in zip(names, 100.*np.eye(4)):
+        writer.add_process(rate, name, signal=True)
+    card = str(writer.write(tmp_path))
+
+    class Equality:
+        @staticmethod
+        def parse_args(indata):
+            if kind == "nonlinear":
+                return NonlinearConstraint(lambda v: unit*(v[0]+v[1]-v[2]), names=names[:3],
+                                           lower=0., upper=0., indata=indata)
+            if kind == "mixed":
+                return LinearConstraint([[unit, unit, -unit, 0.], [0., 0., 0., 1.]], names=names,
+                                        lower=[0., .5], upper=[0., 2.], indata=indata)
+            return LinearConstraint(dict(p=unit, q=unit, r=-unit), lower=0., upper=0., indata=indata)
+
+    monkeypatch.setitem(helpers.BASELINE_CONSTRAINTS, "Equality", Equality)
+    cli = _load_rabbit_fit_module()
+    args = [card, "-t", "0", "--unblind", ".*", "--allowNegativeParam", "--noBinByBinStat",
+            "--covMode", "observed", "--minimizerMethod", "trust-constr", "--constraints", "Equality",
+            "--freezeParameters", "p", "q", "r"]
+    for invalid in (False, True):
+        suffix = "invalid" if invalid else "valid"
+        source = tmp_path / (suffix + ".h5")
+        with h5py.File(source, "w") as h:
+            h["parms"] = np.asarray(names, dtype="S")
+            h["x"] = [.1, .2, .3 + 1.e-8*invalid, 1.]
+            h.attrs["reason"] = "converged"
+            h["frozen_mask"] = [True, True, True, False]
+        for how in ("reload", "refit"):
+            dest = tmp_path / (suffix + how)
+            argv = [*args, "--externalPostfit", str(source), "-o", str(dest)]
+            if how == "reload":
+                argv += ["--noFit"]
+            if invalid:
+                with pytest.raises(ValueError, match="violates.*hard constraint|VIOLATED"):
+                    cli.main(argv)
+                continue
+            assert cli.main(argv) == 0
+            with h5py.File(dest / "fitresults.hdf5") as h:
+                result = io_tools.get_fitresult(h)
+                assert result["status"] == 0 and result["covstatus"] == 3
+                np.testing.assert_allclose(result["parms"].get().values(), [.1, .2, .3, 1.], atol=1.e-8)
+                np.testing.assert_allclose(result["cov"].get().values(), np.diag([0., 0., 0., .01]), atol=1.e-9)
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+def test_frozen_equality_before_and_after_scaling(power):
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    unit = 2.**power
+    opts = dict(floating_mask=[False, False, False, True], parms=["p", "q", "r", "t"])
+    loss = lambda v: .5*(v[3]-.75)**2
+    fixed = LinearConstraint(dict(p=unit, q=unit, r=-unit), upper=0., lower=0.)
+    # No list of parameter dependencies. Keep both rows live.
+    mixed = NonlinearConstraint(lambda v: (unit*(v[0]+v[1]-v[2]), v[3]),
+                                lower=[0., .25], upper=[0., 2.])
+    assert 0. < .1 + .2 - .3 < 1.e-16
+    for constraint in (fixed, mixed):
+        out = solve_trust_constr(loss, [.1, .2, .3, .5], [constraint], **opts)
+        assert out["success"]
+        assert out["x"][3] == pytest.approx(.75, abs=1.e-6)
+    # Neither a distant upper endpoint nor a large unrelated parameter
+    # sets the tolerance for a lower bound at zero.
+    bound = LinearConstraint({"p": unit}, lower=0., upper=1.e30)
+    with pytest.raises(ValueError, match="VIOLATED"):
+        solve_trust_constr(loss, [-1.e-17, 1.e15, 1.e15, 1.], [bound], **opts)
