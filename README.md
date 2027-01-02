@@ -586,8 +586,9 @@ the full gradient norm below `1e-6`. A second free step must solve
 the Newton equation to relative precision `1e-6`, keep or reduce the loss
 and have both squared distance estimates at least `1e-16`.
 The fit checks both steps and the total displacement before
-recording either. After each free step with a small gradient, Rabbit
-also checks the free Newton equation at the endpoint to relative
+recording either. After each step with a small residual, Rabbit
+also checks the Newton equation along the binding face, or in all
+floating directions for an interior endpoint, to relative
 precision `1e-6` and requires a remaining decrease below `1e-5`.
 Even when the gradient is small, the first step may need a second
 one if both distance estimates indicate a larger remaining decrease.
@@ -597,10 +598,16 @@ parameter, including in the interior. The solver can keep the first
 step if the Newton equation in the remaining directions passes an
 independent residual check at `1e-6` relative precision and the
 remaining distance is below `1e-8` standard deviations.
-The three possible solves (free prediction followed by two tangent
-solves, or two free steps followed by an endpoint check) can each use
-up to 64 Hessian-vector products. Including the shift and the loss
-checks, each correction attempt uses at most 196 products. A failed
+If projection nearly cancels a score, Rabbit subtracts a multiple of
+the original constraint row and projects again. This preserves small
+forces along the face even when the normal force is much larger.
+A second tangent step can retain the first step's rounding error at
+the bound, subject to the same slope cap and multiplier check.
+Each linear solve can use up to 64 Hessian-vector products. An interior
+correction gets at most three solves. A binding correction can use four
+for the free prediction, two tangent steps and the endpoint check.
+Including the shift and independent checks, each correction attempt
+uses at most 261 products. A failed
 warm attempt still allows refinement after the full release leg.
 The fit checks the
 step size, feasibility, loss, multiplier sign and gradient at each trial point.

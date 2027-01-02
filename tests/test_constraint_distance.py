@@ -2497,3 +2497,123 @@ def test_two_correlated_release_checks(monkeypatch, edm, ok):
     assert result["nhev"] == sum(work) + sum(steps) + 4
     assert result["nit"] == len(work) == 2
     np.testing.assert_array_equal(result["x"], x)
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+@pytest.mark.parametrize("budget,slope", [(3, 0.), (4, 0.), (4, .012), (4, 1.e-9)])
+def test_wide_tangent_at_bound(monkeypatch, side, budget, slope):
+    """The score along a binding face can be tiny while its loss gap is large."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, side)
+    bounds = {"upper": 0.} if side > 0. else {"lower": 0.}
+    scale = 2.**20
+
+    def loss(x):
+        t = x[1] / scale
+        gap = .5*(t+.0625)**2 - jnp.minimum(t+.125, 0.)**3/3.
+        return .5*(x[0] - side)**2 + gap + jnp.where(t > -.1, slope*(t+.0625), 0.)
+
+    start = [-side*.125, -.375*scale, 3.]
+    points = []
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"rate": 1.}, **bounds)],
+        parms=["rate", "wide", "fixed"], floating_mask=[True, True, False],
+        on_iterate=points.append, compute_postfit=False, maxiter=budget)
+    assert result["nit"] == len(points) == len(result["loss_history"])
+    if budget == 3 or slope > .01:
+        assert not result["success"] and result["nit"] == 2
+        np.testing.assert_array_equal(points, [start, start])
+        np.testing.assert_array_equal(result["x"], start)
+    else:
+        assert result["success"] and result["nit"] == 4
+        np.testing.assert_allclose(points[-2:], [[0., -.125*scale, 3.], [0., -.0625*scale, 3.]])
+        np.testing.assert_array_equal(points[-1], result["x"])
+        assert result["multipliers"][0] == pytest.approx(side)
+        assert result["hess"] is None and "postfit" not in result
+
+
+@pytest.mark.parametrize("failure", ["timeout", "residual"])
+def test_verify_tangent_endpoint(monkeypatch, failure):
+    """A bad fourth solve must not turn a small score into an accepted endpoint."""
+    import jax.numpy as jnp
+    import scipy.sparse.linalg as la
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, 1.)
+    cg, calls = la.cg, 0
+
+    def inaccurate(op, rhs, **kwargs):
+        nonlocal calls
+        result = cg(op, rhs, **kwargs)
+        if kwargs.get("rtol") == 1.e-9:
+            calls += 1
+            if calls == 4:
+                step, status = result
+                assert not status and np.any(step)
+                return (step, 1) if failure == "timeout" else (.5 * step, 0)
+        return result
+
+    monkeypatch.setattr(la, "cg", inaccurate)
+    scale = 2.**20
+
+    def loss(x):
+        t = x[1] / scale
+        gap = .5*(t+.0625)**2 - jnp.minimum(t+.125, 0.)**3/3.
+        return .5*(x[0]-1.)**2 + gap + jnp.where(t > -.1, 1.e-9*(t+.0625), 0.)
+
+    start = [-.125, -.375*scale]
+    points = []
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"r": 1.}, upper=0.)], parms=["r", "p"],
+        maxiter=4, compute_postfit=False, on_iterate=points.append)
+    assert calls == 4
+    assert not result["success"] and result["nit"] == len(result["loss_history"]) == 2
+    np.testing.assert_array_equal(result["x"], start)
+    np.testing.assert_array_equal(points, [start, start])
+
+
+@pytest.mark.parametrize("n", [2, 3, 8])
+@pytest.mark.parametrize("signs", [False, True])
+def test_tangent_of_common_force(monkeypatch, n, signs):
+    """An exact force along a sum of rates leaves no distance along the face."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    row = (-1.)**np.arange(n) if signs else np.ones(n)
+    names = [f"x{i}" for i in range(n)]
+    bound = LinearConstraint(dict(zip(names, row)), upper=0.)
+    _stall_barrier(monkeypatch, .25)
+    result = solve_trust_constr(
+        lambda x: .5*jnp.sum((x-.25*row)**2),
+        -.03*row, [bound], parms=names, compute_postfit=False, maxiter=4)
+    assert result["success"] and result["nit"] == 3
+    np.testing.assert_allclose(result["x"], np.zeros(n), atol=1.e-15)
+    assert result["multipliers"][0] == pytest.approx(.25)
+
+
+@pytest.mark.parametrize("budget", [3, 4])
+def test_tangent_below_normal_roundoff(monkeypatch, budget):
+    """A small score on a wide rate still matters beside a much larger normal force."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, .25)
+    scale = 2.**52
+
+    def loss(x):
+        t = x[2] / scale
+        return (.5*jnp.sum((x[:2]-.25)**2) + .5*(t+.0625)**2
+                - jnp.minimum(t+.125, 0.)**3/3.)
+
+    start = [-.03, -.03, -.375*scale]
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"a": 1., "b": 1.}, upper=0.)],
+        parms=["a", "b", "w"], maxiter=budget, compute_postfit=False)
+    if budget == 3:
+        assert not result["success"] and result["nit"] == 2
+        np.testing.assert_array_equal(result["x"], start)
+    else:
+        assert result["success"] and result["nit"] == 4
+        np.testing.assert_allclose(result["x"] / [1., 1., scale], [0., 0., -.0625], atol=1.e-14)

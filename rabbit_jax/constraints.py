@@ -2566,26 +2566,37 @@ def solve_trust_constr(
         # not determine which side of the face the minimum lies on.
         zero = np.zeros_like(g)
         normal = zero
+        pivot = None
 
         def tangent(v):
             # Reproject to suppress leakage from a large normal force.
             y = v - normal*(normal @ v)
             return y - normal*(normal @ y)
 
-        def direction(at, grad, shift, image):
+        def tangent_score(v):
+            score = tangent(v)
+            if pivot is not None and np.max(np.abs(score)) <= 8.*np.finfo(float).eps*np.max(np.abs(v)):
+                # Even two projections can leave a purely normal remainder
+                # for a sum of rates. Remove the common force in row units
+                # before projecting, without dropping a small tangent score.
+                force = np.array([v[pivot]/row[pivot]])
+                return tangent(_normal_residual(v, row[:, None], force))
+            return score
+
+        def direction(at, grad, shift, image, *, endpoint=False):
             def matvec(v):
                 product = tangent(hvp(at, tangent(v)))
                 if not 0. < v @ product < np.inf:
                     raise np.linalg.LinAlgError("Invalid tangent curvature")
                 return product
 
-            # The free prediction and the two tangent solves each
-            # get their own 64 products. A difficult prediction must
-            # not use up the budget for the final tangent step.
+            # Each solve gets its own 64 products. A difficult prediction
+            # must not use up the budget for the final endpoint check.
             H = scipy.sparse.linalg.LinearOperator((n, n), matvec=matvec, dtype=np.float64)
             try:
                 z, failed = scipy.sparse.linalg.cg(
-                    H, -tangent(grad + image), rtol=1.e-9, atol=0., maxiter=min(2*n, 64))
+                    H, -tangent_score(grad + image), rtol=1.e-9, atol=0.,
+                    maxiter=64 if endpoint else min(2*n, 64))
             except np.linalg.LinAlgError:
                 return None
             step = shift + tangent(z)
@@ -2610,6 +2621,7 @@ def solve_trust_constr(
             return False
         if bind:
             normal = row / size
+            pivot = np.argmax(np.abs(row))
             with np.errstate(over="ignore", invalid="ignore"):
                 offset = normal * ((end - c[i]) / size)
             if not np.isfinite(offset).all():
@@ -2630,7 +2642,7 @@ def solve_trust_constr(
             predicted = -grad @ direction - .5*curvature
             return _BARRIER_EDM_TOL if max(.5*curvature, predicted) < _BARRIER_EDM_TOL else -.5*predicted
 
-        def trial(at, loss, grad, step, image=None):
+        def trial(at, loss, grad, step, image=None, *, previous_slack=0.):
             nonlocal total_nfev, total_njev
             limit = allowed_change(at, grad, step, image)
             if limit is None:
@@ -2651,7 +2663,10 @@ def solve_trust_constr(
                     update = (8.*np.finfo(float).eps*np.abs(row)) @ np.abs(at)
                     if not np.isfinite(update):
                         return None
-                    tol = max(tol, min(update, 1.e-8*np.max(np.abs(row))))
+                    # A tangent step can carry the first step's rounding
+                    # at the origin. Allow no increase from that source
+                    # and retain the exit check's slope cap.
+                    tol = max(tol, min(max(update, previous_slack), 1.e-8*np.max(np.abs(row))))
                 if not (np.isfinite(tol) and slack <= tol and np.array_equal(jac[i], row)):
                     return None
             elif release:
@@ -2674,39 +2689,41 @@ def solve_trust_constr(
             residual = np.linalg.norm(score + v*row)
             if not np.isfinite(residual):
                 return None
-            return new, val, score, v, residual
+            return new, val, score, v, slack if bind else 0., residual
 
         first = trial(x_curr, value, g, step)
         if first is None:
             return False
         steps = [first]
-        large_score = first[-1] >= 1.e-6
-        # The free step can stop well short of the minimum even with
-        # a small gradient in the original (wide) parameter units.
-        if large_score or (not bind and np.any(first[2])):
-            if large_score and total_nit + 2 > maxiter:
-                return False
-            step = direction(first[0], first[2], zero, zero)
+        def remaining(at, grad):
+            # The score left along a face can be small because of the
+            # parameter units. Estimate the distance in that same space.
+            score = tangent_score(grad)
+            step = direction(at, grad, zero, zero, endpoint=bind)
             if step is None:
-                return False
-            # A very narrow parameter can have a large residual even
-            # when a Newton step is below numerical resolution. Verify
-            # the projected equation and the remaining distance.
-            score = tangent(first[2])
-            image = hvp(first[0], step)
+                return None
+            image = hvp(at, step)
             cost, gain = step @ image, -score @ step
             confirmed = np.linalg.norm(tangent(image) + score) <= 1.e-6*np.linalg.norm(score)
+            return step, image, cost, gain, confirmed
+
+        large_score = first[-1] >= 1.e-6
+        if large_score or np.any(tangent_score(first[2])):
+            if large_score and total_nit + 2 > maxiter:
+                return False
+            check = remaining(first[0], first[2])
+            if check is None:
+                return False
+            step, image, cost, gain, confirmed = check
+            # A narrow direction with a large score only qualifies
+            # for the much smaller numerical-resolution exception.
             limit = 1.e-16 if large_score else 2.*_BARRIER_EDM_TOL
             if not (0. < cost < limit and 0. < gain < limit and confirmed):
                 if total_nit + 2 > maxiter:
                     return False
-                # If the two estimates straddle the threshold or the
-                # free Newton equation failed, roll back.
-                if not bind and not (confirmed and cost >= limit and gain >= limit):
+                if (not bind or not large_score) and not (confirmed and cost >= limit and gain >= limit):
                     return False
-                # In the interior the normal is zero, so this is a
-                # free step and the final check uses the full gradient.
-                second = trial(*first[:3], step, image)
+                second = trial(*first[:3], step, image, previous_slack=first[4])
                 if second is None or second[-1] >= 1.e-6 or (not bind and second[1] > first[1]):
                     return False
                 combined = allowed_change(x_curr, g, second[0] - x_curr)
@@ -2714,20 +2731,15 @@ def solve_trust_constr(
                     return False
                 steps.append(second)
 
-        if not bind and len(steps) == 2:
-            # Confirm the second free step at its own endpoint too.
-            at, _, score, _, norm = steps[-1]
-            if norm < 1.e-6 and np.any(score):
-                step = direction(at, score, zero, zero)
-                if step is None:
-                    return False
-                image = hvp(at, step)
-                if not (0. < step @ image < 2.*_BARRIER_EDM_TOL
-                        and 0. < -score @ step < 2.*_BARRIER_EDM_TOL
-                        and np.linalg.norm(image + score) <= 1.e-6*norm):
-                    return False
+        if len(steps) == 2 and np.any(tangent_score(steps[-1][2])):
+            check = remaining(steps[-1][0], steps[-1][2])
+            if check is None:
+                return False
+            _, _, cost, gain, confirmed = check
+            if not (0. < cost < 2.*_BARRIER_EDM_TOL and 0. < gain < 2.*_BARRIER_EDM_TOL and confirmed):
+                return False
 
-        for new, val, _, v, _ in steps:
+        for new, val, _, v, _, _ in steps:
             x_curr = new
             total_nit += 1
             loss_history.append(val)
