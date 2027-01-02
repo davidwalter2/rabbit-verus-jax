@@ -2724,6 +2724,10 @@ def solve_trust_constr(
                     update = (8.*np.finfo(float).eps*np.abs(row)) @ np.abs(at)
                     if not np.isfinite(update):
                         return None
+                    # The endpoint and the constraint value can share
+                    # a fixed offset absent from the floating row. Their
+                    # difference can lose a few ulps at that scale.
+                    update = max(update, 8.*np.finfo(float).eps*abs(end))
                     # Add only this update's rounding to the previous
                     # slack. Cap each term before adding to avoid overflow.
                     cap = 1.e-8*np.max(np.abs(row))

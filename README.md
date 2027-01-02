@@ -612,7 +612,10 @@ At a binding bound, the row must keep its derivative. The slack limit
 is `1e-12` times the sum of the absolute linear terms in floating
 coordinates at the trial point. Near zero, the solver also allows
 for cancellation in the step. It uses the larger of that limit and
-eight machine epsilons times the same sum at the start of the step.
+eight machine epsilons times the larger of that sum at the start
+of the step and the absolute value of the selected endpoint. This
+accounts for roundoff when a fixed offset remains in both the bound
+and the constraint value after the floating terms cancel.
 The extra allowance is capped at `1e-8` times the largest absolute
 floating derivative. The multiplier times slack cannot exceed
 `1e-8` in magnitude.

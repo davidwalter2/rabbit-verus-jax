@@ -3123,3 +3123,45 @@ def test_binding_contrast_with_third_parameter(monkeypatch, budget):
     else:
         assert result["nit"] == 4
         np.testing.assert_allclose(result["x"], [0., 0., -8192.], atol=1.e-12, rtol=1.e-12)
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_binding_near_fixed_offset(monkeypatch, power, side):
+    """An exact linear bound through zero can have a nonzero endpoint."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    unit = 2.**power
+    anchor = side*1024.
+    # The sum rounds up in magnitude. Subtracting this rounded sum
+    # in the Newton step lands one representable value past the bound.
+    start = side*(.125 + 5.*2.**-45)
+    bounds = {"lower" if side > 0. else "upper": unit*anchor}
+    bound = LinearConstraint({"x": unit, "fixed": unit}, **bounds)
+    _stall_barrier(monkeypatch, -side*.4)
+    result = solve_trust_constr(
+        lambda x: .5*(x[0] + side*.4)**2, [start, anchor], [bound],
+        parms=["x", "fixed"], floating_mask=np.array([0]),
+        compute_postfit=False, maxiter=4)
+    assert result["success"] and result["nit"] == 3
+    assert result["x"][1] == anchor
+    assert abs(result["x"][0]) <= np.spacing(1024.)
+    assert result["multipliers"][0]*unit == pytest.approx(-side*.4)
+
+
+@pytest.mark.parametrize("end,gap", [(1024., 3.e-12), (2.**26, 2.**-26)])
+def test_fixed_offset_slack_limits(monkeypatch, end, gap):
+    """A real gap can exceed either offset roundoff or the slope cap."""
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    def constraint(x):
+        y = 1. - 8.*x[0]
+        return x[0] + x[1] + gap*(3.*y*y - 2.*y*y*y)
+
+    start = [.125, end]
+    _stall_barrier(monkeypatch, -.4)
+    result = solve_trust_constr(
+        lambda x: .5*(x[0] + .4)**2, start, [NonlinearConstraint(constraint, lower=end)],
+        floating_mask=np.array([0]), compute_postfit=False, maxiter=4)
+    assert not result["success"] and result["nit"] == 2
+    np.testing.assert_array_equal(result["x"], start)
