@@ -530,6 +530,13 @@ keeps all constraints. With no budget left, a failed check after the
 restart, or a remaining decrease of at least `1e-5` on these rows
 after the restart, Rabbit marks the fit unsuccessful.
 
+On a warm start with one releasing inequality, a full restart with
+fresh slacks can move a narrow parameter far from a nearby minimum.
+If the warm solve succeeded but the row still needs release after
+the usual release steps, Rabbit first tries the local correction
+described below. It must stay strictly inside the bound and cannot
+increase the loss. Otherwise the full release leg still runs.
+
 An interior solution can pass the optimizer's gradient check even when
 a bound on a narrow parameter is still several hundredths of a standard
 deviation away. If the magnitude of a multiplier times its slack exceeds
@@ -552,17 +559,28 @@ The extra allowance is capped at `1e-8` times the largest absolute
 floating derivative. The multiplier times slack cannot exceed
 `1e-8` in magnitude.
 
-If the gradient along the bound remains large, the fit can spend
-one more available iteration on a tangent step. It checks both steps
-and the total displacement before recording either. A large residual
+If the remaining gradient is large, the fit can spend one more
+available iteration on a tangent step at a binding bound or a free
+step in the interior. The latter must satisfy the bound and bring
+the full gradient norm below `1e-6`. A second free step must solve
+the Newton equation to relative precision `1e-6`, keep or reduce the loss
+and have both squared distance estimates at least `1e-16`.
+The fit checks both steps and the total displacement before
+recording either. For a two-step
+interior correction or a local warm release, Rabbit also checks the
+free Newton equation at the endpoint to relative precision `1e-6`
+and requires a remaining decrease below `1e-5`. A large residual
 score can already correspond to a negligible distance on a narrow
 parameter, including in the interior. The solver can keep the first
 step if the Newton equation in the remaining directions passes an
 independent residual check at `1e-6` relative precision and the
 remaining distance is below `1e-8` standard deviations.
-The free prediction and each of the two tangent solves can use up to
-64 Hessian-vector products apiece. Including the shift and the loss
-checks, the correction uses at most 196 products. The fit checks the
+The three possible solves (free prediction followed by two tangent
+solves, or two free steps followed by an endpoint check) can each use
+up to 64 Hessian-vector products. Including the shift and the loss
+checks, each correction attempt uses at most 196 products. A failed
+warm attempt still allows refinement after the full release leg.
+The fit checks the
 step size, feasibility, loss, multiplier sign and gradient at each trial point.
 The displacement must be below one local standard deviation. For a
 predicted gain or quadratic step cost of at least `1e-5`, the observed

@@ -2452,35 +2452,6 @@ def solve_trust_constr(
         x_curr = x_base
         return False
 
-    warm_info: dict[str, Any] | None = None
-    if not use_warm:
-        _run_leg("cold")
-    else:
-        assert comp is not None and eval_c_val_jac is not None
-        warm_info = {"legs": [], "releasing": [], "barrier": None}
-        for rnd in range(max_release_rounds + 1):
-            _, g = eval_loss_grad(x_curr)
-            c, J = solver_jac(x_curr)
-            wb = centred_barrier(g, c, J, lower, upper, floating=floating_idx)
-            if warm_info["barrier"] is None:
-                warm_info["barrier"] = wb
-            _run_leg("warm", warm_barrier=wb)
-            warm_info["legs"].append("warm")
-            _, g_after = eval_loss_grad(x_curr)
-            c_after, J_after = solver_jac(x_curr)
-            bad = releasing_rows(
-                g_after, c_after, J_after, lower, upper, comp.labels,
-                floating=floating_idx,
-            )
-            if not bad:
-                break
-            warm_info["releasing"].extend(lab for lab, _, _ in bad)
-            if rnd == max_release_rounds or not _release_step():
-                _run_leg("release")
-                warm_info["legs"].append("release")
-                break
-            warm_info["legs"].append("release-step")
-
     def _release_distance(drop, pc, budget=_RELEASE_PRODUCT_LIMIT):
         """Estimate the loss decrease after dropping suspect barrier forces.
 
@@ -2566,28 +2537,7 @@ def solve_trust_constr(
             return None
         return suspect
 
-    if has_constraints and last_res.success:
-        suspect = _stalled_at_bound(1.e-6)
-        if suspect is not None and total_nit < maxiter:
-            # Start with order-one slacks in the solver coordinates.
-            # Without this change of units, a wide preconditioned
-            # parameter can still pin the restart to its old bound.
-            indices = np.flatnonzero(last_live)[suspect]
-            slopes = last_res.jac[0][suspect]
-            factors = np.maximum(_constraint_units(slopes), 1.)
-            safe = units[indices] <= np.finfo(float).max / factors
-            units[indices[safe]] *= factors[safe]
-            lower, upper = comp.lower / units, comp.upper / units
-            _solve_once("release", None, maxiter-total_nit, False)
-            if last_res.success:
-                suspect = _stalled_at_bound(_BARRIER_EDM_TOL)
-        if suspect is not None and last_res.success:
-            last_res.success = False
-            last_res.status = 0
-            last_res.message = "Unresolved multiplier sign after constrained minimization."
-            logger.warning("[minimize] %s", last_res.message)
-
-    def _polish_inequality():
+    def _polish_inequality(*, release=False):
         """Try a local Newton correction after a precision-limited barrier solve."""
         nonlocal x_curr, total_nit, total_nfev, total_njev, total_nhev
         if last_live is None or np.count_nonzero(last_live) != 1:
@@ -2655,6 +2605,8 @@ def solve_trust_constr(
                 return False
             end = np.clip(predicted, lower[i], upper[i])
             bind = end != predicted
+        if release and bind:
+            return False
         if bind:
             normal = row / size
             with np.errstate(over="ignore", invalid="ignore"):
@@ -2701,6 +2653,9 @@ def solve_trust_constr(
                     tol = max(tol, min(update, 1.e-8*np.max(np.abs(row))))
                 if not (np.isfinite(tol) and slack <= tol and np.array_equal(jac[i], row)):
                     return None
+            elif release:
+                if not lower[i] < vals[i] < upper[i]:
+                    return None
             elif not lower[i] <= vals[i] <= upper[i]:
                 return None
             val, score = eval_loss_grad(new)
@@ -2713,7 +2668,7 @@ def solve_trust_constr(
                 return None
             if bind and np.sqrt(slack)*np.sqrt(abs(v)) > 1.e-4:
                 return None
-            if not (np.isfinite(val) and val <= loss + limit):
+            if not (np.isfinite(val) and val <= loss + limit) or (release and val > loss):
                 return None
             residual = np.linalg.norm(score + v*row)
             if not np.isfinite(residual):
@@ -2735,18 +2690,38 @@ def solve_trust_constr(
             # the projected equation and the remaining distance.
             score = tangent(first[2])
             image = hvp(first[0], step)
-            tiny = (0. < step @ image < 1.e-16 and 0. < -score @ step < 1.e-16
-                    and np.linalg.norm(tangent(image) + score) <= 1.e-6*np.linalg.norm(score))
+            cost, gain = step @ image, -score @ step
+            confirmed = np.linalg.norm(tangent(image) + score) <= 1.e-6*np.linalg.norm(score)
+            tiny = 0. < cost < 1.e-16 and 0. < gain < 1.e-16 and confirmed
             if not tiny:
-                if not bind:
+                # If the two estimates straddle the resolution limit
+                # or the free Newton equation failed, roll back.
+                if not bind and not (confirmed and cost >= 1.e-16 and gain >= 1.e-16):
                     return False
+                # In the interior the normal is zero, so this is a
+                # free step and the final check uses the full gradient.
                 second = trial(*first[:3], step, image)
-                if second is None or second[-1] >= 1.e-6:
+                if second is None or second[-1] >= 1.e-6 or (not bind and second[1] > first[1]):
                     return False
                 combined = allowed_change(x_curr, g, second[0] - x_curr)
                 if combined is None or not second[1] <= value + combined:
                     return False
                 steps.append(second)
+
+        if not bind and (release or len(steps) == 2):
+            # A small gradient on a wide parameter can still leave
+            # a material decrease. For the new free corrections check
+            # the Newton equation at the proposed endpoint as well.
+            at, _, score, _, norm = steps[-1]
+            if norm < 1.e-6 and np.any(score):
+                step = direction(at, score, zero, zero)
+                if step is None:
+                    return False
+                image = hvp(at, step)
+                if not (0. < step @ image < 2.*_BARRIER_EDM_TOL
+                        and 0. < -score @ step < 2.*_BARRIER_EDM_TOL
+                        and np.linalg.norm(image + score) <= 1.e-6*norm):
+                    return False
 
         for new, val, _, v, _ in steps:
             x_curr = new
@@ -2760,7 +2735,64 @@ def solve_trust_constr(
 
     refined = None
     unresolved = corrected = False
-    if has_constraints and last_res.success and np.any(lower < upper):
+    warm_info: dict[str, Any] | None = None
+    if not use_warm:
+        _run_leg("cold")
+    else:
+        assert comp is not None and eval_c_val_jac is not None
+        warm_info = {"legs": [], "releasing": [], "barrier": None}
+        for rnd in range(max_release_rounds + 1):
+            _, g = eval_loss_grad(x_curr)
+            c, J = solver_jac(x_curr)
+            wb = centred_barrier(g, c, J, lower, upper, floating=floating_idx)
+            if warm_info["barrier"] is None:
+                warm_info["barrier"] = wb
+            _run_leg("warm", warm_barrier=wb)
+            warm_info["legs"].append("warm")
+            _, g_after = eval_loss_grad(x_curr)
+            c_after, J_after = solver_jac(x_curr)
+            bad = releasing_rows(
+                g_after, c_after, J_after, lower, upper, comp.labels,
+                floating=floating_idx,
+            )
+            if not bad:
+                break
+            warm_info["releasing"].extend(lab for lab, _, _ in bad)
+            if rnd == max_release_rounds or not _release_step():
+                # Fresh slacks can take a narrow parameter far from a
+                # nearby interior solution. Try a checked free Newton
+                # correction before starting the full release leg.
+                if last_res.success and total_nit < maxiter and _polish_inequality(release=True):
+                    warm_info["legs"].append("release-newton")
+                    corrected = True
+                    break
+                _run_leg("release")
+                warm_info["legs"].append("release")
+                break
+            warm_info["legs"].append("release-step")
+
+    if has_constraints and last_res.success and not corrected:
+        suspect = _stalled_at_bound(1.e-6)
+        if suspect is not None and total_nit < maxiter:
+            # Start with order-one slacks in the solver coordinates.
+            # Without this change of units, a wide preconditioned
+            # parameter can still pin the restart to its old bound.
+            indices = np.flatnonzero(last_live)[suspect]
+            slopes = last_res.jac[0][suspect]
+            factors = np.maximum(_constraint_units(slopes), 1.)
+            safe = units[indices] <= np.finfo(float).max / factors
+            units[indices[safe]] *= factors[safe]
+            lower, upper = comp.lower / units, comp.upper / units
+            _solve_once("release", None, maxiter-total_nit, False)
+            if last_res.success:
+                suspect = _stalled_at_bound(_BARRIER_EDM_TOL)
+        if suspect is not None and last_res.success:
+            last_res.success = False
+            last_res.status = 0
+            last_res.message = "Unresolved multiplier sign after constrained minimization."
+            logger.warning("[minimize] %s", last_res.message)
+
+    if has_constraints and last_res.success and not corrected and np.any(lower < upper):
         scales = _barrier_refinement(last_res, lower, upper, last_live)
         if scales is not None and total_nit < maxiter:
             # A single correction with the same objective and bounds,
@@ -2824,7 +2856,7 @@ def solve_trust_constr(
     if has_constraints:
         multipliers = multipliers / units
 
-    if preconditioner is not None or refined is not None:
+    if preconditioner is not None or refined is not None or corrected:
         # Report the same physical KKT residual as an untransformed fit.
         lagrangian = g_final
         if has_constraints and multipliers.size:

@@ -2082,26 +2082,52 @@ def test_restart_checks_steep_row_in_new_coordinates(monkeypatch):
     assert not result["success"] and result["nit"] == 3
 
 
-def test_second_polish_requires_a_binding_bound(monkeypatch):
-    """An interior Newton iterate cannot start a second tangent step."""
+@pytest.mark.parametrize("case", ["inside", "budget", "cross", "combined", "loss", "gradient", "wide", "small"])
+def test_second_polish_in_interior(monkeypatch, case):
+    """Commit both free steps together only after checking the full correction."""
     import jax.numpy as jnp
     from rabbit_jax.constraints import solve_trust_constr
 
     _stall_barrier(monkeypatch, 1.)
 
-    # The first Newton step reaches -1/8 in the interior. A second
-    # free step would reach the exact minimum at -1/16.
-    def loss(x):
-        return .5*(x[0]+.0625)**2 - jnp.minimum(x[0]+.125, 0.)**3/3.
+    # Starting at -3/8, the first Newton step reaches -1/8 and
+    # the second reaches the minimum at -1/16. With scale eight,
+    # the individual step costs pass but the combined one is too large.
+    scale = 2.**15 if case == "wide" else 1.
 
-    start = [-.375]
+    def loss(x):
+        x = x / scale
+        val = .5*(x[0]+.0625)**2 - jnp.minimum(x[0]+.125, 0.)**3/3.
+        if case == "combined":
+            return 8.*val
+        if case == "loss":
+            return val + jnp.where(x[0] > -.1, 1., 0.)
+        if case == "gradient":
+            return val + jnp.where(x[0] > -.1, x[0]+.0625, 0.)
+        if case in ("wide", "small"):
+            # Both residual scores are below 1e-6. On a wide parameter
+            # the remaining decrease .012**2/2 is still material.
+            slope = .012 if case == "wide" else 1.e-9
+            return val + jnp.where(x[0] > -.1, slope*(x[0]+.0625), 0.)
+        return val
+
+    start = [-.375*scale]
     points = []
-    result = solve_trust_constr(loss, start, [LinearConstraint({"x": 1.}, upper=0.)],
+    bound = -.09375 if case == "cross" else 0.
+    result = solve_trust_constr(loss, start, [LinearConstraint({"x": 1.}, upper=bound)],
                                 parms=["x"], compute_postfit=False,
-                                maxiter=4, on_iterate=points.append)
-    assert not result["success"] and result["nit"] == 2
-    np.testing.assert_array_equal(result["x"], start)
-    np.testing.assert_array_equal(points, [start, start])
+                                maxiter=3 if case == "budget" else 4, on_iterate=points.append)
+    assert result["nit"] == len(points) == len(result["loss_history"])
+    if case in ("inside", "small"):
+        assert result["success"] and result["nit"] == 4
+        np.testing.assert_array_equal(points, [start, start, [-.125], [-.0625]])
+        np.testing.assert_array_equal(result["x"], [-.0625])
+        assert result["multipliers"][0] == 0.
+        assert result["optimality"] == (1.e-9 if case == "small" else 0.)
+    else:
+        assert not result["success"] and result["nit"] == 2
+        np.testing.assert_array_equal(result["x"], start)
+        np.testing.assert_array_equal(points, [start, start])
 
 
 def test_three_newton_solves_at_bound(monkeypatch):
@@ -2353,3 +2379,68 @@ def test_correlated_release_distance_toeplitz(monkeypatch):
         parms=["p%d" % i for i in range(n)], compute_postfit=False, maxiter=4)
     assert res["success"] and res["nit"] == 1
     np.testing.assert_array_equal(res["x"], start)
+
+
+@pytest.mark.parametrize("side,power", [(-1., -80), (-1., 0), (1., 60)])
+@pytest.mark.parametrize("dense", [False, True])
+def test_warm_release_narrow_poisson(side, power, dense):
+    """A broad restart at a near-stationary point can overflow the Poisson loss."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr, scipy_supports_slack_override
+
+    if not scipy_supports_slack_override()[0]:
+        pytest.skip("SciPy has no warm-start slack override")
+    width = 1.e-6
+    centre = -side*width*1.e-4
+
+    def loss(x):
+        t = ((x[0]-centre)/width + .8*x[1])/10.
+        return 100.*(jnp.expm1(t)-t) + .5*x[1]**2
+
+    bound = LinearConstraint({"x": side*2.**power}, upper=0.)
+    points = []
+    result = solve_trust_constr(
+        loss, [0., .3, 2.], [bound], parms=["x", "y", "frozen"],
+        floating_mask=[True, True, False], maxiter=500, warm_start=True,
+        compute_postfit=dense, on_iterate=points.append)
+    assert result["success"] and result["nit"] == len(points)
+    assert result["warm_start_legs"][-1] == "release-newton"
+    assert all(p[2] == 2. for p in points)
+    np.testing.assert_array_equal(result["x"], points[-1])
+    np.testing.assert_allclose(result["x"][:2]/[width, 1.], [centre/width, 0.], atol=1.e-8, rtol=0.)
+    assert result["multipliers"][0] == result["constr_violation"] == 0.
+    assert result["optimality"] == pytest.approx(np.max(np.abs(result["grad"])), rel=1.e-12, abs=0.)
+    if dense:
+        assert not result["postfit"]["active"] and result["postfit"]["edm_tangent"] < 1.e-16
+    else:
+        assert result["hess"] is None and "postfit" not in result
+
+
+def test_warm_release_keeps_opposite_bound(monkeypatch):
+    """A prediction beyond the other endpoint still needs the full release leg."""
+    import scipy.optimize
+    from rabbit_jax.constraints import solve_trust_constr, scipy_supports_slack_override
+
+    if not scipy_supports_slack_override()[0]:
+        pytest.skip("SciPy has no warm-start slack override")
+    minimize = scipy.optimize.minimize
+    starts = []
+
+    def stalled_once(fun, start, **kwargs):
+        starts.append(start.copy())
+        if len(starts) == 1:
+            kwargs["options"] = dict(kwargs["options"], maxiter=1)
+            result = minimize(fun, start, **kwargs)
+            result.status, result.success = 2, True
+            return result
+        return minimize(fun, start, **kwargs)
+
+    monkeypatch.setattr(scipy.optimize, "minimize", stalled_once)
+    bound = LinearConstraint({"x": 1.}, lower=0., upper=.25)
+    result = solve_trust_constr(lambda x: .5*(x[0]-.4)**2, [0.], [bound], parms=["x"],
+                                warm_start=True, max_release_rounds=0, maxiter=300,
+                                compute_postfit=False)
+    assert result["success"] and result["warm_start_legs"] == ["warm", "release"]
+    np.testing.assert_array_equal(starts[:2], [[0.], [0.]])
+    assert result["x"][0] == pytest.approx(.25, abs=1.e-6)
+    assert result["multipliers"][0] == pytest.approx(.15, abs=1.e-6)
