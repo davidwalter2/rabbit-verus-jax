@@ -393,8 +393,15 @@ def _external_rates_jvp(primals, tangents):
     return val, jnp.einsum("bpk,k->bp", jac, t)
 ```
 
-The constrained solver rescales each row by a fixed power of two from
-its initial derivatives in floating parameters. For rows with zero
+The constrained solver rescales each row by a power of two from its
+initial derivatives in floating parameters. For steep rows that start
+outside their bounds, it also considers the row value and the nearest
+bound so the violation stays visible. If a constraint is still
+violated after a slope falls by a factor of 16 or more, the solver can
+restart with local row scales up to eight times within the same iteration
+budget. Units stay fixed within each SciPy call. The final point has
+to pass the same feasibility check in the original units as a saved fit.
+For rows with zero
 initial derivative it considers the value, the nearest nonzero bound
 and the size of individual terms before cancellation. Feasibility
 checks at frozen and saved points include a roundoff allowance of

@@ -63,7 +63,7 @@ from .hybrid_logk import (
 from .constraints import (
     CompositeConstraint,
     Constraint,
-    _constraint_term_sizes,
+    _constraint_feasibility_tol,
     _constraint_violation,
     face_held_covariance,
     face_held_impacts,
@@ -3727,12 +3727,9 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             # the activity tolerance waive a violation, or use the scale
             # of an unrelated bound at the other end of the interval.
             jac = np.asarray(jax.jacrev(values)(point))
-            slope = np.max(np.abs(jac[:, ~self.frozen_mask]), axis=1, initial=0.)
-            boundary = np.clip(current, comp.lower, comp.upper)
-            size = np.maximum(np.abs(current), np.abs(boundary))
-            size = np.maximum(size, _constraint_term_sizes(jac, np.asarray(point)))
-            tol = 1.e-8*slope + 1.e-12*size
-            if not np.all(np.isfinite(tol) & (violation <= tol)):
+            tol = _constraint_feasibility_tol(
+                current, jac, np.asarray(point), ~self.frozen_mask, comp.lower, comp.upper)
+            if not np.all(violation <= tol):
                 raise ValueError("Saved point violates a hard constraint. Refit without --noFit.")
 
     def _constraint_active_tol(self) -> Optional[float]:

@@ -1113,3 +1113,65 @@ def test_frozen_equality_before_and_after_scaling(power):
     bound = LinearConstraint({"p": unit}, lower=0., upper=1.e30)
     with pytest.raises(ValueError, match="VIOLATED"):
         solve_trust_constr(loss, [-1.e-17, 1.e15, 1.e15, 1.], [bound], **opts)
+
+
+@pytest.mark.parametrize("kind", ["log", "exp"])
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("mode", ["cold", "warm", "precondition"])
+def test_shrinking_constraint_slope(kind, power, mode):
+    import jax.numpy as jnp
+    from rabbit.preconditioner import Preconditioner
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    unit = 2.**power
+    if kind == "log":
+        start, bound = 1.e-6, 1.
+        limit = NonlinearConstraint(lambda x: -unit*jnp.log(x[0]), upper=0.)
+        multiplier = 2.
+    else:
+        start, bound = -20., np.log(2.)
+        limit = NonlinearConstraint(lambda x: unit*jnp.exp(-x[0]), upper=.5*unit)
+        multiplier = 2.*(1.+bound)
+    best = np.array([bound])
+    pc = (Preconditioner.from_hessian(np.array([[4.]]), np.array([start]), [[0]])
+          if mode == "precondition" else None)
+
+    def solve(cap):
+        points = []
+        result = solve_trust_constr(
+            lambda x: .5*(x[0]+1.)**2, [start], [limit], maxiter=cap,
+            on_iterate=points.append, warm_start=mode == "warm", preconditioner=pc)
+        assert result["nit"] == len(points) == len(result["loss_history"]) <= cap
+        return result
+
+    out = solve(500)
+    assert out["success"]
+    assert out["constr_violation"]/unit <= 1.e-8
+    np.testing.assert_allclose(out["x"], best, rtol=0., atol=1.e-5)
+    np.testing.assert_allclose(out["multipliers"]*unit, [multiplier], rtol=2.e-5)
+    np.testing.assert_array_equal(out["postfit"]["cov_held"], [[0.]])
+    # Restarting from a better row scale cannot buy more iterations.
+    assert not solve(3)["success"]
+
+
+def test_unscaled_feasibility_at_solver_exit(monkeypatch):
+    import scipy.optimize
+    from rabbit_jax.constraints import solve_trust_constr
+
+    minimize = scipy.optimize.minimize
+
+    def stopped(*args, **kwargs):
+        res = minimize(*args, **kwargs)
+        res.success = True
+        res.status = 1
+        res.message = "accepted by optimizer"
+        return res
+
+    monkeypatch.setattr(scipy.optimize, "minimize", stopped)
+    for unit in (2.**-80, 1., 2.**60):
+        bound = LinearConstraint({"x": unit}, lower=unit)
+        out = solve_trust_constr(lambda x: x[0]**2, [0.], [bound], parms=["x"],
+                                 maxiter=1, compute_postfit=False)
+        assert not out["success"]
+        assert out["status"] == 4 and "constraint" in out["message"]
+        assert out["constr_violation"] == unit

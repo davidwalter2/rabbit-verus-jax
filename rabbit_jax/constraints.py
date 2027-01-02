@@ -858,6 +858,18 @@ def _constraint_term_sizes(jac, point):
     return sizes
 
 
+def _constraint_feasibility_tol(values, jac, point, floating, lower, upper):
+    """Test in the original units, independently of solver normalization."""
+    slope = np.max(np.abs(jac[:, floating]), axis=1, initial=0.)
+    nearest = np.clip(values, lower, upper)
+    size = np.maximum(np.abs(values), np.abs(nearest))
+    size = np.maximum(size, _constraint_term_sizes(jac, point))
+    tol = 1.e-8*slope + 1.e-12*size
+    if not np.isfinite(tol).all():
+        raise ValueError("Non-finite constraint feasibility tolerance")
+    return tol
+
+
 def _fixed_constraint_rows(constraint, floating):
     """Find constant rows from their physical parameter dependencies."""
     if not np.any(floating):
@@ -2072,8 +2084,8 @@ def solve_trust_constr(
         eval_c_hess = None  # type: ignore[assignment]
 
     # A constraint written as 2**-60 * x >= 0 must not look satisfied
-    # at x = -1. Use fixed row units for the entire solve, including
-    # warm starts and releases. Report values and multipliers in the
+    # at x = -1. Use fixed row units during each SciPy solve,
+    # including warm starts. Report values and multipliers in the
     # caller's units. Changing the scale during a leg would give the
     # solver a Jacobian inconsistent with its constraint values.
     if has_constraints:
@@ -2087,6 +2099,16 @@ def solve_trust_constr(
             raise ValueError("Non-finite initial constraint values")
         units = _constraint_units(initial_jac)
         fixed_rows = None
+        # An infeasible point can have a huge derivative near a domain
+        # boundary, for example -log(x) at small x. Preserve a meaningful
+        # residual in the solver's first interior-point subproblem.
+        nearest = np.clip(initial_values, comp.lower, comp.upper)
+        size = np.maximum(np.abs(initial_values), np.abs(nearest))
+        outside = (initial_values != nearest) & ~flat & (size < units/16.)
+        if outside.any():
+            # Avoid an unbounded Jacobian if the initial violation
+            # happens to be arbitrarily close to zero.
+            units[outside] = np.maximum(_constraint_units(size[outside, None]), units[outside]/2.**16)
         if flat.any():
             # Use the value and the nearest finite nonzero endpoint for
             # initially flat rows. This also keeps the feasibility test
@@ -2134,7 +2156,7 @@ def solve_trust_constr(
     last_live: np.ndarray | None = None
     x_curr = x_init.copy()
 
-    def _run_leg(tc_start: str, warm_barrier: float | None = None) -> Any:
+    def _solve_once(tc_start, warm_barrier, remaining, rescale):
         nonlocal x_curr, total_nit, total_nfev, total_njev, total_nhev, last_res, last_live
         # Only SciPy uses transformed coordinates. Active-face detection,
         # release steps, KKT analysis and the returned covariance remain in x.
@@ -2188,7 +2210,7 @@ def solve_trust_constr(
             "gtol": float(gtol),
             "xtol": float(xtol),
             "barrier_tol": float(barrier_tol),
-            "maxiter": int(maxiter),
+            "maxiter": remaining,
         }
         if initial_barrier_parameter is not None:
             opts["initial_barrier_parameter"] = float(initial_barrier_parameter)
@@ -2213,7 +2235,10 @@ def solve_trust_constr(
             x[~fmask] = x_init[~fmask]
             return x
 
-        def cb(xk: np.ndarray, state: Any = None) -> None:
+        base_slope = next_units = None
+
+        def cb(xk: np.ndarray, state: Any = None) -> bool:
+            nonlocal base_slope, next_units
             if state is not None and hasattr(state, "fun"):
                 loss_history.append(float(state.fun))
             else:
@@ -2221,6 +2246,21 @@ def solve_trust_constr(
                 loss_history.append(v)
             if on_iterate is not None:
                 on_iterate(fit_point(xk))
+            # Use the Jacobian already computed by SciPy to detect a
+            # large decrease. Update the scale only between solves.
+            if (rescale and scipy_cons and state is not None and state.nit < remaining
+                    and (base_slope is None or state.constr_violation > 0.)):
+                slope = np.max(np.abs(state.jac[0]), axis=1, initial=0.)
+                if base_slope is None:
+                    base_slope = slope
+                elif np.any((slope > 0.) & (slope < base_slope/16.)):
+                    _, jac = eval_c_val_jac(fit_point(xk))
+                    local = _constraint_units(jac)
+                    changed = np.any(jac != 0., axis=1) & (local <= units/16.)
+                    if changed.any():
+                        next_units = np.where(changed, local, units)
+                        return True
+            return False
 
         ctx = (
             consistent_slacks(WARM_SLACK_FLOOR_REL * opts["initial_barrier_parameter"])
@@ -2244,7 +2284,20 @@ def solve_trust_constr(
         total_njev += int(getattr(res, "njev", 0) or 0)
         total_nhev += int(getattr(res, "nhev", 0) or 0)
         last_res = res
-        return res
+        return next_units
+
+    def _run_leg(tc_start, warm_barrier=None):
+        nonlocal units, lower, upper
+        budget = int(maxiter)
+        # Preserve the iteration budget across up to eight rescalings.
+        for i in range(9):
+            local = _solve_once(tc_start, warm_barrier, budget, i < 8)
+            if local is None:
+                return
+            units = local
+            with np.errstate(over="raise"):
+                lower, upper = comp.lower / units, comp.upper / units
+            budget -= last_res.nit
 
     def _release_step(max_halvings: int = 40) -> bool:
         nonlocal x_curr
@@ -2406,8 +2459,17 @@ def solve_trust_constr(
         out["warm_start_barrier"] = float(warm_info["barrier"])
 
     if has_constraints and comp is not None and eval_c_val_jac is not None:
-        c_final, J_final = eval_c_val_jac(x_curr)
-        viol_final = float(np.max(_constraint_violation(c_final, comp.lower, comp.upper))) if len(c_final) else 0.0
+        c_final, J_final = eval_c_val_jac(x_curr, mask=False)
+        violations = _constraint_violation(c_final, comp.lower, comp.upper)
+        if not np.isfinite(c_final).all():
+            raise ValueError("Non-finite final constraint values")
+        if out["success"] and np.any(violations > 0.):
+            tol = _constraint_feasibility_tol(c_final, J_final, x_curr, fmask, comp.lower, comp.upper)
+            if not np.all(violations <= tol):
+                out.update(success=False, status=4, message="Final point violates a hard constraint.")
+                logger.warning("[minimize] %s", out["message"])
+        J_final[:, ~fmask] = 0.
+        viol_final = float(np.max(violations, initial=0.))
         out.update(
             constr_violation=viol_final,
             constraint_values=c_final,
