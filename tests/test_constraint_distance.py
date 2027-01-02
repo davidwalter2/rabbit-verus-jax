@@ -2082,7 +2082,10 @@ def test_restart_checks_steep_row_in_new_coordinates(monkeypatch):
     assert not result["success"] and result["nit"] == 3
 
 
-@pytest.mark.parametrize("case", ["inside", "budget", "cross", "combined", "loss", "gradient", "wide", "small"])
+@pytest.mark.parametrize("case", [
+    "inside", "budget", "cross", "combined", "loss", "gradient", "wide", "small",
+    "wide_first", "wide_budget", "wide_second",
+])
 def test_second_polish_in_interior(monkeypatch, case):
     """Commit both free steps together only after checking the full correction."""
     import jax.numpy as jnp
@@ -2094,6 +2097,10 @@ def test_second_polish_in_interior(monkeypatch, case):
     # the second reaches the minimum at -1/16. With scale eight,
     # the individual step costs pass but the combined one is too large.
     scale = 2.**15 if case == "wide" else 1.
+    if case.startswith("wide_"):
+        # The first residual is only 6e-8, but the remaining distance
+        # is .0625**2 / 2. A single free step is insufficient.
+        scale = 2.**20
 
     def loss(x):
         x = x / scale
@@ -2104,10 +2111,10 @@ def test_second_polish_in_interior(monkeypatch, case):
             return val + jnp.where(x[0] > -.1, 1., 0.)
         if case == "gradient":
             return val + jnp.where(x[0] > -.1, x[0]+.0625, 0.)
-        if case in ("wide", "small"):
+        if case in ("wide", "wide_second", "small"):
             # Both residual scores are below 1e-6. On a wide parameter
             # the remaining decrease .012**2/2 is still material.
-            slope = .012 if case == "wide" else 1.e-9
+            slope = .012 if case.startswith("wide") else 1.e-9
             return val + jnp.where(x[0] > -.1, slope*(x[0]+.0625), 0.)
         return val
 
@@ -2116,12 +2123,12 @@ def test_second_polish_in_interior(monkeypatch, case):
     bound = -.09375 if case == "cross" else 0.
     result = solve_trust_constr(loss, start, [LinearConstraint({"x": 1.}, upper=bound)],
                                 parms=["x"], compute_postfit=False,
-                                maxiter=3 if case == "budget" else 4, on_iterate=points.append)
+                                maxiter=3 if case in ("budget", "wide_budget") else 4, on_iterate=points.append)
     assert result["nit"] == len(points) == len(result["loss_history"])
-    if case in ("inside", "small"):
+    if case in ("inside", "small", "wide_first"):
         assert result["success"] and result["nit"] == 4
-        np.testing.assert_array_equal(points, [start, start, [-.125], [-.0625]])
-        np.testing.assert_array_equal(result["x"], [-.0625])
+        np.testing.assert_array_equal(points, [start, start, [-.125*scale], [-.0625*scale]])
+        np.testing.assert_array_equal(result["x"], [-.0625*scale])
         assert result["multipliers"][0] == 0.
         assert result["optimality"] == (1.e-9 if case == "small" else 0.)
     else:

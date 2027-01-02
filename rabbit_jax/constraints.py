@@ -2680,8 +2680,11 @@ def solve_trust_constr(
         if first is None:
             return False
         steps = [first]
-        if first[-1] >= 1.e-6:
-            if total_nit + 2 > maxiter:
+        large_score = first[-1] >= 1.e-6
+        # The free step can stop well short of the minimum even with
+        # a small gradient in the original (wide) parameter units.
+        if large_score or (not bind and np.any(first[2])):
+            if large_score and total_nit + 2 > maxiter:
                 return False
             step = direction(first[0], first[2], zero, zero)
             if step is None:
@@ -2693,11 +2696,13 @@ def solve_trust_constr(
             image = hvp(first[0], step)
             cost, gain = step @ image, -score @ step
             confirmed = np.linalg.norm(tangent(image) + score) <= 1.e-6*np.linalg.norm(score)
-            tiny = 0. < cost < 1.e-16 and 0. < gain < 1.e-16 and confirmed
-            if not tiny:
-                # If the two estimates straddle the resolution limit
-                # or the free Newton equation failed, roll back.
-                if not bind and not (confirmed and cost >= 1.e-16 and gain >= 1.e-16):
+            limit = 1.e-16 if large_score else 2.*_BARRIER_EDM_TOL
+            if not (0. < cost < limit and 0. < gain < limit and confirmed):
+                if total_nit + 2 > maxiter:
+                    return False
+                # If the two estimates straddle the threshold or the
+                # free Newton equation failed, roll back.
+                if not bind and not (confirmed and cost >= limit and gain >= limit):
                     return False
                 # In the interior the normal is zero, so this is a
                 # free step and the final check uses the full gradient.
@@ -2709,10 +2714,8 @@ def solve_trust_constr(
                     return False
                 steps.append(second)
 
-        if not bind and (release or len(steps) == 2):
-            # A small gradient on a wide parameter can still leave
-            # a material decrease. For the new free corrections check
-            # the Newton equation at the proposed endpoint as well.
+        if not bind and len(steps) == 2:
+            # Confirm the second free step at its own endpoint too.
             at, _, score, _, norm = steps[-1]
             if norm < 1.e-6 and np.any(score):
                 step = direction(at, score, zero, zero)

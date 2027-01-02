@@ -584,10 +584,12 @@ the full gradient norm below `1e-6`. A second free step must solve
 the Newton equation to relative precision `1e-6`, keep or reduce the loss
 and have both squared distance estimates at least `1e-16`.
 The fit checks both steps and the total displacement before
-recording either. For a two-step
-interior correction or a local warm release, Rabbit also checks the
-free Newton equation at the endpoint to relative precision `1e-6`
-and requires a remaining decrease below `1e-5`. A large residual
+recording either. After each free step with a small gradient, Rabbit
+also checks the free Newton equation at the endpoint to relative
+precision `1e-6` and requires a remaining decrease below `1e-5`.
+Even when the gradient is small, the first step may need a second
+one if both distance estimates indicate a larger remaining decrease.
+Without a spare iteration this correction rolls back. A large residual
 score can already correspond to a negligible distance on a narrow
 parameter, including in the interior. The solver can keep the first
 step if the Newton equation in the remaining directions passes an
