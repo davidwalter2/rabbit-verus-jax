@@ -525,8 +525,11 @@ gain must reach at least half of the prediction.
 
 Small errors in a multiplier can leave an apparent gap at a minimum.
 After refinement, a fit with a remaining gap must have a nonnegative
-tangent EDM below `1e-5`. Without a postfit Hessian, the remaining gap
-must be at most `1e-5` in loss units. An optimizer failure, an infeasible
+tangent EDM below `1e-5`. Without a postfit Hessian, Rabbit checks any
+remaining gap above `1e-5` in loss units by dropping the corresponding
+multipliers and keeping the other forces, including equalities. The
+estimated decrease must be below `1e-5` using the same 64-product
+distance check as for a wrong sign. An optimizer failure, an infeasible
 solution or a budget too small to run the refinement still fails.
 
 By default, the fit and covariance recovery count a bound as reached

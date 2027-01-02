@@ -1485,7 +1485,7 @@ def test_stalled_cap_newton_step(monkeypatch, unit, side, binding, gap, dense):
 
 @pytest.mark.parametrize("dense,force,shift,ok", [
     (True, 2.e-6, 0., True), (True, 2.e-6, .05, False),
-    (False, 2.e-6, 0., True), (False, 2.e-5, 0., False)])
+    (False, 2.e-6, 0., True), (False, 2.e-5, 0., True), (False, 2.e-5, .05, False)])
 def test_residual_barrier_force(monkeypatch, dense, force, shift, ok):
     from rabbit_jax.constraints import solve_trust_constr
 
@@ -1969,16 +1969,17 @@ def test_unconfirmed_release_distance_rejects(monkeypatch, case):
     assert "multiplier sign" in res["message"]
 
 
-@pytest.mark.parametrize("dense", [True, False])
-def test_independent_positive_rates(dense):
-    """The free Poisson minimum has all fifty signal rates strictly positive."""
+@pytest.mark.parametrize("n,width,seed,dense", [
+    (50, .1, 0, True), (50, .1, 0, False),
+    (10, .001, 1, False), (50, .001, 0, False), (200, .001, 3, False)])
+def test_independent_positive_rates(n, width, seed, dense):
+    """Every signal strength at the free Poisson minimum is positive."""
     import jax.numpy as jnp
     from rabbit_jax.constraints import BoundsConstraint, solve_trust_constr
 
-    n = 50
-    rng = np.random.default_rng(0)
+    rng = np.random.default_rng(seed)
     target = rng.uniform(.2, 2., n)
-    sigma = .1*10.**rng.uniform(-1., 1., n)
+    sigma = width*10.**rng.uniform(-1., 1., n)
     row = BoundsConstraint(indices=np.arange(n), lower=np.zeros(n))
 
     def loss(x):
@@ -1990,3 +1991,55 @@ def test_independent_positive_rates(dense):
         assert not res["postfit"]["active"] and res["postfit"]["edm_tangent"] < 5.e-9
     else:
         assert res["hess"] is None
+
+
+@pytest.mark.parametrize("edm,valid", [(.99e-5, True), (1.01e-5, False)])
+@pytest.mark.parametrize("precondition", [False, True])
+def test_release_distance_retains_equality(monkeypatch, edm, valid, precondition):
+    """Drop the inactive force but keep the multiplier of the fixed equality."""
+    import jax
+    from rabbit.preconditioner import Preconditioner
+    from rabbit_jax.constraints import solve_trust_constr
+
+    monkeypatch.setattr(jax, "hessian", lambda *a, **k: pytest.fail("unexpected dense Hessian"))
+    start = np.array([0., 0., 4.])
+    center = np.sqrt(2.*edm)
+    pc = (Preconditioner.from_hessian(np.diag([4., 1., 1.]), start, [[0]])
+          if precondition else None)
+    # The second parameter has gradient -0.5 at the equality. The
+    # third parameter is frozen despite its large unconstrained score.
+    _stall_barrier(monkeypatch, [2., .5])
+    row = LinearConstraint(np.eye(2), lower=[-np.inf, 0.], upper=[.01, 0.], names=["x", "y"])
+    result = solve_trust_constr(
+        lambda x: .5*((x[0]+center)**2 + (x[1]-.5)**2 + x[2]**2), start, [row],
+        parms=["x", "y", "z"], floating_mask=[True, True, False],
+        preconditioner=pc, compute_postfit=False, maxiter=8)
+    assert result["success"] == valid
+    assert result["nit"] == 2 and result["hess"] is None
+    np.testing.assert_array_equal(result["x"], start)
+    if not valid:
+        assert "Unresolved inequality" in result["message"]
+
+
+@pytest.mark.parametrize("case", ["stop", "nonfinite", "residual", "negative"])
+def test_unconfirmed_barrier_distance_rejects(monkeypatch, case):
+    import scipy.sparse.linalg
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, 2.e-5)
+
+    def solve(H, r, **kwargs):
+        if case == "stop":
+            return r, 1
+        if case == "nonfinite":
+            return np.full_like(r, np.nan), 0
+        return .98*r, 0
+
+    monkeypatch.setattr(scipy.sparse.linalg, "cg", solve)
+    sign = -1. if case == "negative" else 1.
+    box = LinearConstraint(np.eye(2), upper=[1., 1.], names=["x", "y"])
+    answer = solve_trust_constr(
+        lambda x: .5*(sign*(x[0]-.001)**2+x[1]**2),
+        [0., 0.], [box], parms=["x", "y"], compute_postfit=False)
+    assert not answer["success"] and answer["nit"] == 2
+    assert "Unresolved inequality" in answer["message"]

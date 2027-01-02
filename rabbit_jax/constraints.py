@@ -1968,6 +1968,20 @@ class _RefinedCoordinates:
 _BARRIER_EDM_TOL = 1.e-5
 
 
+def _barrier_rows(result, lower, upper, live, limit):
+    """Select live inequalities with a large force times slack."""
+    lo, hi = lower[live], upper[live]
+    v = np.asarray(result.v[0])
+    if not np.isfinite(v).all():
+        raise ValueError("Non-finite constraint multipliers")
+    gap = np.abs(result.constr[0] - np.where(v < 0., lo, hi))
+    valid = (lo < hi) & (v != 0.) & (gap > 0.) & np.isfinite(gap)
+    # Use square roots to compare |v|*gap to the threshold without
+    # multiplying large scales directly.
+    valid[valid] &= np.sqrt(gap[valid])*np.sqrt(np.abs(v[valid])) > np.sqrt(limit)
+    return valid, gap
+
+
 def _barrier_refinement(result, lower, upper, live, limit=1.e-8):
     """Return local variable scales when an inequality has a large duality gap.
 
@@ -1978,15 +1992,8 @@ def _barrier_refinement(result, lower, upper, live, limit=1.e-8):
     """
     if live is None or not result.v:
         return None
-    lo, hi = lower[live], upper[live]
+    valid, gap = _barrier_rows(result, lower, upper, live, limit)
     v = np.asarray(result.v[0])
-    if not np.isfinite(v).all():
-        raise ValueError("Non-finite constraint multipliers")
-    gap = np.abs(result.constr[0] - np.where(v < 0., lo, hi))
-    valid = (lo < hi) & (v != 0.) & (gap > 0.) & np.isfinite(gap)
-    # Use square roots to compare |v|*gap to the threshold without
-    # multiplying large scales directly.
-    valid[valid] &= np.sqrt(gap[valid])*np.sqrt(np.abs(v[valid])) > np.sqrt(limit)
     if not valid.any():
         return None
     # Scale by the largest square root of each barrier curvature
@@ -2881,16 +2888,23 @@ def solve_trust_constr(
         if unresolved and out["success"]:
             # Small errors in SciPy's multipliers can dominate the gap
             # even at a stationary point. Prefer the measured tangent
-            # distance after refinement, or bound the gap in loss units
-            # when the caller explicitly skipped postfit curvature.
+            # distance after refinement. Without postfit curvature,
+            # verify the distance after releasing large gap terms.
             if refined is None:
                 bad = True  # no remaining iteration for the refinement
             elif "postfit" in out:
                 bad = not 0. <= out["postfit"]["edm_tangent"] < _BARRIER_EDM_TOL
             else:
-                # An accepted correction has zero gap by construction.
-                bad = not corrected and _barrier_refinement(
-                    last_res, lower, upper, last_live, _BARRIER_EDM_TOL) is not None
+                # A small multiplier error on a slack bound can
+                # outweigh the gap cutoff, particularly when many
+                # parameters have positive lower limits. Check the
+                # distance without those forces before rejecting.
+                bad = False
+                if not corrected:
+                    drop, _ = _barrier_rows(last_res, lower, upper, last_live, _BARRIER_EDM_TOL)
+                    if drop.any():
+                        bad = _release_distance(drop, refined) >= _BARRIER_EDM_TOL
+                        out["nhev"] = total_nhev
             if bad:
                 out.update(success=False, status=0, message="Unresolved inequality after constrained minimization.")
                 logger.warning("[minimize] %s", out["message"])
