@@ -2840,7 +2840,9 @@ def test_binding_score_below_normal_roundoff(monkeypatch, side, coupling):
     np.testing.assert_array_equal(points, [start, start])
 
 
-@pytest.mark.parametrize("mode", ["frozen", "reverse", "nonfinite", "inconsistent", "large"])
+@pytest.mark.parametrize("mode", [
+    "frozen", "reverse", "nonfinite", "inconsistent", "large", "rounded", "bad_opposite",
+])
 def test_binding_score_derivative_checks(monkeypatch, mode):
     """Probe only floating pairs, cross-check the gradient and limit the work."""
     import jax
@@ -2870,6 +2872,10 @@ def test_binding_score_derivative_checks(monkeypatch, mode):
                 return np.nan
             if mode == "inconsistent":
                 return 1.e-9
+            if mode == "bad_opposite":
+                return 1.e-9 if len(probes) == 1 else np.nan
+            if mode == "rounded":
+                return 1.e-9*v[1]
             return compiled(x, v)
 
         return derivative
@@ -2883,9 +2889,13 @@ def test_binding_score_derivative_checks(monkeypatch, mode):
     result = solve_trust_constr(
         loss, start, [bound], parms=names, floating_mask=np.arange(n),
         compute_postfit=False, maxiter=4)
-    assert len(probes) == (2 if mode == "frozen" else 0 if mode == "large" else 1)
+    if mode in ("rounded", "inconsistent", "bad_opposite"):
+        assert len(probes) == 2
+        np.testing.assert_array_equal(probes[0], -probes[1])
+    else:
+        assert len(probes) == (2 if mode == "frozen" else 0 if mode == "large" else 1)
     assert all(p[-1] == 0. and p.sum() == 0. and np.count_nonzero(p) == 2 for p in probes)
-    if mode in ("inconsistent", "nonfinite"):
+    if mode in ("inconsistent", "nonfinite", "bad_opposite"):
         assert not result["success"]
         np.testing.assert_array_equal(result["x"], start)
     else:
@@ -3057,3 +3067,59 @@ def test_contrast_curvature_at_bound(monkeypatch, side, edm, fault):
     else:
         np.testing.assert_array_equal(points, [start, start])
         np.testing.assert_array_equal(result["x"], start)
+
+
+@pytest.mark.parametrize("weight", [1., -.6])
+@pytest.mark.parametrize("count", [1.e5, 1.e7])
+def test_endpoint_of_summed_poisson_loss(monkeypatch, weight, count):
+    """The normal force can be tiny compared with the individual bin scores."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    row = np.array([1., weight])
+    optimum = np.array([-weight, 1.]) * .025
+    # Identical rates within a pair and opposite fluctuations give
+    # the analytic solution. Only the linear normal force remains.
+    bins = np.linspace(-1., 1., 100)
+    design = np.tile(np.column_stack([.025 + bins*.004, .035*bins]), (2, 1))
+    data = count + np.repeat([1., -1.], 100)*np.sqrt(count)
+    start = optimum - np.array([.2, .05])/np.sqrt(count)
+
+    def loss(x):
+        mu = count*jnp.exp(design @ (x-optimum))
+        return jnp.sum(mu-data-data*jnp.log(mu/data)) - .25*(row @ x)
+
+    _stall_barrier(monkeypatch, .25)
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"x": 1., "y": weight}, upper=row @ optimum)],
+        parms=["x", "y"], maxiter=4, compute_postfit=False)
+    assert result["success"]
+    dx = result["x"] - optimum
+    assert abs(row @ dx) < 1.e-12
+    assert .5*count*np.linalg.norm(design @ dx)**2 < 1.e-5
+
+
+@pytest.mark.parametrize("budget", [3, 4])
+def test_binding_contrast_with_third_parameter(monkeypatch, budget):
+    """A pair in the bound leaves the unrelated wide parameter free."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    def loss(x):
+        u = x[0] + x[1]
+        z = x[2]/2.**20 + .5*(u+.125)**2
+        return .5*((u-1.)**2 + (x[0]-x[1])**2 + z*z)
+
+    # The first step reaches the bound with a zero x-y derivative,
+    # but the z derivative of 2**-27 still hides a 2**-15 decrease.
+    start = np.array([-.0625, -.0625, 0.])
+    _stall_barrier(monkeypatch, 1.)
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"x": 1., "y": 1.}, upper=0.)],
+        parms=["x", "y", "z"], maxiter=budget, compute_postfit=False)
+    assert result["success"] == (budget == 4)
+    if budget == 3:
+        assert result["nit"] == 2
+        np.testing.assert_array_equal(result["x"], start)
+    else:
+        assert result["nit"] == 4
+        np.testing.assert_allclose(result["x"], [0., 0., -8192.], atol=1.e-12, rtol=1.e-12)

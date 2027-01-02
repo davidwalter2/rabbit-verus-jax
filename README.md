@@ -624,10 +624,14 @@ also checks for cancellation at each trial endpoint. When roundoff
 in the normal force could affect the tangent equation at its relative
 tolerance, it differentiates the loss directly along the face. Pairing
 each coefficient with the largest one takes at most 63 directional
-derivatives per endpoint. A discrepancy beyond roundoff rejects the
-correction. When the face has just two floating parameters and both
-enter the bound, a single contrast spans the tangent space. After a
-direct score check Rabbit also computes the curvature along that
+derivatives per endpoint. When many bins contribute to the loss,
+their rounding errors can exceed the tolerance based on the much
+smaller net gradient. On the first disagreement Rabbit checks the
+opposite direction once and keeps the original projected score if
+the two finite slopes agree up to sign. Nonfinite slopes or failure
+of this check reject the correction. When just two parameters float
+and both enter the bound, a single contrast spans the tangent space.
+After a direct score check Rabbit also computes the curvature along that
 contrast and checks the resulting Newton step with a second directional
 product. This avoids losing the contrast in a much larger normal
 response. Larger rows and custom reverse rules without forward

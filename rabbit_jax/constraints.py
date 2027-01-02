@@ -2629,7 +2629,17 @@ def solve_trust_constr(
                 common = grad[pivot]*(a[j]/a[pivot])
                 tol = (32.*eps)*abs(grad[j]) + (32.*eps)*abs(common)
                 if not abs(reduced[j] - (grad[j] - common)) <= tol:
-                    return None, None
+                    # Summing many bins can lose much more than an ulp of
+                    # the net gradient. Confirm that the directional rule
+                    # is finite and odd, then retain the original projection.
+                    if not np.isfinite(slope):
+                        return None, None
+                    other = float(derivative_jit(jnp.asarray(at), jnp.asarray(-v)))
+                    total_njev += 1
+                    total_nfev += 1
+                    if not np.isfinite(other) or abs(other + slope) > (32.*eps)*abs(slope):
+                        return None, None
+                    return score, None
             # With exactly two floating parameters this tangent spans
             # the entire face. Reuse it for the curvature check.
             return tangent(reduced), v if len(floating_idx) == 2 else None
