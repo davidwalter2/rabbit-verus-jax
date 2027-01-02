@@ -2461,6 +2461,39 @@ def solve_trust_constr(
                 break
             warm_info["legs"].append("release-step")
 
+    def _stalled_at_bound():
+        """Check SciPy's multiplier sign against the nearer endpoint."""
+        if last_live is None or not last_res.v:
+            return False
+        lo, hi = lower[last_live], upper[last_live]
+        v, value = last_res.v[0], last_res.constr[0]
+        # At a local minimum the multiplier is nonnegative on an
+        # upper face and nonpositive on a lower one. A very small
+        # slack can hide an incorrect sign from the stopping test.
+        dl, dh = np.abs(value - lo), np.abs(hi - value)
+        wrong = ((v < 0.) & (dh < dl)) | ((v > 0.) & (dl < dh))
+        # In the scaled slack coordinates a wrong multiplier v can
+        # leave a residual of order |v|*gap**2 in the parameter
+        # gradient. Allow for row scaling and roundoff in this screen.
+        # Ignore noise below the gradient tolerance or far from a face.
+        tol = max(gtol, np.finfo(float).eps)
+        force = np.abs(v)
+        gap = np.minimum(dl, dh)
+        suspect = wrong & (force > tol) & (gap < 1.)
+        return np.any(gap[suspect]**2 * force[suspect] <= 32.*tol)
+
+    if has_constraints and last_res.success and _stalled_at_bound():
+        # A profile scan often starts just inside a previous bound.
+        # Reset the slacks once, keeping the same physical constraints
+        # and the remaining iteration budget.
+        if total_nit < maxiter:
+            _solve_once("release", None, maxiter-total_nit, False)
+        if last_res.success and _stalled_at_bound():
+            last_res.success = False
+            last_res.status = 0
+            last_res.message = "Unresolved multiplier sign after constrained minimization."
+            logger.warning("[minimize] %s", last_res.message)
+
     def _polish_inequality():
         """Try one local Newton step after a precision-limited barrier solve."""
         nonlocal x_curr, total_nit, total_nfev, total_njev, total_nhev

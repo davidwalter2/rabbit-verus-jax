@@ -1527,3 +1527,130 @@ def test_stalled_cap_refuses_unverified_step(fail, monkeypatch):
         parms=["x", "y"], maxiter=2 if fail == "limit" else 3)
     assert not result["success"] and result["nit"] == 2
     np.testing.assert_array_equal(result["x"], start)
+
+
+@pytest.mark.parametrize("mode", ["cold", "warm", "precondition"])
+@pytest.mark.parametrize("unit,side", [(2.**-80, -1.), (1., 1.), (2.**60, 1.)])
+@pytest.mark.parametrize("gap", [1.e-9, 1.e-5])
+def test_release_interior_minimum(mode, unit, side, gap):
+    from rabbit.preconditioner import Preconditioner
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    x0 = np.array([1.-side*gap, .3, 7.])
+    mean = 1.-side*.5
+    kw = {"upper": unit} if side > 0. else {"lower": unit}
+    bound = NonlinearConstraint(lambda x: unit*x[0], **kw)
+    pc = None
+    if mode == "precondition":
+        H = np.array([[1., .3, 0.], [.3, 1., 0.], [0., 0., 1.]])
+        pc = Preconditioner.from_hessian(H, x0, [[0, 1]])
+
+    def loss(x):
+        return .5*(x[0]-mean)**2 + .5*(x[1]-1.)**2 + .3*(x[0]-mean)*(x[1]-1.)
+
+    points = []
+    answer = solve_trust_constr(loss, x0, [bound], maxiter=50, on_iterate=points.append,
+                                preconditioner=pc, warm_start=mode == "warm",
+                                floating_mask=[True, True, False])
+    assert answer["success"] and not answer["postfit"]["active"]
+    np.testing.assert_allclose(answer["x"], [mean, 1., 7.], rtol=0., atol=1.e-7)
+    assert answer["postfit"]["edm_tangent"] < 5.e-9
+    assert answer["nit"] == len(points) <= 50
+    assert all(x[2] == 7. for x in points)
+
+
+@pytest.mark.parametrize("side", [1., -1.])
+def test_scan_releases_background_bound(tmp_path, monkeypatch, side):
+    """The scan starts at the constrained best fit for each signal value."""
+    from scipy.optimize import brentq
+
+    signal = np.array([2500., 0.])
+    background = np.array([10000., 2000.])
+    data = signal + background
+    logk = np.log(1.05)
+    cap = -.5 / np.sqrt(1. + logk**2*background[1])
+    writer = TensorWriter()
+    writer.add_channel([SimpleAxis(name="bin", size=2)])
+    writer.add_process(signal, "sig", signal=True)
+    writer.add_process(background, "bkg")
+    writer.add_norm_systematic("scale", "bkg", "ch0", 1.05)
+    writer.add_data(data, "ch0")
+    card = writer.write(tmp_path, "scan")
+
+    class Cap:
+        @staticmethod
+        def parse_args(indata):
+            kw = {"upper": cap} if side > 0. else {"lower": -cap}
+            return LinearConstraint({"scale": side}, indata=indata, **kw)
+
+    monkeypatch.setitem(helpers.BASELINE_CONSTRAINTS, "Cap", Cap)
+    cli = _load_rabbit_fit_module()
+    assert cli.main([str(card), "-t", "0", "--unblind", ".*", "--allowNegativeParam",
+                     "--noBinByBinStat", "--noChi2", "--minimizerMethod", "trust-constr",
+                     "--constraints", "Cap", "--scan", "sig", "--scanPoints", "8",
+                     "--scanRange", "4", "-o", str(tmp_path)]) == 0
+
+    def profile(mu):
+        def score(theta):
+            b = background*np.exp(logk*theta)
+            return theta + logk*(b @ (1. - data/(mu*signal + b)))
+
+        # At fixed signal the remaining one-dimensional Poisson
+        # likelihood is minimized either at the cap or at its root.
+        theta = cap if score(cap) <= 0. else brentq(score, -5., cap)
+        frac = (mu*signal + background*np.exp(logk*theta) - data)/data
+        return theta, 2.*data @ (frac - np.log1p(frac)) + theta**2
+
+    with h5py.File(tmp_path / "fitresults.hdf5") as handle:
+        result = io_tools.get_fitresult(handle)
+        assert result["status"] == 0
+        scan = result["scans"]["sig"]
+        best = (data[0] - background[0]*np.exp(logk*cap))/signal[0]
+        assert scan["grid"][4] == pytest.approx(best, abs=1.e-7)
+        t, q = np.array([profile(mu) for mu in scan["grid"]]).T
+        assert t[0] == cap and t[-1] < cap
+        np.testing.assert_allclose(scan["delta_2nll"], q - profile(best)[1], atol=1.e-7, rtol=0.)
+        assert np.all((0. <= np.asarray(scan["edms"])) & (np.asarray(scan["edms"]) < 5.e-9))
+
+
+@pytest.mark.parametrize("width", [10., 1.e4])
+@pytest.mark.parametrize("dense", [False, True])
+def test_release_with_a_small_wrong_sign(width, dense):
+    """A small multiplier can hide a large displacement along a flat direction."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    centre = 1. - .005*width
+
+    def loss(x):
+        a, b = (x[0]-centre)/width, x[1]
+        return .5*a*a + .6*a*b + .5*b*b
+
+    answer = solve_trust_constr(
+        loss, [1.-2.e-4, .3], [LinearConstraint({"x": 1.}, upper=1.)],
+        parms=["x", "y"], maxiter=500, compute_postfit=dense)
+    assert answer["success"]
+    assert abs(answer["x"][0]-centre) < 1.e-4*width
+    assert abs(answer["x"][1]) < 1.e-4
+    if dense:
+        assert answer["postfit"]["edm_tangent"] < 5.e-9
+    else:
+        assert answer["hess"] is None
+
+
+@pytest.mark.parametrize("case", ["budget", "stuck", "slack"])
+def test_stale_multiplier_release_budget(case, monkeypatch):
+    from rabbit_jax.constraints import solve_trust_constr
+
+    # Force a wrong-sign multiplier at a tiny slack, or well inside
+    # the bound where the sign of a small multiplier can be noise.
+    _stall_barrier(monkeypatch, -2.e-6)
+    start = [1.-1.e-9 if case != "slack" else .5]
+    points = []
+    answer = solve_trust_constr(
+        lambda x: .5*(x[0]-.5)**2, start, [LinearConstraint({"x": 1.}, upper=1.)],
+        parms=["x"], compute_postfit=False, maxiter=1 if case == "budget" else 8,
+        on_iterate=points.append)
+    assert answer["success"] == (case == "slack")
+    assert answer["nit"] == len(points) == (2 if case == "stuck" else 1)
+    if case != "slack":
+        assert "multiplier sign" in answer["message"]

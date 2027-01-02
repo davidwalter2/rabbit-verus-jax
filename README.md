@@ -435,6 +435,17 @@ after a feasibility check. The solver uses a small initial
 barrier on cold starts so a binding inequality can reach its boundary.
 The reported values, derivatives and multipliers stay in the input units.
 
+A profile scan starts each fit at the nominal point. A bound that holds
+there can become inactive as the scanned parameter moves. After a
+successful solve, Rabbit checks the sign of each multiplier against
+the nearer endpoint. For a gap below one solver unit, a wrong sign
+can be hidden by the small slack. Rabbit checks for a multiplier
+magnitude above the gradient tolerance with magnitude times squared
+gap at most 32 times that tolerance. In this case it restarts once
+with fresh slacks, using the remaining iteration budget and keeping
+all constraints. If this test still fails or there is no budget for a
+restart, Rabbit marks the fit unsuccessful.
+
 An interior solution can pass the optimizer's gradient check even when
 a bound on a narrow parameter is still several hundredths of a standard
 deviation away. If the magnitude of a multiplier times its slack exceeds
