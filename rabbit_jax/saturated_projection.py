@@ -306,6 +306,10 @@ def _scaled_residual_ok(scale, gradient, residual):
 
 
 _PRIOR_PROBES = 72
+_MAX_PRIOR_SIZE = 8192
+_BASE_SCREENS = 11 + 32 + 1
+_PRIOR_SCREEN = 2 * _PRIOR_PROBES + 64 + 1
+_EXTRA_DIRECTIONS = 8
 
 
 def _prior_scale(product, n, scale):
@@ -445,7 +449,7 @@ def _negative_curvature(product, n, scale, remaining, confirm=None):
     # Keep the original screen near the work limit. Its two scaling
     # probes, eight directions and confirmation cost at most 11 HVPs.
     # An early invariant subspace already captured the sampled spectrum.
-    if negative or used < 8 or remaining < 11 + 32 + 1:
+    if negative or used < 8 or remaining < _BASE_SCREENS:
         return negative
     # One common factor preserves eigenvalue multiplicities and keeps
     # the product scales bounded even for very large curvatures.
@@ -453,8 +457,8 @@ def _negative_curvature(product, n, scale, remaining, confirm=None):
     # The prior search is optional. Only start it with room for both
     # half-probes and the full independent confirmation. Cap storage
     # for the response matrix and Ritz basis at 4.5 MiB each.
-    required = 44 + 2 * _PRIOR_PROBES + 64 + 1
-    if negative or used < 32 or not weak or remaining < required or n > 8192:
+    required = _BASE_SCREENS + _PRIOR_SCREEN
+    if negative or used < 32 or not weak or remaining < required or n > _MAX_PRIOR_SIZE:
         return negative
     result = _prior_scale(product, n, scale)
     if result is None:
@@ -463,7 +467,7 @@ def _negative_curvature(product, n, scale, remaining, confirm=None):
     # A missing diagonal prior can split off another eigenvalue
     # from the repeated unit curvature. Allow one extra direction
     # for each such row within the remaining work and memory limits.
-    extra = min(measured_free, 8, remaining - required)
+    extra = min(measured_free, _EXTRA_DIRECTIONS, remaining - required)
     return _negative_ritz(product, rng, n, units, 64 + extra, confirm)[0]
 
 
@@ -479,11 +483,11 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     """
     from scipy.sparse.linalg import LinearOperator, cg, gmres
 
-    # Leave 44 products for both curvature screens and one for checking
+    # Leave 44 products for the first two screens and one for checking
     # the direction. Skip negligible residuals, weighting by how close
     # the inferred distance is to the limit. This is a screening rule,
     # not a bound on the conditioning of an unseen direction.
-    budget = min(1024, remaining - 45)
+    budget = min(1024, remaining - _BASE_SCREENS - 1)
     if budget <= 0:
         return True
     score = np.linalg.norm(gradient)
@@ -749,6 +753,14 @@ def _stationary(fit, block, spectral=None):
                         return True
                 return False
 
+            # A long residual search can leave room for the first two
+            # screens but hide a saddle in unequal prior units. Protect
+            # the optional third screen here, after all distance checks.
+            # Taking its cost from the residual budget can mask a weak
+            # score. Use any unspent products first, up to 217 extra.
+            if len(active) <= _MAX_PRIOR_SIZE and remaining_products >= _BASE_SCREENS:
+                remaining_products = max(remaining_products,
+                                         _BASE_SCREENS + _PRIOR_SCREEN + _EXTRA_DIRECTIONS)
             if _negative_curvature(multiply, len(active), scale, remaining_products, downhill):
                 logger.warning("Matrix-free stationarity check found negative curvature.")
                 return False

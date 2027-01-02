@@ -1950,3 +1950,108 @@ def test_weak_mode_with_internal_frozen_parameter(with_loss):
     if with_loss:
         assert len(trials) >= 2
         np.testing.assert_array_equal(trials[0], -trials[1])
+
+
+@pytest.mark.parametrize("left,rank", [(1250, 30), (1126, 60)])
+@pytest.mark.parametrize("curvature", [-1.e-5, 0., 1.])
+def test_saddle_during_long_residual_search(monkeypatch, left, rank, curvature):
+    """A long residual solve must leave room to test unequal prior units."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    rng = np.random.default_rng(17)
+    q = np.linalg.qr(rng.normal(size=(n-8, rank+1)), mode="reduced")[0]
+    d = 10.**rng.uniform(-4., 4., n-8)
+    update = np.r_[np.geomspace(10., 1.e8, rank), curvature - 1.]
+    calls, widths = 0, []
+    score = np.zeros(n)
+    score[-8:] = .001
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        z = d*v[:-8]
+        result = v.copy()
+        result[:-8] = d*(z + q @ (update * (q.T @ z)))
+        return result
+
+    def primary(op, rhs, **kwargs):
+        # The primary check also charges its own residual product.
+        for _ in range(1586-left-1):
+            op @ rhs
+        return (1.-8.e-8)*rhs, 0
+
+    def cycle(op, rhs, **kwargs):
+        # Partial solves successively resolve independent unit modes.
+        for _ in range(kwargs["restart"]+2):
+            op @ rhs
+        delta = np.zeros_like(rhs)
+        j = -1-len(widths)
+        delta[j] = rhs[j]
+        widths.append(kwargs["restart"])
+        return delta, 1
+
+    monkeypatch.setattr("scipy.sparse.linalg.cg", primary)
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product)
+    assert _stationary(fit, None) == (curvature >= 0.)
+    if curvature >= 0.:
+        assert widths[:2] == [256, 256]
+    assert calls <= 1803
+
+
+@pytest.mark.parametrize("n,left,allowance", [
+    (1025, 43, 43), (1025, 44, 261), (8192, 45, 261),
+    (8193, 45, 45), (1025, 260, 261), (1025, 300, 300),
+])
+def test_late_prior_screen_budget(monkeypatch, n, left, allowance):
+    """Only the curvature check can use extra products, after the distance check."""
+    from types import SimpleNamespace
+    import rabbit_jax.saturated_projection as projection
+
+    score = np.zeros(n)
+    score[-1] = .001
+    history = []
+    calls = 0
+
+    def product(x):
+        nonlocal calls
+        calls += 1
+        return x
+
+    def first(op, rhs, **kw):
+        for _ in range(512):
+            op @ rhs
+        return .9*rhs, 512
+
+    def correction(op, residual, gradient, *, converged, spare):
+        assert not converged
+        for _ in range(1586-left-514):
+            op @ residual
+        return residual, 0, np.ones(n)
+
+    def distance(op, gradient, step, residual, edm, remaining, threshold, **kw):
+        history.append("distance")
+        assert remaining == left == 1586-calls
+        return True
+
+    def screen(multiply, size, scale, remaining, confirm):
+        history.append("curvature")
+        assert size == n and remaining == allowance
+        for _ in range(remaining):
+            multiply(score)
+        return False
+
+    monkeypatch.setattr("scipy.sparse.linalg.cg", first)
+    monkeypatch.setattr(projection, "_retry_scaled_cg", correction)
+    monkeypatch.setattr(projection, "_negative_curvature", screen)
+    monkeypatch.setattr(projection, "_residual_distance_ok", distance)
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product)
+    assert projection._stationary(fit, None)
+    assert history == ["distance", "curvature"]
+    assert calls == 1586-left+allowance <= 1803

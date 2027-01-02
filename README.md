@@ -293,7 +293,8 @@ A small residual in each parameter can still hide a weak combination
 such as the difference between two tightly correlated rates. For an
 otherwise acceptable iterative solve, Rabbit searches the residual
 for a direction that could lower the objective. It reserves 44 products
-for the curvature checks and one to measure the direction independently.
+for the first two curvature checks and one to measure the direction
+independently.
 If 80 or more directions fit, it runs a GMRES cycle with at most
 256 directions and a 16 MiB basis. Orthogonalizing the directions
 keeps a weak component visible among strongly measured combinations.
@@ -346,9 +347,9 @@ machine epsilon times the largest probe response on that row. This
 avoids amplifying cancellation noise on measured parameters without
 a prior and keeps unused parameters harmless.
 
-This optional search requires at most 8,192 floating parameters and
-room for 209 extra products, including up to 72 probes per half,
-64 search directions and a final confirmation. A row with a nonzero
+This optional search requires at most 8,192 floating parameters.
+It uses up to 72 probes per half, 64 search directions and a final
+confirmation. A row with a nonzero
 response and no resolved prior can split another eigenvalue from
 the repeated unit curvature. When the budget permits, Rabbit allows
 one additional direction per such row, up to eight more. The three
@@ -367,7 +368,14 @@ and rejects for this weak mode only if a finite loss falls by at least
 equivalent normalizations. The three searches together use at most six
 trial loss evaluations. Running out of products during a check rejects
 the point.
-The overall limit is still 1,586. These searches can miss a saddle
+The solves, residual checks and first two curvature searches share a
+limit of 1,586 Hessian-vector products. If at least 44 remain after
+the distance checks, the optional prior search can use up to 217
+additional products, for an overall limit of 1,803. It uses any spare
+products first. This keeps a long residual search from suppressing
+the prior check. With fewer than 44 remaining, Rabbit keeps the
+original eight-direction screen within the original budget.
+These searches can miss a saddle
 outside the sampled directions. If the iterative solve is inconclusive
 and a dense Hessian fits in memory, retry with
 `--minimizerMethod trust-exact` and omit
