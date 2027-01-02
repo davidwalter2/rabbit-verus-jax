@@ -1953,7 +1953,7 @@ def test_unconfirmed_release_distance_rejects(monkeypatch, case):
     mean = start[0] - 1.e-5
 
     def solve(operator, rhs, **kwargs):
-        assert kwargs["maxiter"] == 62
+        assert kwargs["maxiter"] == 510
         if case == "nan":
             return np.full_like(rhs, np.nan), 0
         if case == "residual":
@@ -2242,3 +2242,43 @@ def test_second_tangent_projection(monkeypatch):
                              start, [cap], parms=["x", "y"], maxiter=4, compute_postfit=False)
     assert res["success"]
     np.testing.assert_allclose(res["x"], centre, atol=1.e-14, rtol=0.)
+
+
+@pytest.mark.parametrize("gap", [False, True])
+@pytest.mark.parametrize("n,edm,ok", [(280, .99e-5, True), (280, 1.01e-5, False),
+                                   (520, 1.e-9, False)])
+def test_correlated_release_distance(monkeypatch, gap, n, edm, ok):
+    """A chain with a score at its free end needs n CG iterations."""
+    import jax.numpy as jnp
+    import scipy.optimize
+    from rabbit_jax.constraints import BoundsConstraint, solve_trust_constr
+
+    # The independent differences x[i]-x[i+1], with x[n]=0, all
+    # shift by -force at the minimum. Its gain is n*force**2/2.
+    force = np.sqrt(2.*edm/n)
+
+    def loss(x):
+        return .5*(jnp.sum((x[1:]-x[:-1])**2) + x[-1]**2) + force*x[0]
+
+    # Simulate either a wrong-sign stop or a remaining gap after
+    # refinement. Keep the HVP counts from the two SciPy calls.
+    _stall_barrier(monkeypatch, [2. if gap else -2.e-6, 0.])
+    minimize = scipy.optimize.minimize
+    products = []
+
+    def record(*args, **kwargs):
+        result = minimize(*args, **kwargs)
+        products.append(result.nhev)
+        return result
+
+    monkeypatch.setattr(scipy.optimize, "minimize", record)
+    bounds = BoundsConstraint(indices=[0, 1], upper=[.01 if gap else 1.e-8, 1.])
+    result = solve_trust_constr(loss, np.zeros(n), [bounds], maxiter=4, compute_postfit=False)
+    assert result["success"] == ok
+    assert result["nit"] == len(products) == 2
+    assert result["hess"] is None
+    np.testing.assert_array_equal(result["x"], np.zeros(n))
+    # The wrong-sign check runs twice. The gap check runs only after
+    # refinement. A timed-out solve skips the final residual product.
+    cost = n + 2 if n < 510 else 511
+    assert result["nhev"] == sum(products) + (1 if gap else 2)*cost

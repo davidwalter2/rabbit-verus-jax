@@ -499,8 +499,9 @@ tolerance.
 
 For these rows Rabbit removes their multipliers from the gradient
 and estimates the distance to the free solution in objective units
-using at most 64 Hessian-vector products. A signed probe scales the
-conjugate gradient solve. An independent product checks the equation
+using at most 512 Hessian-vector products per check. A signed probe
+scales the conjugate gradient solve, which can take up to 510 iterations
+on strongly correlated parameters. An independent product checks the equation
 to relative precision `1e-6`. An estimated decrease of at least `1e-6`
 or a failed check triggers one restart with fresh slacks, allowing for
 the preconditioned row lengths. This uses the remaining iterations and
@@ -551,7 +552,7 @@ After refinement, a fit with a remaining gap must have a nonnegative
 tangent EDM below `1e-5`. Without a postfit Hessian, Rabbit checks any
 remaining gap above `1e-5` in loss units by dropping the corresponding
 multipliers and keeping the other forces, including equalities. The
-estimated decrease must be below `1e-5` using the same 64-product
+estimated decrease must be below `1e-5` using the same 512-product
 distance check as for a wrong sign. An optimizer failure, an infeasible
 solution or a budget too small to run the refinement still fails.
 

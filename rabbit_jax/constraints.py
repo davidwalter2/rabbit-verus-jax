@@ -2515,7 +2515,10 @@ def solve_trust_constr(
         try:
             # One signed probe is exact for independent parameters.
             # It is only a preconditioner. Check the actual equation
-            # separately, within the same 64-product budget.
+            # separately. Long chains of correlated parameters can need
+            # hundreds of CG iterations even for a small residual.
+            # Reserve one of 512 products for the probe and one
+            # for the independent residual check.
             signs = np.sign(r)
             scale = signs * product(signs)
             M = None
@@ -2523,7 +2526,7 @@ def solve_trust_constr(
                 scale[signs == 0.] = 1.
                 M = scipy.sparse.linalg.LinearOperator(
                     (n, n), matvec=lambda p: p / scale, dtype=np.float64)
-            step, info = scipy.sparse.linalg.cg(H, r, M=M, rtol=1.e-7, atol=0., maxiter=62)
+            step, info = scipy.sparse.linalg.cg(H, r, M=M, rtol=1.e-7, atol=0., maxiter=510)
             if info or not np.isfinite(step).all():
                 return np.inf
             if not np.linalg.norm(product(step) - r) <= 1.e-6 * norm:
