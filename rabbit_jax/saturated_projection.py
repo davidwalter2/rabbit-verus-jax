@@ -397,21 +397,62 @@ def _negative_ritz(product, rng, n, scale, steps, confirm=None):
             break
         q /= length
     small = rows @ images[:i+1].T
-    eig, vectors = np.linalg.eigh(.5 * small + .5 * small.T)
-    if not np.isfinite(eig).all():
-        raise np.linalg.LinAlgError("Non-finite projected spectrum")
-    peak = np.max(np.abs(eig))
+    negative, peak = _check_ritz(product, scale, [rows], small, confirm)
     # A small final product after a large one suggests a few measured
     # directions over a much weaker background. Only a heuristic for
     # deciding whether to spend more products on a new scaling.
     weak_tail = np.linalg.norm(images[i]) < peak / steps
+    return negative, len(rows), weak_tail
+
+
+def _long_common_ritz(product, rng, n, scale, steps, confirm):
+    """Use both work arrays for basis vectors on a longer scalar search."""
+    q = rng.normal(size=n)
+    q /= np.linalg.norm(q)
+    small = np.empty((steps, steps))
+    panels = []
+    for i in range(steps):
+        slot = i % _PRIOR_PROBES
+        if slot == 0:
+            panels.append(np.empty((min(steps-i, _PRIOR_PROBES), n)))
+        panels[-1][slot] = q
+        blocks = panels[:-1] + [panels[-1][:slot+1]]
+        q = scale * product(scale * q)
+        norm = np.linalg.norm(q)
+        # Record the symmetric projection as we go. No need to keep
+        # all the images. Use both passes to build the next direction.
+        for iteration in range(2):
+            weights = [rows @ q for rows in blocks]
+            if not iteration:
+                small[:i+1, i] = np.concatenate(weights)
+                small[i, :i] = small[:i, i]
+            for rows, w in zip(blocks, weights):
+                q -= w @ rows
+        length = np.linalg.norm(q)
+        if not np.isfinite(length) or not np.isfinite(norm):
+            raise np.linalg.LinAlgError("Non-finite Krylov vector")
+        if length <= 1.e-12 * norm:
+            break
+        q /= length
+    return _check_ritz(product, scale, blocks, small[:i+1, :i+1], confirm)[0]
+
+
+def _check_ritz(product, scale, blocks, small, confirm):
+    """Confirm a projected mode against the original Hessian and loss."""
+    eig, vectors = np.linalg.eigh(.5 * small + .5 * small.T)
+    if not np.isfinite(eig).all():
+        raise np.linalg.LinAlgError("Non-finite projected spectrum")
+    peak = np.max(np.abs(eig))
     # A measured direction can exceed a prior curvature by many
     # orders of magnitude. Screen above a roundoff floor, then check
     # cancellation in the individual terms of the true Rayleigh sum.
     cutoff = 8. * np.finfo(float).eps * peak
     if eig[0] >= -cutoff:
-        return False, len(rows), weak_tail
-    direction = scale * (vectors[:, 0] @ rows)
+        return False, peak
+    direction = vectors[:len(blocks[0]), 0] @ blocks[0]
+    if len(blocks) == 2:
+        direction += vectors[len(blocks[0]):, 0] @ blocks[1]
+    direction *= scale
     image = product(direction)
     curvature = direction @ image
     if not np.isfinite(curvature):
@@ -428,7 +469,7 @@ def _negative_ritz(product, rng, n, scale, steps, confirm=None):
         # can lift a flat direction just below zero. Resolve these weak
         # modes against the objective before calling them saddles.
         negative = confirm(direction, curvature)
-    return negative, len(rows), weak_tail
+    return negative, peak
 
 
 def _negative_curvature(product, n, scale, remaining, confirm=None):
@@ -460,11 +501,26 @@ def _negative_curvature(product, n, scale, remaining, confirm=None):
     # half-probes and the full independent confirmation. Cap storage
     # for the response matrix and Ritz basis at 4.5 MiB each.
     required = _BASE_SCREENS + _PRIOR_SCREEN
-    if negative or used < 32 or not weak or remaining < required or n > _MAX_PRIOR_SIZE:
+    if negative or used < 32 or remaining < required or n > _MAX_PRIOR_SIZE:
         return negative
-    result = _prior_scale(product, n, scale)
+    probes = 0
+
+    def sample(v):
+        nonlocal probes
+        probes += 1
+        return product(v)
+
+    result = _prior_scale(sample, n, scale) if weak else None
     if result is None:
-        return False
+        # The 32 common-scale directions may not resolve more than a
+        # few dozen measured modes. When the prior units are unavailable,
+        # try a longer common-scale search within the unused allowance.
+        # Protect the full final residual cycle, including its check.
+        cap = _PRIOR_SCREEN + _EXTRA_DIRECTIONS
+        if remaining < _BASE_SCREENS + cap + _RESIDUAL_EXTENSION // 2:
+            return False
+        directions = min(2 * _PRIOR_PROBES, cap - probes - 1)
+        return _long_common_ritz(product, rng, n, scale.min(), directions, confirm)
     units, measured_free = result
     # A missing diagonal prior can split off another eigenvalue
     # from the repeated unit curvature. Allow one extra direction

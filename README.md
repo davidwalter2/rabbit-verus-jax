@@ -377,6 +377,19 @@ the repeated unit curvature. When the budget permits, Rabbit allows
 one additional direction per such row, up to eight more. The three
 curvature searches together use at most 261 products.
 
+With many measured directions, 32 common-scale steps can end before
+a negative mode becomes visible. The last product can still be large,
+or the half-probes can fail to isolate the priors. In either case, if
+both searches reached their limits and at least 520 products were
+available when the curvature checks began, Rabbit can use a longer
+common-scale search instead of the prior-scaled search. The same
+8,192-parameter limit applies. This keeps 259 products available
+for the final residual cycle. The longer search has at most 144
+directions, reduced as needed to fit the half-probes and confirmation
+within the 261 products. It stores two blocks of at most 72 vectors
+each and computes the projected matrix as it goes. Each block uses
+at most 4.5 MiB.
+
 Every candidate needs a negative projected eigenvalue and an independent
 negative curvature measurement in fit coordinates, both beyond eight
 machine epsilons times the largest absolute projected eigenvalue. A
@@ -392,7 +405,7 @@ trial loss evaluations. Running out of products during a check rejects
 the point.
 The solves, initial residual checks and first two curvature searches
 share a limit of 1,586 Hessian-vector products. If at least 44 remain
-after the distance checks, the optional prior search can use up to
+after the distance checks, the optional third search can use up to
 217 additional products. The overall ceiling is 1,803 without the
 residual extension and 2,321 with it. The curvature screens take
 priority over the last residual cycle. If that cycle is possible,

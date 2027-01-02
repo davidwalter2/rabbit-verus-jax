@@ -2375,3 +2375,147 @@ def test_unused_curvature_products(monkeypatch, extra, spare, negative, ok, dupl
     assert widths == [256, 256, 162, 256, 256] + ([min(256, spare-3)] if last else [])
     assert calls == 2321 - spare + (min(259, spare) if last else 0)
     np.testing.assert_array_equal(original, score)
+
+
+@pytest.mark.parametrize("rank,power", [(72, 6), (128, 4)])
+@pytest.mark.parametrize("curvature", [-2., -1.e-5, 0., 1.])
+def test_many_measured_directions(rank, power, curvature):
+    """The score misses the exceptional direction even for a true saddle."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    rng = np.random.default_rng(623)
+    q = np.linalg.qr(rng.normal(size=(n-1, rank+1)), mode="reduced")[0]
+    weights = np.r_[np.geomspace(10., 10.**power, rank), curvature-1.]
+    score = np.zeros(n)
+    score[-1] = .001
+    calls = losses = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        out = v.copy()
+        out[:-1] += q @ (weights * (q.T @ v[:-1]))
+        return out
+
+    def loss(x):
+        nonlocal losses
+        losses += 1
+        coeff = q.T @ x[:-1]
+        return 1. + x @ score + .5*(x @ x + (weights * coeff) @ coeff)
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool), x=np.zeros(n),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product, loss_val=loss)
+    witness = np.r_[q[:, -1], 0.]
+    np.testing.assert_allclose(loss(witness), 1. + .5*curvature, rtol=0., atol=1.e-10)
+    losses = 0
+    assert _stationary(fit, None) == (curvature >= 0.)
+    assert calls <= 2 + 261  # One CG iteration and one residual product.
+    assert losses <= 6
+    if curvature == -1.e-5 and power == 6:
+        assert losses
+    np.testing.assert_array_equal(fit.x, np.zeros(n))
+
+
+@pytest.mark.parametrize("n,available,probes,width", [
+    (1025, 519, 0, 0), (1025, 519, 72, 0), (8193, 520, 0, 0),
+    (1025, 520, 0, 144), (8192, 520, 24, 144), (8192, 520, 72, 144),
+    (8192, 520, 144, 72), (8192, 1300, 144, 72),
+])
+def test_long_common_budget(monkeypatch, n, available, probes, width):
+    """Protect all 259 products of the final residual cycle, including its check."""
+    from rabbit_jax import saturated_projection as sp
+
+    calls = 0
+    scale = np.linspace(.25, 1., n)
+
+    # Compute both sign probes for the largest cases.
+    initial = scale if n < 8192 else None
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        return v / scale**2
+
+    def first(f, rng, size, units, steps, confirm):
+        for _ in range(steps+1):
+            f(scale)
+        return False, steps, probes > 0
+
+    def estimate(f, size, units):
+        assert probes > 0
+        for _ in range(probes):
+            f(scale)
+        return None
+
+    def extended(f, rng, size, units, steps, confirm):
+        assert steps == width and width > 0 and units == .25
+        assert size == n and confirm is callback
+        for _ in range(steps+1):
+            f(scale)
+        return True
+
+    def callback(direction, curvature):
+        pytest.fail("unexpected confirmation in stub")
+
+    monkeypatch.setattr(sp, "_negative_ritz", first)
+    monkeypatch.setattr(sp, "_prior_scale", estimate)
+    monkeypatch.setattr(sp, "_long_common_ritz", extended)
+    assert sp._negative_curvature(product, n, initial, available, callback) == bool(width)
+    assert calls == (44 if initial is None else 42) + probes + (width+1 if width else 0)
+    assert calls <= 261 and available - calls >= 259
+
+
+@pytest.mark.parametrize("mode", ["strong", "weak", "uphill", "roundoff", "nonfinite"])
+def test_long_common_confirmation(mode):
+    """Repeat the original-coordinate curvature and weak-mode loss checks."""
+    from rabbit_jax.saturated_projection import _long_common_ritz
+
+    calls = confirmations = 0
+    n = 160
+    diagonal = np.linspace(.5, 1., n)
+    diagonal[-1] = -1. if mode == "strong" else -1.e-9
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        result = diagonal * v
+        if mode == "nonfinite" and calls == 73:
+            result[-1] = np.inf
+        if mode == "roundoff" and calls == 97:
+            return v
+        return result
+
+    def confirm(direction, curvature):
+        nonlocal confirmations
+        confirmations += 1
+        np.testing.assert_allclose(curvature, direction @ (diagonal*direction), rtol=1.e-12)
+        return mode == "weak"
+
+    args = (product, np.random.default_rng(3), n, .5, 96, confirm)
+    if mode == "nonfinite":
+        with np.errstate(invalid="ignore"), pytest.raises(np.linalg.LinAlgError):
+            _long_common_ritz(*args)
+        assert calls == 73
+    else:
+        assert bool(_long_common_ritz(*args)) == (mode in ("strong", "weak"))
+        assert calls == 97
+    assert confirmations == int(mode in ("weak", "uphill"))
+
+
+@pytest.mark.parametrize("sign", [-1., 1.])
+def test_long_common_invariant_subspace(sign):
+    """A single Krylov direction can already span the sampled space."""
+    from rabbit_jax.saturated_projection import _long_common_ritz
+
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        return sign*v
+
+    assert bool(_long_common_ritz(product, np.random.default_rng(1), 1025, .5, 144, None)) == (sign < 0.)
+    assert calls == 1 + int(sign < 0.)
