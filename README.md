@@ -340,7 +340,9 @@ the last product has norm below 1/32 of the largest absolute Ritz
 value in the second search, Rabbit can also look for unequal prior
 scales. It probes each half of the parameters and combines responses
 that nearly cancel on the opposite half. For a diagonal plus low-rank
-Hessian, this can reveal the diagonal part. These estimates only
+Hessian, this can reveal the diagonal part. A coordinate with zero
+estimated response keeps its earlier scale, so an unused parameter
+does not discard information from the others. These estimates only
 choose units for up to 64 additional search directions. This optional
 search requires at most 8,192 floating parameters and room for all
 209 extra products, including up to 72 probes per half and a final

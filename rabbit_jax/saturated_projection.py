@@ -353,9 +353,15 @@ def _prior_scale(product, n, scale):
             if not np.all(denom > 0.):
                 return None
             estimate[active] = np.sum(a*b, axis=1) / denom
-    if not np.isfinite(estimate).all() or not np.all(estimate):
+    if not np.isfinite(estimate).all():
         return None
-    return np.sqrt(scale) / np.sqrt(np.abs(estimate))
+    # A parameter absent from the model has no response at all.
+    # Leave it in the original probe units and still use the
+    # information from the other coordinates.
+    units = scale.copy()
+    present = estimate != 0.
+    units[present] = np.sqrt(scale[present]) / np.sqrt(np.abs(estimate[present]))
+    return units
 
 
 def _negative_ritz(product, rng, n, scale, steps, confirm=None):

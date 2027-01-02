@@ -1511,9 +1511,12 @@ def test_residual_cycle_counts_every_product(monkeypatch):
         _residual_distance_ok(op, residual, step, residual, 8.e-6, 127, 1.e-5)
 
 
-@pytest.mark.parametrize("rank,spread", [(3, 0), (10, 4), (60, 0), (60, 4)])
+@pytest.mark.parametrize("rank,spread,inactive", [
+    (3, 0, False), (10, 4, False), (60, 0, False), (60, 4, False),
+    (10, 4, True), (60, 0, True), (60, 4, True),
+])
 @pytest.mark.parametrize("exceptional", [-1.e-5, 0., 1.])
-def test_saddle_in_different_prior_units(rank, spread, exceptional):
+def test_saddle_in_different_prior_units(rank, spread, exceptional, inactive):
     """A diagonal change of coordinates leaves the inertia unchanged."""
     from types import SimpleNamespace
     from rabbit_jax.saturated_projection import _stationary
@@ -1522,6 +1525,11 @@ def test_saddle_in_different_prior_units(rank, spread, exceptional):
     rng = np.random.default_rng(17)
     q = np.linalg.qr(rng.normal(size=(n-1, rank+1)), mode="reduced")[0]
     d = 10.**rng.uniform(-spread, spread, n-1)
+    if inactive:
+        # Keep the specified spectrum on the remaining coordinates.
+        d[0] = 0.
+        q[0] = 0.
+        q[1:] = np.linalg.qr(q[1:], mode="reduced")[0]
     update = np.r_[np.geomspace(10., 1.e8, rank), exceptional - 1.]
     score = np.zeros(n)
     score[-1] = .001
@@ -1597,7 +1605,8 @@ def test_prior_search_limits(monkeypatch, n, left, weak, used, extra):
 
 
 @pytest.mark.parametrize("rank,calls", [(0, 24), (5, 48), (30, 96), (60, 144), (100, 72)])
-def test_cross_block_prior_scale(rank, calls):
+@pytest.mark.parametrize("inactive", [False, True])
+def test_cross_block_prior_scale(rank, calls, inactive):
     from rabbit_jax.saturated_projection import _prior_scale
 
     n = 1025
@@ -1605,6 +1614,8 @@ def test_cross_block_prior_scale(rank, calls):
     u = rng.normal(size=(n, rank))/np.sqrt(n)
     d = 10.**rng.uniform(-2., 2., n)
     samples = 0
+    if inactive:
+        d[0] = 0.
 
     def product(v):
         nonlocal samples
@@ -1613,13 +1624,17 @@ def test_cross_block_prior_scale(rank, calls):
         return d*(z + u @ (u.T @ z))
 
     initial = np.ones(n)
+    initial[0] = .75
+    original = initial.copy()
     scale = _prior_scale(product, n, initial)
     assert samples == calls
-    np.testing.assert_array_equal(initial, np.ones(n))
+    np.testing.assert_array_equal(initial, original)
     if rank in (0, 100):
         assert scale is None
     else:
-        np.testing.assert_allclose(scale*d, 1., rtol=1.e-9)
+        if inactive:
+            assert scale[0] == initial[0]
+        np.testing.assert_allclose((scale*d)[d != 0.], 1., rtol=1.e-9)
 
 
 @pytest.mark.parametrize("noise,leak,ok", [
