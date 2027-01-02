@@ -529,25 +529,31 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     if width >= 80:
         search = LinearOperator((len(step), len(step)), matvec=counted, dtype=np.float64)
     previous = []
+    pair = None
     cycles = 12
     for attempt in range(cycles):
-        if width >= 80:
-            tolerance = min(tolerance, 1.e-6 * residual_norm)
-            direction, info = gmres(search, residual, restart=width, maxiter=1,
-                                    atol=tolerance, rtol=0.)
+        if pair is not None:
+            # Test the exact contrast directly on the updated residual.
+            # Projecting it could mix the measured modes back in.
+            direction = pair
         else:
-            direction, info = cg(operator, residual, maxiter=budget, atol=tolerance, rtol=0.)
-        peak = np.max(np.abs(direction))
-        if info < 0 or not 0. < peak < np.inf:
-            return False
-        direction = direction / peak
-        # A partial solve can point back along a mode already tested.
-        # Subtract its H-projection using stored products. The line
-        # gain below uses a fresh product on the resulting direction
-        # and does not assume exact conjugacy.
-        with np.errstate(over="raise", invalid="raise", divide="raise"):
-            for p, hp, cost in previous:
-                direction = direction - p * ((hp @ direction) / cost)
+            if width >= 80:
+                tolerance = min(tolerance, 1.e-6 * residual_norm)
+                direction, info = gmres(search, residual, restart=width, maxiter=1,
+                                        atol=tolerance, rtol=0.)
+            else:
+                direction, info = cg(operator, residual, maxiter=budget, atol=tolerance, rtol=0.)
+            peak = np.max(np.abs(direction))
+            if info < 0 or not 0. < peak < np.inf:
+                return False
+            direction = direction / peak
+            # A partial solve can point back along a mode already tested.
+            # Subtract its H-projection using stored products. The line
+            # gain below uses a fresh product on the resulting direction
+            # and does not assume exact conjugacy.
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                for p, hp, cost in previous:
+                    direction = direction - p * ((hp @ direction) / cost)
         # CG and GMRES still use the strict curvature guard. A new
         # projected direction can fall in the null space, so inspect
         # its fresh, budgeted product here before testing the sign.
@@ -577,7 +583,7 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
             current += .5 * gain * gain
             if not 0. <= current < threshold:
                 return False
-            if info == 0 or width < 80 or attempt + 1 == cycles:
+            if pair is not None or info == 0 or width < 80 or attempt + 1 == cycles:
                 break
             # Charge the independent product. After two partial cycles
             # leave room for a further pair if both can use at least
@@ -590,7 +596,17 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
             if attempt == 1 and pair_width >= 80:
                 width = min(width, pair_width)
             if width < 80:
-                break
+                # A trace of a measured combination in a partial direction
+                # can hide the gain along a difference of two rates. If two
+                # entries dominate, spend one unused product on the exact
+                # signed pair. A zero balance still leaves the one
+                # independent product reserved before entering the loop.
+                if budget < 0:
+                    break
+                mask = np.abs(direction) >= .5 * np.max(np.abs(direction))
+                if np.count_nonzero(mask) != 2:
+                    break
+                pair = np.where(mask, np.sign(direction), 0.)
             residual = residual - (force / curvature) * image
             residual_norm = np.linalg.norm(residual)
             if not np.isfinite(residual_norm):

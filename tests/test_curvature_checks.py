@@ -1954,7 +1954,8 @@ def test_weak_mode_with_internal_frozen_parameter(with_loss):
 
 @pytest.mark.parametrize("left,rank", [(1250, 30), (1126, 60)])
 @pytest.mark.parametrize("curvature", [-1.e-5, 0., 1.])
-def test_saddle_during_long_residual_search(monkeypatch, left, rank, curvature):
+@pytest.mark.parametrize("with_loss", [False, True])
+def test_saddle_during_long_residual_search(monkeypatch, left, rank, curvature, with_loss):
     """A long residual solve must leave room to test unequal prior units."""
     from types import SimpleNamespace
     from rabbit_jax.saturated_projection import _stationary
@@ -1997,7 +1998,23 @@ def test_saddle_during_long_residual_search(monkeypatch, left, rank, curvature):
     fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
                           minimizer_result=SimpleNamespace(fun=1.),
                           loss_val_grad=lambda: (1., score), loss_hessp=product)
+    losses = []
+
+    def loss(x):
+        z = d*x[:-8]
+        weights = q.T @ z
+        quadratic = z @ z + weights @ (update*weights) + x[-8:] @ x[-8:]
+        losses.append(1. + score @ x + .5*quadratic)
+        return losses[-1]
+
+    if with_loss:
+        fit.x = np.zeros(n)
+        fit.loss_val = loss
     assert _stationary(fit, None) == (curvature >= 0.)
+    if with_loss:
+        assert len(losses) <= 6 and np.all(fit.x == 0.)
+        if curvature < 0.:
+            assert losses and min(losses) <= 1. - 5.e-6
     if curvature >= 0.:
         assert widths[:2] == [256, 256]
     assert calls <= 1803
@@ -2055,3 +2072,55 @@ def test_late_prior_screen_budget(monkeypatch, n, left, allowance):
     assert projection._stationary(fit, None)
     assert history == ["distance", "curvature"]
     assert calls == 1586-left+allowance <= 1803
+
+
+@pytest.mark.parametrize("sign", [-1., 1.])
+@pytest.mark.parametrize("gain,spare,fault,ok", [
+    (1.95e-6, True, "", True), (2.5e-6, True, "", False),
+    (2.5e-6, False, "", True), (1.95e-6, True, "nonfinite", False),
+    (1.95e-6, True, "negative", False), (1.95e-6, True, "zero", False),
+])
+def test_last_residual_pair(monkeypatch, sign, gain, spare, fault, ok):
+    """One normal component can hide a significant two-rate contrast."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    n = 1025
+    pair, normal, step = np.zeros((3, n))
+    pair[[17, 811]] = [1., sign]
+    normal[[17, 811]] = [1., -sign]
+    step[0] = .004
+    weak = 2.**-30
+    residual = np.sqrt(weak*gain)*pair
+    original = residual.copy()
+    counted = []
+
+    def product(v):
+        counted.append("regular")
+        return v + (.5*(weak-1.)*(pair @ v))*pair
+
+    def check(v):
+        counted.append("pair")
+        np.testing.assert_array_equal(v, pair)
+        if fault == "nonfinite":
+            return np.full(n, np.nan)
+        if fault == "negative":
+            return -v
+        if fault == "zero":
+            return np.zeros(n)
+        return weak*v
+
+    def cycle(op, rhs, **kw):
+        assert kw["restart"] == 81
+        for _ in range(83-int(spare)):
+            op @ rhs
+        # Normal leakage contributes four times the true pair curvature.
+        # This line earns gain/5. The exact pair then earns 16*gain/25.
+        return pair + 2.**-14 * normal, 1
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    op = LinearOperator((n, n), matvec=product, dtype=float)
+    assert _residual_distance_ok(op, step+residual, step, residual, 8.e-6, 128,
+                                 1.e-5, projected_product=check) == ok
+    assert counted == ["regular"]*(84-int(spare)) + ["pair"]*int(spare)
+    np.testing.assert_array_equal(original, residual)

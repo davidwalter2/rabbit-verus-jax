@@ -317,8 +317,14 @@ checks in force.
 The gains count toward the same threshold. After two partial cycles
 Rabbit can divide the remaining work between two more. Short cycles
 can leave room for further attempts, up to 12 cycles in total. The
-saved directions and products share the 16 MiB basis limit. The
-search uses at most 1,025 products including the independent checks.
+saved directions and products share the 16 MiB basis limit. A small
+admixture of a strongly measured rate can hide a weak difference of
+two rates. If there is no space for another cycle and exactly two
+entries of the last direction have at least half its peak magnitude,
+Rabbit can spend one unused product on that signed pair with equal
+magnitudes. It checks the gain against the updated residual, without
+projecting this pair onto the earlier directions. The search uses at
+most 1,025 products including the independent checks.
 With less space or fewer products at the start, Rabbit uses at most
 1,024 conjugate gradient
 iterations targeting the same floor or half the residual norm,
