@@ -1326,3 +1326,43 @@ def test_narrow_inequality_refinement_row_units():
         result.v[0][1] = np.nan
         with pytest.raises(ValueError, match="Non-finite"):
             _barrier_refinement(*args)
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("mode", ["refit", "reload"])
+def test_frozen_equality_in_shifted_coordinates(power, mode):
+    """Cancellation occurs in physical coordinates even at a zero internal point."""
+    from types import SimpleNamespace
+
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+    from rabbit_jax.fitter import JaxFitter
+
+    unit = 2.**power
+    names = ["p", "q", "r", "t"]
+    frozen = np.array([True, True, True, False])
+    equality = LinearConstraint(dict(p=unit, q=unit, r=-unit), lower=0., upper=0.)
+    point = np.zeros(4)
+    fit = SimpleNamespace(x=point, frozen_mask=frozen, parms=names, constraints=[equality])
+    for error in (0., 1.e-8):
+        offsets = jnp.array([.1, .2, .3+error, 0.])
+        fit._to_physical_x = lambda x: x+offsets
+
+        def solve():
+            return solve_trust_constr(
+                lambda x: .5*(x[3]-.25)**2, point, [equality], parms=names,
+                floating_mask=~frozen, to_physical=fit._to_physical_x, coordinatewise=True)
+
+        if mode == "reload":
+            if error:
+                with pytest.raises(ValueError, match="violates a hard constraint"):
+                    JaxFitter._check_saved_constraint_point(fit)
+            else:
+                JaxFitter._check_saved_constraint_point(fit)
+        elif error:
+            with pytest.raises(ValueError, match="VIOLATED"):
+                solve()
+        else:
+            out = solve()
+            assert out["success"]
+            np.testing.assert_allclose(out["x"], [0., 0., 0., .25], atol=1.e-10)

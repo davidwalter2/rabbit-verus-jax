@@ -3728,7 +3728,7 @@ class JaxFitter(ObservableUncertaintyMixin, UnconstrainedMinimizerMixin):
             # of an unrelated bound at the other end of the interval.
             jac = np.asarray(jax.jacrev(values)(point))
             tol = _constraint_feasibility_tol(
-                current, jac, np.asarray(point), ~self.frozen_mask, comp.lower, comp.upper)
+                current, jac, np.asarray(point), ~self.frozen_mask, comp, self._to_physical_x)
             if not np.all(violation <= tol):
                 raise ValueError("Saved point violates a hard constraint. Refit without --noFit.")
 

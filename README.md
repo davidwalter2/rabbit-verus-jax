@@ -406,6 +406,9 @@ initial derivative it considers the value, the nearest nonzero bound
 and the size of individual terms before cancellation. Feasibility
 checks at frozen and saved points include a roundoff allowance of
 `1e-12` times the sum of `|xᵢ ∂c/∂xᵢ|`, including frozen coordinates.
+When coordinates differ, the check takes the larger of the sums in
+fitter and physical coordinates. An additive offset can make individual
+terms nonzero even at a fitted value of zero.
 This allows a relation such as `0.1 + 0.2 − 0.3 = 0` without giving
 a small constraint an absolute tolerance in unrelated units.
 A row such as `x² ≤ 1` stays in the fit at `x = 0`.

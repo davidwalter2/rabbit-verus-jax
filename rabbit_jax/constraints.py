@@ -850,20 +850,28 @@ def validate_minimizer_method(method: str, has_constraints: bool) -> None:
         )
 
 
-def _constraint_term_sizes(jac, point):
-    """Row scale before cancellation, including the frozen coordinates."""
-    sizes = np.abs(jac) @ np.abs(point)
+def _constraint_term_sizes(jac, point, comp, to_physical, rows=slice(None)):
+    """Scale before cancellation in both fitter and physical coordinates."""
+    sizes = np.abs(jac[rows]) @ np.abs(point)
+    if to_physical is not None:
+        # A zero fitted coordinate can represent a nonzero physical
+        # value. Only flat starting rows and feasibility checks need
+        # this scale, never the optimizer's iterative Jacobian calls.
+        physical = to_physical(jnp.asarray(point, dtype=jnp.float64))
+        if not np.array_equal(physical, point):
+            direct = jax.jacrev(lambda x: comp.values(x)[rows])(physical)
+            sizes = np.maximum(sizes, np.abs(np.asarray(direct)) @ np.abs(np.asarray(physical)))
     if not np.isfinite(sizes).all():
         raise ValueError("Non-finite constraint evaluation scale")
     return sizes
 
 
-def _constraint_feasibility_tol(values, jac, point, floating, lower, upper):
+def _constraint_feasibility_tol(values, jac, point, floating, comp, to_physical):
     """Test in the original units, independently of solver normalization."""
     slope = np.max(np.abs(jac[:, floating]), axis=1, initial=0.)
-    nearest = np.clip(values, lower, upper)
+    nearest = np.clip(values, comp.lower, comp.upper)
     size = np.maximum(np.abs(values), np.abs(nearest))
-    size = np.maximum(size, _constraint_term_sizes(jac, point))
+    size = np.maximum(size, _constraint_term_sizes(jac, point, comp, to_physical))
     tol = 1.e-8*slope + 1.e-12*size
     if not np.isfinite(tol).all():
         raise ValueError("Non-finite constraint feasibility tolerance")
@@ -2151,7 +2159,7 @@ def solve_trust_constr(
         flat = ~np.any(initial_jac[:, fmask] != 0., axis=1)
         term_sizes = np.zeros_like(initial_values)
         if flat.any():
-            term_sizes[flat] = _constraint_term_sizes(initial_jac[flat], x_init)
+            term_sizes[flat] = _constraint_term_sizes(initial_jac, x_init, comp, to_physical, flat)
         initial_jac[:, ~fmask] = 0.
         if not np.isfinite(initial_values).all():
             raise ValueError("Non-finite initial constraint values")
@@ -2544,7 +2552,7 @@ def solve_trust_constr(
         if not np.isfinite(c_final).all():
             raise ValueError("Non-finite final constraint values")
         if out["success"] and np.any(violations > 0.):
-            tol = _constraint_feasibility_tol(c_final, J_final, x_curr, fmask, comp.lower, comp.upper)
+            tol = _constraint_feasibility_tol(c_final, J_final, x_curr, fmask, comp, to_physical)
             if not np.all(violations <= tol):
                 out.update(success=False, status=4, message="Final point violates a hard constraint.")
                 logger.warning("[minimize] %s", out["message"])
