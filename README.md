@@ -590,6 +590,12 @@ keeps all constraints. With no budget left, a failed check after the
 restart, or a remaining decrease of at least `1e-5` on these rows
 after the restart, Rabbit marks the fit unsuccessful.
 
+A barrier refinement can reverse a multiplier so that it points
+toward an infinite endpoint. If no finite gap triggers a correction,
+Rabbit checks the signs again in the refined coordinates, using the
+same `1e-5` distance limit. A failed check requires a verified local
+correction within the remaining iterations. Otherwise the fit fails.
+
 On a warm start with one releasing inequality, a full restart with
 fresh slacks can move a narrow parameter far from a nearby minimum.
 If the warm solve succeeded but the row still needs release after

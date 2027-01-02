@@ -3257,3 +3257,42 @@ def test_second_correction_with_frozen_offset(monkeypatch, power, side):
     assert abs(points[-1][2]) < 1.e-9
     assert abs(result["x"][0]) <= np.spacing(abs(anchor))
     assert result["multipliers"][0]*unit == pytest.approx(side*.25)
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+@pytest.mark.parametrize("precondition", [False, True])
+@pytest.mark.parametrize("edm,budget,success", [
+    (.99e-5, 2, True), (1.01e-5, 2, False), (1.01e-5, 3, True),
+])
+def test_wrong_sign_after_refinement(monkeypatch, side, precondition, edm, budget, success):
+    """A multiplier can reverse on refinement and point to an infinite bound."""
+    import scipy.optimize
+    from rabbit.preconditioner import Preconditioner
+    from rabbit_jax.constraints import solve_trust_constr
+
+    minimize = scipy.optimize.minimize
+    slopes = []
+
+    def stalled(*args, **kwargs):
+        kwargs["options"] = dict(kwargs["options"], maxiter=1)
+        result = minimize(*args, **kwargs)
+        result.status, result.success = 2, True
+        slopes.append(result.jac[0][0, 0])
+        result.v[0][0] = 64. if len(slopes) == 1 else -1.
+        return result
+
+    monkeypatch.setattr(scipy.optimize, "minimize", stalled)
+    start = np.array([0.])
+    pc = Preconditioner.from_hessian(np.array([[4.]]), start, [[0]]) if precondition else None
+    target = -side*np.sqrt(2.*edm)
+    points = []
+    fit = solve_trust_constr(
+        lambda x: .5*(x[0]-target)**2, start, [LinearConstraint({"x": side}, upper=.1)],
+        parms=["x"], preconditioner=pc, compute_postfit=False, maxiter=budget,
+        on_iterate=points.append)
+    assert len(slopes) == 2 and abs(slopes[1]) < abs(slopes[0])/4.
+    assert fit["success"] == success
+    assert fit["nit"] == len(points) == budget
+    np.testing.assert_allclose(fit["x"], [target if budget == 3 else 0.], atol=1.e-15)
+    if not success:
+        assert fit["status"] == 0 and "multiplier sign" in fit["message"]

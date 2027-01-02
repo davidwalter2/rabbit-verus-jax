@@ -2513,7 +2513,7 @@ def solve_trust_constr(
         except (np.linalg.LinAlgError, FloatingPointError):
             return np.inf
 
-    def _stalled_at_bound(limit):
+    def _stalled_at_bound(limit, pc=preconditioner):
         """Identify multipliers that can hide a genuine displacement."""
         if last_live is None or not last_res.v:
             return None
@@ -2541,7 +2541,7 @@ def solve_trust_constr(
         # The force can still be material even away from the bound.
         suspect[wrong] = (force > np.sqrt(tol)) & (
             (last_res.status == 2) | (force*fraction <= np.sqrt(32.*tol)))
-        if not suspect.any() or _release_distance(suspect, preconditioner) < limit:
+        if not suspect.any() or _release_distance(suspect, pc) < limit:
             return None
         return suspect
 
@@ -2956,6 +2956,7 @@ def solve_trust_constr(
             logger.warning("[minimize] %s", last_res.message)
 
     if has_constraints and last_res.success and not corrected and np.any(lower < upper):
+        stalled = False
         scales = _barrier_refinement(last_res, lower, upper, last_live)
         if scales is not None and total_nit < maxiter:
             # A single correction with the same objective and bounds,
@@ -2964,9 +2965,19 @@ def solve_trust_constr(
             _solve_once("cold", None, maxiter-total_nit, False, refined=refined)
             if last_res.success:
                 scales = _barrier_refinement(last_res, lower, upper, last_live)
+                # A new multiplier can point to the missing endpoint
+                # of a one-sided interval. It then has no finite gap
+                # for the barrier test. Check it in this solve's units.
+                if scales is None:
+                    stalled = _stalled_at_bound(_BARRIER_EDM_TOL, refined) is not None
         unresolved = last_res.success and scales is not None
-        if unresolved and total_nit < maxiter:
+        if (unresolved or stalled) and total_nit < maxiter:
             corrected = _polish_inequality()
+        if stalled and not corrected:
+            last_res.success = False
+            last_res.status = 0
+            last_res.message = "Unresolved multiplier sign after barrier refinement."
+            logger.warning("[minimize] %s", last_res.message)
 
     # Final loss, gradient, optional dense Hessian, and optional postfit KKT analysis
     eff_compute_hessian = (
