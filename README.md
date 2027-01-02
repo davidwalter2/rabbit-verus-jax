@@ -435,8 +435,20 @@ deviation away. If the magnitude of a multiplier times its slack exceeds
 `1e-8`, the solver makes one further attempt with tighter barrier and
 gradient settings. It scales the variables using the local barrier
 curvature, after any requested preconditioning. This uses the remaining
-iteration budget and requires no dense Hessian. A fit that exhausts its
-budget with unresolved inequalities is marked unsuccessful.
+iteration budget and requires no dense Hessian. If a single inequality
+still fails the test, the fit can spend one remaining iteration on a
+local Newton step to the bound or into the interior. This uses at most
+66 Hessian-vector products. The fit checks the step size, feasibility,
+loss, multiplier sign and gradient at the trial point before accepting it.
+The displacement must be below one local standard deviation. For a
+predicted gain or quadratic step cost of at least `1e-5`, the observed
+gain must reach at least half of the prediction.
+
+Small errors in a multiplier can leave an apparent gap at a minimum.
+After refinement, a fit with a remaining gap must have a nonnegative
+tangent EDM below `1e-5`. Without a postfit Hessian, the remaining gap
+must be at most `1e-5` in loss units. An optimizer failure, an infeasible
+solution or a budget too small to run the refinement still fails.
 
 By default, the fit and covariance recovery count a bound as reached
 within `1e-5` of its local unconstrained standard deviation. If the

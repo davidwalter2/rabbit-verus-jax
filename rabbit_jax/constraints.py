@@ -1954,7 +1954,10 @@ class _RefinedCoordinates:
         return self.scale*self.base.hessp_to_internal(self.scale*p, product)
 
 
-def _barrier_refinement(result, lower, upper, live):
+_BARRIER_EDM_TOL = 1.e-5
+
+
+def _barrier_refinement(result, lower, upper, live, limit=1.e-8):
     """Return local variable scales when an inequality has a large duality gap.
 
     SciPy tests the Lagrangian gradient in scaled slack variables. For a
@@ -1970,9 +1973,9 @@ def _barrier_refinement(result, lower, upper, live):
         raise ValueError("Non-finite constraint multipliers")
     gap = np.abs(result.constr[0] - np.where(v < 0., lo, hi))
     valid = (lo < hi) & (v != 0.) & (gap > 0.) & np.isfinite(gap)
-    # The default initial barrier is 1e-9. Only refine when |v|*gap
-    # exceeds 1e-8, using square roots to avoid squaring large scales.
-    valid[valid] &= np.sqrt(gap[valid])*np.sqrt(np.abs(v[valid])) > 1.e-4
+    # Use square roots to compare |v|*gap to the threshold without
+    # multiplying large scales directly.
+    valid[valid] &= np.sqrt(gap[valid])*np.sqrt(np.abs(v[valid])) > np.sqrt(limit)
     if not valid.any():
         return None
     # Scale by the largest square root of each barrier curvature
@@ -2016,7 +2019,8 @@ def solve_trust_constr(
     """Solve a constrained minimization problem with SciPy ``trust-constr`` and JAX AD.
 
     When supplied, ``on_iterate`` receives an independent copy in the same
-    parameter coordinates as ``x0``, once per SciPy iteration. The optional
+    parameter coordinates as ``x0``, once per iteration including any
+    accepted final Newton correction. The optional
     ``before_hessian`` callback receives the final point in the same coordinates
     before the dense postfit Hessian is formed. If ``to_physical`` acts on
     each coordinate independently, ``coordinatewise=True`` allows removal of
@@ -2457,7 +2461,99 @@ def solve_trust_constr(
                 break
             warm_info["legs"].append("release-step")
 
+    def _polish_inequality():
+        """Try one local Newton step after a precision-limited barrier solve."""
+        nonlocal x_curr, total_nit, total_nfev, total_njev, total_nhev
+        if last_live is None or np.count_nonzero(last_live) != 1:
+            return False
+        i = np.flatnonzero(last_live)[0]
+        c, J = solver_jac(x_curr)
+        row = J[i]
+        size = np.linalg.norm(row)
+        if not (0. < size < np.inf and lower[i] <= c[i] <= upper[i]):
+            return False
+        value, g = eval_loss_grad(x_curr)
+        total_nfev += 1
+        total_njev += 1
+
+        if not np.isfinite(value):
+            return False
+
+        def hvp(p):
+            nonlocal total_nhev
+            total_nhev += 1
+            return eval_hessp(x_curr, p)
+
+        # Use the face only if a small displacement reaches it before
+        # the quadratic minimum along its normal. Otherwise try a free
+        # step, subject to feasibility at the candidate point.
+        normal = row / size
+        end = upper[i] if g @ normal < 0. else lower[i]
+        bind = False
+        if np.isfinite(end):
+            with np.errstate(over="ignore", invalid="ignore"):
+                offset = normal * ((end - c[i]) / size)
+            if np.isfinite(offset).all():
+                initial = hvp(offset)
+                bind = 0. < offset @ initial < min(-g @ offset, 1.)
+        if not bind:
+            normal = offset = initial = np.zeros_like(g)
+
+        def tangent(v):
+            return v - normal*(normal @ v)
+
+        def matvec(v):
+            image = tangent(hvp(tangent(v)))
+            if not 0. < v @ image < np.inf:
+                raise np.linalg.LinAlgError("Invalid tangent curvature")
+            return image
+
+        H = scipy.sparse.linalg.LinearOperator((n, n), matvec=matvec, dtype=np.float64)
+        try:
+            z, failed = scipy.sparse.linalg.cg(
+                H, -tangent(g + initial), rtol=1.e-9, atol=0., maxiter=min(2*n, 64))
+        except np.linalg.LinAlgError:
+            return False
+        step = offset + tangent(z)
+        if failed or not np.isfinite(step).all():
+            return False
+        curvature = step @ hvp(step)
+        if not 0. < curvature < min(1., -2.*(g @ step)):
+            return False
+        new = x_curr + step
+        if not np.isfinite(new).all():
+            return False
+        vals, jac = solver_jac(new)
+        if not lower[i] <= vals[i] <= upper[i]:
+            return False
+        if bind and (vals[i] != end or not np.array_equal(jac[i], row)):
+            return False
+        val, score = eval_loss_grad(new)
+        total_nfev += 1
+        total_njev += 1
+        # Evaluate the true objective, multiplier sign and KKT residual.
+        # For a released row the residual is the entire score.
+        v = -(score @ normal)/size
+        if not np.isfinite(v) or (bind and np.sign(v) != np.sign(end-c[i])):
+            return False
+        # A longer correction must also realize at least half the
+        # decrease predicted by the local quadratic model.
+        predicted = -g @ step - .5*curvature
+        limit = _BARRIER_EDM_TOL if max(.5*curvature, predicted) < _BARRIER_EDM_TOL else -.5*predicted
+        if not (np.isfinite(val) and val <= value + limit and
+                np.linalg.norm(score + v*row) < 1.e-6):
+            return False
+        x_curr = new
+        last_res.v[0][0] = v
+        last_res.message = "Converged after local inequality correction."
+        total_nit += 1
+        loss_history.append(val)
+        if on_iterate is not None:
+            on_iterate(new.copy())
+        return True
+
     refined = None
+    unresolved = corrected = False
     if has_constraints and last_res.success and np.any(lower < upper):
         scales = _barrier_refinement(last_res, lower, upper, last_live)
         if scales is not None and total_nit < maxiter:
@@ -2467,11 +2563,9 @@ def solve_trust_constr(
             _solve_once("cold", None, maxiter-total_nit, False, refined=refined)
             if last_res.success:
                 scales = _barrier_refinement(last_res, lower, upper, last_live)
-        if last_res.success and scales is not None:
-            last_res.success = False
-            last_res.status = 0
-            last_res.message = "Unresolved inequality after constrained minimization."
-            logger.warning("[minimize] %s", last_res.message)
+        unresolved = last_res.success and scales is not None
+        if unresolved and total_nit < maxiter:
+            corrected = _polish_inequality()
 
     # Final loss, gradient, optional dense Hessian, and optional postfit KKT analysis
     eff_compute_hessian = (
@@ -2592,6 +2686,22 @@ def solve_trust_constr(
                 floating_mask=fmask,
                 active_tol=active_tol,
             )
+        if unresolved and out["success"]:
+            # Small errors in SciPy's multipliers can dominate the gap
+            # even at a stationary point. Prefer the measured tangent
+            # distance after refinement, or bound the gap in loss units
+            # when the caller explicitly skipped postfit curvature.
+            if refined is None:
+                bad = True  # no remaining iteration for the refinement
+            elif "postfit" in out:
+                bad = not 0. <= out["postfit"]["edm_tangent"] < _BARRIER_EDM_TOL
+            else:
+                # An accepted correction has zero gap by construction.
+                bad = not corrected and _barrier_refinement(
+                    last_res, lower, upper, last_live, _BARRIER_EDM_TOL) is not None
+            if bad:
+                out.update(success=False, status=0, message="Unresolved inequality after constrained minimization.")
+                logger.warning("[minimize] %s", out["message"])
 
     return out
 

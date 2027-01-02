@@ -1425,3 +1425,105 @@ def test_growing_slope_at_offset_equality(power, root):
     assert out["success"] and out["constr_violation"]/unit < 1.e-9
     np.testing.assert_allclose(out["x"], [root, .3], rtol=0., atol=1.e-8)
     np.testing.assert_allclose(out["postfit"]["cov_held"], np.diag([0., 1.]), atol=1.e-14)
+
+
+def _stall_barrier(monkeypatch, multiplier):
+    """Emulate an xtol stop with residual barrier forces, in both solves."""
+    import scipy.optimize
+
+    minimize = scipy.optimize.minimize
+
+    def stopped(*args, **kwargs):
+        kwargs["options"] = dict(kwargs["options"], maxiter=1)
+        res = minimize(*args, **kwargs)
+        res.status, res.success = 2, True
+        res.v[0][:] = multiplier
+        return res
+
+    monkeypatch.setattr(scipy.optimize, "minimize", stopped)
+
+
+@pytest.mark.parametrize("unit,side", [(2.**-80, -1.), (2.**60, 1.)])
+@pytest.mark.parametrize("binding,gap", [(True, 5.e-4), (True, .018), (False, 5.e-4)])
+@pytest.mark.parametrize("dense", [True, False])
+def test_stalled_cap_newton_step(monkeypatch, unit, side, binding, gap, dense):
+    """The last interior point can be close in fit units but miss the active face."""
+    import jax
+    from rabbit_jax.constraints import solve_trust_constr
+
+    width = 4.4e-5
+    target = 1. + side*width*(.1 if binding else -.1)
+    best = 1. if binding else target
+    start = [best-side*gap*width, .2003, 3.]
+    _stall_barrier(monkeypatch, side*.1/width)
+    if not dense:
+        monkeypatch.setattr(jax, "hessian", lambda *a, **k: pytest.fail("unexpected dense Hessian"))
+
+    def loss(x):
+        return .5*((x[0]-target)/width)**2 + .5*(x[1]-.2+.4*(x[0]-best)/width)**2
+
+    bounds = {"lower": unit} if side < 0. else {"upper": unit}
+    points = []
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"rate": unit}, **bounds)],
+        parms=["rate", "nuisance", "frozen"], floating_mask=[True, True, False],
+        on_iterate=points.append, compute_postfit=dense, maxiter=3)
+    assert result["success"]
+    assert result["nit"] == len(result["loss_history"]) == len(points) == 3
+    np.testing.assert_allclose(result["x"], [best, .2, 3.], rtol=0., atol=1.e-9)
+    np.testing.assert_array_equal(points[-1], result["x"])
+    v = result["multipliers"][0] * unit * width
+    assert v == pytest.approx(side*.1 if binding else 0., abs=1.e-9)
+    assert result["optimality"] < 1.e-6
+    if dense:
+        pf = result["postfit"]
+        assert pf["edm_tangent"] < 5.e-9 and bool(pf["active"]) == binding
+        assert pf["cov_held"][0, 0] == pytest.approx(0. if binding else width**2)
+    else:
+        assert result["hess"] is None and "postfit" not in result
+
+
+@pytest.mark.parametrize("dense,force,shift,ok", [
+    (True, 2.e-6, 0., True), (True, 2.e-6, .05, False),
+    (False, 2.e-6, 0., True), (False, 2.e-5, 0., False)])
+def test_residual_barrier_force(monkeypatch, dense, force, shift, ok):
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, force)
+    box = LinearConstraint(np.eye(2), upper=[1., 1.], names=["x", "y"])
+    result = solve_trust_constr(lambda x: .5*((x[0]-shift)**2+x[1]**2),
+                                [0., 0.], [box], parms=["x", "y"], compute_postfit=dense)
+    assert result["success"] == ok
+    assert result["nit"] == 2
+    if dense:
+        assert result["postfit"]["edm_tangent"] == pytest.approx(.5*shift**2)
+    else:
+        assert result["hess"] is None
+
+
+@pytest.mark.parametrize("fail", ["limit", "cg", "loss", "gradient"])
+def test_stalled_cap_refuses_unverified_step(fail, monkeypatch):
+    import jax.numpy as jnp
+    import scipy.sparse.linalg
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, 1.)
+    if fail == "cg":
+        monkeypatch.setattr(scipy.sparse.linalg, "cg", lambda op, rhs, **kw: (rhs, 1))
+
+    def loss(x):
+        # A trial ending at zero must be checked with the actual
+        # function, even if the local quadratic predicts a minimum.
+        base = .5*((x[0]-1.)**2 + x[1]**2)
+        if fail == "loss":
+            return base + jnp.where(x[0] == 0., 1., 0.)
+        if fail == "gradient":
+            return base + jnp.where(x[0] == 0., 2.*x[0], 0.)
+        return base
+
+    start = [-.125, .125]
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"x": 1.}, upper=0.)],
+        parms=["x", "y"], maxiter=2 if fail == "limit" else 3)
+    assert not result["success"] and result["nit"] == 2
+    np.testing.assert_array_equal(result["x"], start)
