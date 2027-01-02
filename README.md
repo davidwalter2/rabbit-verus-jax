@@ -323,8 +323,17 @@ two rates. If there is no space for another cycle and exactly two
 entries of the last direction have at least half its peak magnitude,
 Rabbit can spend one unused product on that signed pair with equal
 magnitudes. It checks the gain against the updated residual, without
-projecting this pair onto the earlier directions. The search uses at
-most 1,025 products including the independent checks.
+projecting this pair onto the earlier directions. The initial search
+uses at most 1,025 products including the independent checks.
+
+A short restart can run out of directions before it resolves another
+weak combination. After at least three partial cycles, if neither
+a further cycle nor the signed pair fits, Rabbit can grant a single
+extension. The gains must sum to more than one millionth of the
+distance threshold and the remaining score must still pass the
+trigger for searching. The extension allows 518 products, enough
+for two full cycles. It retains the earlier line minima, the overall
+12-cycle limit, the 80-direction minimum and the 16 MiB basis limit.
 With less space or fewer products at the start, Rabbit uses at most
 1,024 conjugate gradient
 iterations targeting the same floor or half the residual norm,
@@ -374,10 +383,11 @@ and rejects for this weak mode only if a finite loss falls by at least
 equivalent normalizations. The three searches together use at most six
 trial loss evaluations. Running out of products during a check rejects
 the point.
-The solves, residual checks and first two curvature searches share a
-limit of 1,586 Hessian-vector products. If at least 44 remain after
-the distance checks, the optional prior search can use up to 217
-additional products, for an overall limit of 1,803. It uses any spare
+The solves, initial residual checks and first two curvature searches
+share a limit of 1,586 Hessian-vector products. If at least 44 remain
+after the distance checks, the optional prior search can use up to
+217 additional products. The overall ceiling is 1,803 without the
+residual extension and 2,321 with it. Both allowances use any spare
 products first. This keeps a long residual search from suppressing
 the prior check. With fewer than 44 remaining, Rabbit keeps the
 original eight-direction screen within the original budget.

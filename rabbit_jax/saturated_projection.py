@@ -310,6 +310,8 @@ _MAX_PRIOR_SIZE = 8192
 _BASE_SCREENS = 11 + 32 + 1
 _PRIOR_SCREEN = 2 * _PRIOR_PROBES + 64 + 1
 _EXTRA_DIRECTIONS = 8
+# Two full residual cycles, including independent products.
+_RESIDUAL_EXTENSION = 2 * (256 + 3)
 
 
 def _prior_scale(product, n, scale):
@@ -472,7 +474,7 @@ def _negative_curvature(product, n, scale, remaining, confirm=None):
 
 
 def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, threshold,
-                          *, projected_product=None):
+                          *, projected_product=None, extend=None):
     """Look for a larger quadratic decrease along a weak combination.
 
     For r = g - Hs the decrease at s + a*d, maximized over a, is
@@ -512,7 +514,7 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     # reaches a very weak combination. Orthogonalize when space and
     # remaining products permit. Each cycle reserves two residual
     # products and one independent curvature check.
-    current = .5 * (step @ (gradient + residual))
+    initial = current = .5 * (step @ (gradient + residual))
     width = min(_cycle_width(len(step)), budget - 2)
 
     # GMRES can return a partial direction before using its full
@@ -601,18 +603,28 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
                 # entries dominate, spend one unused product on the exact
                 # signed pair. A zero balance still leaves the one
                 # independent product reserved before entering the loop.
-                if budget < 0:
-                    break
                 mask = np.abs(direction) >= .5 * np.max(np.abs(direction))
-                if np.count_nonzero(mask) != 2:
+                if budget >= 0 and np.count_nonzero(mask) == 2:
+                    pair = np.where(mask, np.sign(direction), 0.)
+                elif (extend is None or len(previous) < 3
+                      or current - initial <= 1.e-6 * threshold):
                     break
-                pair = np.where(mask, np.sign(direction), 0.)
             residual = residual - (force / curvature) * image
             residual_norm = np.linalg.norm(residual)
             if not np.isfinite(residual_norm):
                 return False
             if residual_norm <= tolerance:
                 break
+            if width < 80 and pair is None:
+                # A shortened cycle can fit too few measured directions
+                # to reach a second weak combination. Keep every previous
+                # line gain and try larger cycles once if the score would
+                # still trigger the search. Keep the same memory limit.
+                width = _cycle_width(len(step), 2 * len(previous))
+                if width < 80 or residual_norm * weight <= floor:
+                    break
+                budget = extend() - 1
+                extend = None
     return True
 
 
@@ -746,8 +758,14 @@ def _stationary(fit, block, spectral=None):
         return False
     if block is None:
         try:
+            def extend_residual():
+                nonlocal remaining_products
+                remaining_products = max(remaining_products, _BASE_SCREENS + _RESIDUAL_EXTENSION)
+                return _RESIDUAL_EXTENSION
+
             if not _residual_distance_ok(operator, gradient, step, residual, edm,
-                                         remaining_products, threshold, projected_product=multiply):
+                                         remaining_products, threshold, projected_product=multiply,
+                                         extend=extend_residual):
                 logger.warning("Matrix-free residual search failed the distance test.")
                 return False
 

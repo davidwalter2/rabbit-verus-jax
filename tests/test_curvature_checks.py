@@ -2124,3 +2124,123 @@ def test_last_residual_pair(monkeypatch, sign, gain, spare, fault, ok):
                                  1.e-5, projected_product=check) == ok
     assert counted == ["regular"]*(84-int(spare)) + ["pair"]*int(spare)
     np.testing.assert_array_equal(original, residual)
+
+
+@pytest.mark.parametrize("left,third", [(827, .5), (828, 1.)])
+@pytest.mark.parametrize("hidden,expected", [
+    (1.95e-6, True), (2.05e-6, False),
+])
+def test_several_weak_residual_directions(monkeypatch, left, third, hidden, expected):
+    """Six orthogonal contrasts put the distance just below or above 1.e-5."""
+    from types import SimpleNamespace
+    import rabbit_jax.saturated_projection as projection
+
+    n = 1025
+    step = np.zeros(n)
+    step[0] = .004
+    contrasts = np.zeros((6, n))
+    for i, contrast in enumerate(contrasts):
+        contrast[1+3*i:4+3*i] = [1., -1., third]
+    weak = 2.**-40
+    residual = contrasts.sum(axis=0)*np.sqrt(2.*weak*hidden / (6.*(2. + third**2)))
+    residual[-1] = 1.e-10
+    gradient = step + residual
+    original = gradient.copy()
+    assert np.linalg.norm(residual) < 1.e-6*np.linalg.norm(step)
+    widths = []
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        image = v.copy()
+        image[1:19] *= weak
+        return image
+
+    def primary(op, rhs, **kw):
+        for _ in range(512):
+            op @ rhs
+        return step, 512
+
+    def retry(op, rhs, g, **kw):
+        for _ in range(1586-left-514):
+            op @ rhs
+        return np.zeros_like(g), 0, np.ones(n)
+
+    def partial(op, rhs, **kw):
+        i = len(widths)
+        widths.append(kw["restart"])
+        for _ in range(kw["restart"] + 2):
+            op @ rhs
+        return contrasts[i], 1
+
+    def screen(multiply, size, scale, remaining, confirm):
+        assert remaining == 261
+        for _ in range(remaining):
+            multiply(step)
+        return False
+
+    monkeypatch.setattr("scipy.sparse.linalg.cg", primary)
+    monkeypatch.setattr(projection, "_retry_scaled_cg", retry)
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", partial)
+    monkeypatch.setattr(projection, "_negative_curvature", screen)
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., gradient), loss_hessp=product)
+    assert projection._stationary(fit, None) == expected
+    # With one spare product (827), all three entries are at least
+    # half the peak. The two-rate check must stay off.
+    middle = 129 if left == 827 else 130
+    assert widths == [256, 256, middle, middle, 256, 256]
+    assert calls == 2321 - int(left == 827) - (0 if expected else 261)
+    np.testing.assert_array_equal(original, gradient)
+
+
+@pytest.mark.parametrize("mode", ["extend", "small", "quiet", "short", "storage"])
+def test_residual_extension_requires_unresolved_score(monkeypatch, mode):
+    """Extend only a material correction with space and a remaining score."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    n = 24300 if mode == "storage" else 1025
+    left = 562 if mode == "short" else 727
+    step = np.zeros(n)
+    step[0] = .004
+    weak = 2.**-40
+    residual = np.zeros(n)
+    # After three partial directions compare 9e-12 and 12e-12
+    # against one millionth of the distance threshold.
+    gain = {"small": 3.e-12, "short": 6.e-12}.get(mode, 4.e-12)
+    residual[1:4] = np.sqrt(2.*gain*weak)
+    residual[4] = 5.e-14 if mode == "quiet" else 1.e-10
+    widths = []
+    grants = []
+
+    def product(v):
+        image = v.copy()
+        image[1:4] *= weak
+        return image
+
+    def cycle(op, rhs, **kw):
+        widths.append(kw["restart"])
+        for _ in range(1 if mode == "storage" else kw["restart"] + 2):
+            op @ rhs
+        d = np.zeros(n)
+        d[len(widths)] = 1.
+        return d, int(len(widths) < 4)
+
+    def extend():
+        grants.append(len(widths))
+        return 518
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    op = LinearOperator((n, n), matvec=product, dtype=float)
+    assert _residual_distance_ok(op, step+residual, step, residual, 8.e-6, left, 1.e-5,
+                                 extend=extend)
+    assert grants == ([3] if mode == "extend" else [])
+    if mode == "storage":
+        assert widths == [85, 83, 81]
+    elif mode == "short":
+        assert widths == [256, 256]
+    else:
+        assert widths == [256, 256, 162] + ([256] if mode == "extend" else [])
