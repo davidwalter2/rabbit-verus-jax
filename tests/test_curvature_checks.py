@@ -1206,3 +1206,108 @@ def test_diagonal_correction_skips_orthogonal_cycle(monkeypatch, converged):
     step, status, _ = _retry_scaled_cg(H, rhs, rhs, converged=converged, spare=320)
     assert status == 0
     np.testing.assert_allclose(step, rhs/diagonal, rtol=1.e-12)
+
+
+@pytest.mark.parametrize("modes,weak", [(0, 2.e-11), (64, 1.e-9), (80, 2.e-10)])
+@pytest.mark.parametrize("extra", [.4e-6, .6e-6])
+def test_residual_repeated_spectrum(modes, weak, extra):
+    """The unresolved component contributes the known remaining decrease."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    n = 1025
+    curvature = np.ones(n)
+    step = np.zeros(n)
+    step[0] = 1.9e-5
+    curvature[0] = 1./step[0]
+    residual = np.zeros(n)
+    residual[1] = weak
+    curvature[1] = weak**2/(2.*extra)
+    residual[2] = 2.e-7
+    if modes:
+        curvature[3:3+modes] = np.geomspace(2., 1.e8, modes)
+        residual[3:3+modes] = 1.e-8
+    gradient = curvature*step + residual
+    edm = .5*(step @ gradient)
+    exact = .5*(gradient @ (gradient/curvature))
+    assert exact == pytest.approx(edm+extra, abs=3.e-14)
+    history = []
+
+    def product(direction):
+        history.append(1)
+        return curvature*direction
+
+    operator = LinearOperator((n, n), matvec=product, dtype=float)
+    assert _residual_distance_ok(operator, gradient, step, residual, edm, 600, 1.e-5) == (exact < 1.e-5)
+    assert len(history) <= 600-44
+
+
+@pytest.mark.parametrize("n,left,width", [(1025, 126, 0), (1025, 127, 80),
+                                         (1025, 1500, 256), (16384, 600, 127),
+                                         (26000, 600, 0)])
+def test_residual_orthogonal_budget(n, left, width, monkeypatch):
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    calls = []
+    r = np.zeros(n)
+    r[0] = 1.e-8
+    step = np.zeros(n)
+    step[1] = .004
+
+    def cycle(op, rhs, **kw):
+        calls.append(kw["restart"])
+        assert kw["maxiter"] == 1 and kw["rtol"] == 0.
+        assert kw["atol"] <= 1.e-6*np.linalg.norm(rhs)
+        assert (kw["restart"]+1)*rhs.nbytes <= 16 << 20
+        assert kw["restart"]+2+1+44 <= left
+        return rhs.copy(), 1
+
+    def solve(op, rhs, **kw):
+        calls.append(0)
+        assert kw["maxiter"] == min(1024, left - 45)
+        return rhs.copy(), 0
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    product = LinearOperator((n, n), matvec=lambda v: v.copy(), dtype=float)
+    assert _residual_distance_ok(product, step+r, step, r, 8.e-6, left, 1.e-5)
+    assert calls == [width]
+
+
+@pytest.mark.parametrize("left,cycles,ok", [(385, [256], True), (386, [256, 80], False)])
+def test_residual_second_cycle_uses_line_minimum(monkeypatch, left, cycles, ok):
+    """Each partial direction alone adds 1.5e-6 to a decrease of 8e-6."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    n = 1025
+    step, residual = np.zeros(n), np.zeros(n)
+    step[0] = .004
+    residual[1:3] = 3.e-10
+    diagonal = np.ones(n)
+    diagonal[1:3] = 3.e-14
+    calls = []
+    products = []
+
+    def mv(v):
+        products.append(1)
+        return diagonal*v
+
+    def cycle(op, rhs, **kw):
+        calls.append(kw["restart"])
+        assert kw["maxiter"] == 1
+        expected = residual.copy()
+        if len(calls) == 2:
+            expected[1] = 0.
+        np.testing.assert_allclose(rhs, expected, atol=1.e-24)
+        d = np.zeros(n)
+        d[len(calls)] = -7.
+        return d, 1
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    operator = LinearOperator((n, n), matvec=mv, dtype=float)
+    assert _residual_distance_ok(operator, step+residual, step, residual, 8.e-6, left, 1.e-5) == ok
+    assert calls == cycles and len(products) == len(cycles)
+    assert sum(width+3 for width in cycles) + 44 <= left
+    np.testing.assert_array_equal(residual[1:3], [3.e-10, 3.e-10])

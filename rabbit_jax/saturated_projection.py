@@ -178,6 +178,11 @@ def _spectral_block(block):
     return eig, vectors, cutoff, units
 
 
+def _cycle_width(n):
+    """Keep up to 256 directions plus the next vector in a 16 MiB basis."""
+    return min(n, 256, (16 << 20) // (n * 8) - 1)
+
+
 def _retry_scaled_cg(operator, residual, gradient, *, converged, spare=0):
     """Retry the same equation within fixed work and memory limits.
 
@@ -231,8 +236,7 @@ def _retry_scaled_cg(operator, residual, gradient, *, converged, spare=0):
     # remaining score so CG does not immediately accept a zero correction.
     tolerance = 1.e-7 * np.linalg.norm(residual if converged else gradient)
     limit = 1024
-    # Keep space for width + 1 double-precision basis vectors.
-    width = min(256, (16 << 20) // (len(scale) * 8) - 1)
+    width = _cycle_width(len(scale))
     if converged:
         width = min(width, spare - 2)
     # After a timeout, preserve all of the diagonal retry on widely
@@ -351,7 +355,7 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     truncated CG search can disprove stationarity. Never substitute its
     approximate solution into the original EDM or residual checks.
     """
-    from scipy.sparse.linalg import cg
+    from scipy.sparse.linalg import cg, gmres
 
     # Leave 44 products for both curvature screens and one for checking
     # the direction. Skip negligible residuals, weighting by how close
@@ -377,18 +381,51 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     # Near the trigger, rounding floor/weight back into score units
     # must not let CG accept a zero direction without iterating.
     tolerance = min(floor / weight, .5 * residual_norm)
-    direction, info = cg(operator, residual, maxiter=budget, atol=tolerance, rtol=0.)
-    peak = np.max(np.abs(direction))
-    if info < 0 or not 0. < peak < np.inf:
-        return False
-    direction = direction / peak
-    curvature = direction @ (operator @ direction)
-    if not 0. < curvature < np.inf:
-        return False
-    with np.errstate(over="raise", invalid="raise", divide="raise"):
-        gain = (direction @ residual) / np.sqrt(curvature)
-        lower = .5 * (step @ (gradient + residual) + gain * gain)
-    return 0. <= lower < threshold
+    # A few large eigenvalues can keep recurring in CG before it
+    # reaches a very weak combination. Orthogonalize when space and
+    # remaining products permit. Each cycle reserves two residual
+    # products and one independent curvature check.
+    current = .5 * (step @ (gradient + residual))
+    width = min(_cycle_width(len(step)), budget - 2)
+    for attempt in range(2):
+        if width >= 80:
+            tolerance = min(tolerance, 1.e-6 * residual_norm)
+            direction, info = gmres(operator, residual, restart=width, maxiter=1,
+                                    atol=tolerance, rtol=0.)
+        else:
+            direction, info = cg(operator, residual, maxiter=budget, atol=tolerance, rtol=0.)
+        peak = np.max(np.abs(direction))
+        if info < 0 or not 0. < peak < np.inf:
+            return False
+        direction = direction / peak
+        image = operator @ direction
+        curvature = direction @ image
+        if not 0. < curvature < np.inf:
+            return False
+        with np.errstate(over="raise", invalid="raise", divide="raise"):
+            force = direction @ residual
+            gain = force / np.sqrt(curvature)
+            current += .5 * gain * gain
+            if not 0. <= current < threshold:
+                return False
+            # A truncated cycle can mix a very weak mode with another
+            # direction. Search once more from the residual of the
+            # verified line minimum, without changing the fitted step.
+            if info == 0 or attempt or width < 80:
+                break
+            # Charge this cycle including its verified product, then
+            # allow for the two residual products of the next one.
+            budget -= width + 3
+            width = min(width, budget - 2)
+            if width < 80:
+                break
+            residual = residual - (force / curvature) * image
+            residual_norm = np.linalg.norm(residual)
+            if not np.isfinite(residual_norm):
+                return False
+            if residual_norm <= tolerance:
+                break
+    return True
 
 
 def _stationary(fit, block, spectral=None):

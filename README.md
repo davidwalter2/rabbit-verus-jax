@@ -283,17 +283,26 @@ The distance always uses the original coordinates.
 
 A small residual in each parameter can still hide a weak combination
 such as the difference between two tightly correlated rates. For an
-otherwise acceptable iterative solve, Rabbit can search the residual
-for up to 1,024 more iterations within the same overall product limit.
-It reserves 44 products for curvature checks and one to measure the
-curvature of the direction it found. Even a partial search can rule
-out the point if moving along that direction would give a quadratic
-decrease of at least `1e-5` in total. The search uses a scale relative
-to the full score and weighted by the estimated distance. It always
-requests at least a factor of two reduction once the search starts. This helps resolve a weak mode
-when another contribution dominates the residual. The search can miss
-directions below that scale or outside its budget. It never changes
-the fitted point or relaxes any acceptance test.
+otherwise acceptable iterative solve, Rabbit searches the residual
+for a direction that could lower the objective. It reserves 44 products
+for the curvature checks and one to measure the direction independently.
+If 80 or more directions fit, it runs a GMRES cycle with at most
+256 directions and a 16 MiB basis. Orthogonalizing the directions
+keeps a weak component visible among strongly measured combinations.
+The cycle targets the smaller of one millionth of the residual norm
+and the distance-weighted floor used to start the search. After an
+incomplete cycle the check can use one more cycle on the residual at
+the minimum along the first direction. Both decreases count toward
+the same threshold. With less space or fewer products at the start,
+Rabbit uses at most 1,024 conjugate gradient
+iterations targeting the same floor or half the residual norm,
+whichever is smaller.
+
+Even a partial direction can rule out the point if moving along it
+would give a total quadratic decrease of at least `1e-5`. The search
+can miss directions below the trigger or outside its budget. It never
+changes the fitted point or substitutes a new step into the primary
+distance or residual checks.
 
 Before accepting a small distance, the matrix-free check searches for
 negative curvature independently of the score. It first explores up to
