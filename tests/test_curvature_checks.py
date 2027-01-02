@@ -1656,8 +1656,8 @@ def test_projected_null_direction_needs_both_checks(monkeypatch, noise, leak, ok
     residual[1:4] = [1.e-8, noise, 1.e-9]
     calls = []
 
-    def product(x):
-        calls.append(1)
+    def product(x, label="strict"):
+        calls.append(label)
         y = x.copy()
         y[2] = 0.
         y[3] *= 1.e-6
@@ -1675,8 +1675,10 @@ def test_projected_null_direction_needs_both_checks(monkeypatch, noise, leak, ok
     monkeypatch.setattr("scipy.sparse.linalg.gmres", direction)
     op = LinearOperator((n, n), matvec=product, dtype=float)
     before = residual.copy()
-    assert _residual_distance_ok(op, step+residual, step, residual, 8.e-6, 1400, 1.e-5) == ok
-    assert len(calls) == 2
+    assert _residual_distance_ok(
+        op, step+residual, step, residual, 8.e-6, 1400, 1.e-5,
+        projected_product=lambda v: product(v, "projected")) == ok
+    assert calls == ["strict", "projected"]
     np.testing.assert_array_equal(residual, before)
 
 
@@ -1884,3 +1886,67 @@ def test_measured_coordinates_without_priors(free, spread, rank, power):
         calls = 0
         assert _stationary(fit, None) == (curvature == 0.)
         assert calls <= 255 + free
+
+
+def test_null_first_direction_still_requires_curvature(monkeypatch):
+    """Neither the first line check nor a solver product can use the projected exception."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    n = 1025
+    residual = np.zeros(n)
+    residual[1:3] = [1.e-8, 1.e-14]
+    step = np.zeros(n)
+    step[0] = .004
+    null = np.zeros(n)
+    null[2] = 1.
+
+    def direction(operator, rhs, **kwargs):
+        return null.copy(), 0
+
+    def forbidden(v):
+        pytest.fail("projected product used for the first direction")
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", direction)
+    op = LinearOperator((n, n), matvec=lambda v: v - null*(null @ v), dtype=float)
+    assert not _residual_distance_ok(op, step+residual, step, residual, 8.e-6,
+                                     1400, 1.e-5, projected_product=forbidden)
+
+
+@pytest.mark.parametrize("with_loss", [False, True])
+def test_weak_mode_with_internal_frozen_parameter(with_loss):
+    """Probe a weak direction across a frozen coordinate, or reject without a loss."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1026
+    start = np.zeros(n)
+    start[1] = 17.
+    together = np.r_[1., 0., 1., np.zeros(n-3)]
+    trials = []
+
+    def product(v):
+        assert v[1] == 0.
+        return v - .5*(1. + 1.e-10)*(v[0]+v[2])*together
+
+    def loss(x):
+        assert x[1] == 17.
+        d = x - start
+        assert abs(d[0]) > 1.
+        np.testing.assert_allclose(d[0], d[2], rtol=1.e-6)
+        np.testing.assert_allclose(d @ product(d), -2.e-5, rtol=1.e-5)
+        trials.append(d)
+        return 1.
+
+    fit = SimpleNamespace(
+        npar=n, frozen_mask=np.arange(n) == 1, x=start.copy(),
+        minimizer_result=SimpleNamespace(fun=1.), loss_val_grad=lambda: (1., np.zeros(n)),
+        loss_hessp=product,
+    )
+    if with_loss:
+        fit.loss_val = loss
+    assert bool(_stationary(fit, None)) == with_loss
+    np.testing.assert_array_equal(fit.x, start)
+    if with_loss:
+        assert len(trials) >= 2
+        np.testing.assert_array_equal(trials[0], -trials[1])

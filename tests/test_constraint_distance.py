@@ -2657,3 +2657,44 @@ def test_roundoff_in_second_free_step(monkeypatch, side, start, cubic, rise, ste
     else:
         np.testing.assert_array_equal(result["x"], initial)
         np.testing.assert_array_equal(points, [initial, initial])
+
+
+@pytest.mark.parametrize("bind", [False, True])
+@pytest.mark.parametrize("endpoint", [1, 2])
+@pytest.mark.parametrize("remaining", [.99e-5, 1.01e-5])
+def test_small_score_polish_distance(monkeypatch, bind, endpoint, remaining):
+    """After either trial, compare the remaining decrease in loss units."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, 1.)
+    scale = 2.**20
+    slope = np.sqrt(2.*remaining)
+
+    def loss(x):
+        t = x[-1]/scale
+        base = .5*(t+.0625)**2 - jnp.minimum(t+.125, 0.)**3/3.
+        # The first step lands at -1/8. Without a slope change,
+        # the second reaches -1/16. At the chosen endpoint the added
+        # linear term leaves the specified decrease and unit curvature.
+        if endpoint == 1:
+            base += jnp.where(t > -.25, (.0625+slope)*(t+.125), 0.)
+        else:
+            base += jnp.where(t > -.1, slope*(t+.0625), 0.)
+        return base + (.5*(x[0]-1.)**2 if bind else 0.)
+
+    start = ([-.125] if bind else []) + [-.375*scale]
+    names = ["x", "y"] if bind else ["x"]
+    points = []
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"x": 1.}, upper=0.)], parms=names,
+        maxiter=2+endpoint, on_iterate=points.append, compute_postfit=False)
+    assert result["nit"] == len(points) == len(result["loss_history"])
+    if remaining < 1.e-5:
+        assert result["success"] and len(points) == 2+endpoint
+        assert result["x"][-1]/scale == pytest.approx(-.125 if endpoint == 1 else -.0625)
+        assert result["optimality"] == pytest.approx(slope/scale, abs=1.e-15)
+    else:
+        assert not result["success"]
+        np.testing.assert_array_equal(result["x"], start)
+        np.testing.assert_array_equal(points, [start, start])
