@@ -410,9 +410,15 @@ def _external_rates_jvp(primals, tangents):
 ```
 
 The constrained solver rescales each row by a power of two from its
-derivatives in floating parameters. At startup and on every restart,
-steep rows outside their bounds use both the row value and the nearest
-bound to keep the violation visible. While the point is infeasible and
+derivatives in floating parameters. For a violated row whose
+value and nearest bound are both smaller in magnitude than that unit,
+the solver checks one linear step towards the bound. If the remaining
+difference exceeds both 10% of the original violation and an allowance
+for roundoff, it reduces the unit to keep the violation visible. It does
+the same for a nonfinite trial value. The probe uses only floating
+coordinates and never replaces the current point. This avoids taking
+tiny steps along an almost satisfied curved equality. The same rule
+applies at startup and at each rescaling. While the point is infeasible and
 on the first step back into the allowed region, the solver checks for
 slopes that rise or fall by a factor of 16 or more. It can restart with
 local row scales up to eight times within the same iteration budget.

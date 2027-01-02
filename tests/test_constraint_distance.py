@@ -1654,3 +1654,80 @@ def test_stale_multiplier_release_budget(case, monkeypatch):
     assert answer["nit"] == len(points) == (2 if case == "stuck" else 1)
     if case != "slack":
         assert "multiplier sign" in answer["message"]
+
+
+@pytest.mark.parametrize("start", [0., 1.e-12, 1.e-9, 1.e-6])
+@pytest.mark.parametrize("power", [-80, 0, 60])
+def test_near_circle_row_units(start, power):
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    unit = 2.**power
+    origin = (1.+start) * np.array([np.cos(2.), np.sin(2.)])
+    mean = np.array([2., 1.])
+    circle = NonlinearConstraint(lambda x: unit*(x @ x - 1.), lower=0., upper=0.)
+    result = solve_trust_constr(lambda x: .5*((x-mean) @ (x-mean)), origin,
+                                [circle], maxiter=32)
+    assert result["success"] and result["nit"] <= 32
+    np.testing.assert_allclose(result["x"], mean/np.linalg.norm(mean), atol=1.e-7)
+    assert result["postfit"]["edm_tangent"] < 5.e-9
+
+
+@pytest.mark.parametrize("other, mean, start", [
+    ("log", [1.2, -1.77, 1.7], [0., 1., .01]),
+    ("cube", [-.93, -1.38, 1.7], [1., 0., .01]),
+])
+def test_circle_units_after_other_slope_changes(other, mean, start):
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    mean = np.array(mean)
+    circle = NonlinearConstraint(lambda x: 1000.*(x[0]**2 + x[1]**2 - 1.), lower=0., upper=0.)
+    fn = (lambda x: -jnp.log(x[2])) if other == "log" else (lambda x: 1.-x[2]**3)
+    row = NonlinearConstraint(fn, upper=0.)
+    result = solve_trust_constr(lambda x: .5*jnp.sum((x-mean)**2), start,
+                                [circle, row], maxiter=100)
+    assert result["success"]
+    target = mean.copy()
+    target[:2] /= np.linalg.norm(mean[:2])
+    np.testing.assert_allclose(result["x"], target, atol=1.e-6)
+    assert result["postfit"]["edm_tangent"] < 5.e-9
+
+
+@pytest.mark.parametrize("start", [.01, .02, .03, .04, .05])
+def test_moderate_log_start_with_preconditioning(start):
+    import jax.numpy as jnp
+    from rabbit.preconditioner import Preconditioner
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    x = np.array([start])
+    pc = Preconditioner.from_hessian(np.array([[4.]]), x, [[0]])
+    row = NonlinearConstraint(lambda p: -jnp.log(p[0]), upper=0.)
+    result = solve_trust_constr(lambda p: .5*(p[0]+1.)**2, x, [row],
+                                preconditioner=pc, maxiter=100)
+    assert result["success"]
+    assert result["x"][0] == pytest.approx(1., abs=1.e-6)
+    assert result["multipliers"][0] == pytest.approx(2., rel=1.e-5)
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+def test_row_unit_probe_skips_roundoff_and_respects_fixed_columns(power):
+    from rabbit_jax.constraints import _solver_row_units
+
+    scale = 2.**power
+    point = np.array([.3, -4.])
+    values = np.array([0., 1., 1.e-16, .2, .2, .2])*scale
+    jac = np.array([[1., 0.], [1., 0.], [1., 0.], [1., 0.], [1., 0.], [0., 0.]])*scale
+    visits = []
+
+    def evaluate(trial):
+        visits.append(trial.copy())
+        assert trial[1] == point[1]
+        return np.array([0., 0., 1.e-16, .125, np.nan, .2])*scale
+
+    units = _solver_row_units(values, jac, np.full(len(jac), -np.inf), np.zeros(len(jac)),
+                              point, evaluate)
+    # Neither a satisfied row, a large residual nor a zero gradient
+    # requires a probe. A nonfinite trial keeps the conservative scale.
+    assert len(visits) == 3
+    np.testing.assert_array_equal(units, [scale, scale, scale, .125*scale, .125*scale, 1.])
+    np.testing.assert_array_equal(point, [.3, -4.])

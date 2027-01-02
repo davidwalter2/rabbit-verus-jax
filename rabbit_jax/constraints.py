@@ -1294,17 +1294,28 @@ def _constraint_units(jac):
     return np.ldexp(np.ones_like(size), np.where(size > 0., exponents - 1, 0))
 
 
-def _solver_row_units(values, jac, lower, upper):
-    """Keep steep, violated rows visible at startup and on every restart."""
+def _solver_row_units(values, jac, lower, upper, point, evaluate):
+    """Use derivative units unless a linear step misses the bound."""
     units = _constraint_units(jac)
     nearest = np.clip(values, lower, upper)
     size = np.maximum(np.abs(values), np.abs(nearest))
-    # Near a domain boundary (e.g. -log(x) at small x), scaling by
-    # the derivative alone can make the violation appear negligible.
-    outside = (values != nearest) & (size < units/16.) & np.any(jac != 0., axis=1)
-    if outside.any():
-        # Bound the scaled derivative even for tiny violations.
-        units[outside] = np.maximum(_constraint_units(size[outside, None]), units[outside]/2.**16)
+    outside = (values != nearest) & (size < units) & np.any(jac != 0., axis=1)
+    for i in np.flatnonzero(outside):
+        # Test whether the linear estimate actually reaches the bound.
+        # Normalize first to avoid squaring a derivative in input units.
+        row = jac[i] / units[i]
+        distance = nearest[i]/units[i] - values[i]/units[i]
+        trial = point + row * (distance / (row @ row))
+        predicted = float(np.asarray(evaluate(trial))[i])
+        if np.isfinite(predicted):
+            with np.errstate(over="ignore"):
+                residual = abs((predicted - nearest[i]) / units[i])
+            roundoff = (1.e-12 * np.abs(row)) @ np.abs(point)
+            if residual <= max(.1 * abs(distance), roundoff):
+                continue
+        # For example, near the domain boundary of -log(x), the
+        # current derivative understates the distance to feasibility.
+        units[i] = max(_constraint_units(size[i:i+1, None])[0], units[i]/2.**16)
     return units
 
 
@@ -2184,7 +2195,7 @@ def solve_trust_constr(
         initial_jac[:, ~fmask] = 0.
         if not np.isfinite(initial_values).all():
             raise ValueError("Non-finite initial constraint values")
-        units = _solver_row_units(initial_values, initial_jac, comp.lower, comp.upper)
+        units = _solver_row_units(initial_values, initial_jac, comp.lower, comp.upper, x_init, c_val_jit)
         fixed_rows = None
         if flat.any():
             # Use the value and the nearest finite nonzero endpoint for
@@ -2341,8 +2352,9 @@ def solve_trust_constr(
                     base_slope = slope
                 elif np.any((slope > 0.) & ((slope <= base_slope/16.)
                                            | (slope/16. >= base_slope))):
-                    values, jac = eval_c_val_jac(fit_point(xk))
-                    local = _solver_row_units(values, jac, comp.lower, comp.upper)
+                    point = fit_point(xk)
+                    values, jac = eval_c_val_jac(point)
+                    local = _solver_row_units(values, jac, comp.lower, comp.upper, point, c_val_jit)
                     changed = np.any(jac != 0., axis=1) & (
                         (local <= units/16.) | (local/16. >= units)
                     )
