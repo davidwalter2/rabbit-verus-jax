@@ -1620,3 +1620,81 @@ def test_cross_block_prior_scale(rank, calls):
         assert scale is None
     else:
         np.testing.assert_allclose(scale*d, 1., rtol=1.e-9)
+
+
+@pytest.mark.parametrize("noise,leak,ok", [
+    (1.e-14, 0., True), (1.e-14, 1.e-14, True),
+    (1.e-11, 1.e-14, False), (1.e-14, 1.e-10, False),
+    (1.e-14, 1.e-11, True), (1.e-11, 0., False)])
+def test_projected_null_direction_needs_both_checks(monkeypatch, noise, leak, ok):
+    """A projected direction can have only a trace of a measured component."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    n = 1025
+    step, residual = np.zeros(n), np.zeros(n)
+    step[0] = .004
+    residual[1:4] = [1.e-8, noise, 1.e-9]
+    calls = []
+
+    def product(x):
+        calls.append(1)
+        y = x.copy()
+        y[2] = 0.
+        y[3] *= 1.e-6
+        return y
+
+    def direction(operator, rhs, **kwargs):
+        d = np.zeros_like(step)
+        if rhs[1]:
+            d[1] = 1.
+            return d, 1
+        # The first component below is removed by projection.
+        d[1:4] = [1., 1., leak]
+        return d, 0
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", direction)
+    op = LinearOperator((n, n), matvec=product, dtype=float)
+    before = residual.copy()
+    assert _residual_distance_ok(op, step+residual, step, residual, 8.e-6, 1400, 1.e-5) == ok
+    assert len(calls) == 2
+    np.testing.assert_array_equal(residual, before)
+
+
+@pytest.mark.parametrize("edm,noise,ok", [
+    (1.e-9, 1.e-12, True), (1.e-9, 1.e-7, False), (1.01e-5, 0., False)])
+def test_indistinguishable_free_rates(edm, noise, ok):
+    """Identical effects for the first two free parameters give an exact null mode."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    bins = np.arange(n)
+    rows = np.arange(1, 31)[:, None]
+    scale = np.sqrt(np.geomspace(1., 1.e4, 30))[:, None]
+    effects = scale*np.cos(rows*(bins+.5)*np.pi/n)
+    effects[:, :2] = scale
+    prior = np.ones(n)
+    prior[:2] = 0.
+    null = np.zeros(n)
+    null[:2] = np.array([1., -1.])/np.sqrt(2.)
+    z = np.cos(1.7*bins)
+    z[::2] *= .1
+    z -= null*(null @ z)
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        return effects.T @ (effects @ v) + prior*v
+
+    score = product(z)
+    score *= np.sqrt(edm/(.5*z @ score))
+    score -= null*(null @ score)
+    score += noise*np.linalg.norm(score)*null
+    calls = 0
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product)
+    assert _stationary(fit, None) == ok
+    assert calls <= 1586

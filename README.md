@@ -302,6 +302,17 @@ and the distance-weighted floor used to start the search. After an
 incomplete cycle Rabbit updates the residual at the minimum along
 the verified direction. It projects new directions away from earlier
 ones using their Hessian products and measures each gain independently.
+When two free rates have the same effect, projection can leave only
+their difference. Dividing by its nearly zero curvature can turn
+roundoff in the score into a spurious decrease. After at least one
+line minimum, Rabbit stops this extra search if both conditions hold
+for the projected direction `d`, its fresh product `Hd` and the
+remaining score `r`. With `u = eps**(2/3)` for double precision,
+`|d · Hd| <= u ||d|| ||Hd||` and
+`|d · r| sqrt(EDM / 1e-5) <= u ||d|| ||gradient||`.
+This leaves the primary solver and the independent negative-curvature
+checks in force.
+
 The gains count toward the same threshold. After two partial cycles
 Rabbit can divide the remaining work between two more. Short cycles
 can leave room for further attempts, up to 12 cycles in total. The

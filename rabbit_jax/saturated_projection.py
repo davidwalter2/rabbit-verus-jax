@@ -445,7 +445,8 @@ def _negative_curvature(product, n, scale, remaining):
     return _negative_ritz(product, rng, n, units, 64)[0]
 
 
-def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, threshold):
+def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, threshold,
+                          *, projected_product=None):
     """Look for a larger quadratic decrease along a weak combination.
 
     For r = g - Hs the decrease at s + a*d, maximized over a, is
@@ -469,7 +470,8 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
     size = residual_norm * weight
     if not np.isfinite(score) or not np.isfinite(size):
         return False
-    floor = np.finfo(float).eps**(2./3.) * score
+    resolution = np.finfo(float).eps**(2./3.)
+    floor = resolution * score
     if size <= floor:
         return True
 
@@ -520,12 +522,31 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
         with np.errstate(over="raise", invalid="raise", divide="raise"):
             for p, hp, cost in previous:
                 direction = direction - p * ((hp @ direction) / cost)
-        image = operator @ direction
-        curvature = direction @ image
-        if not 0. < curvature < np.inf:
-            return False
+        # CG and GMRES still use the strict curvature guard. A new
+        # projected direction can fall in the null space, so inspect
+        # its fresh, budgeted product here before testing the sign.
+        if previous and projected_product is not None:
+            image = projected_product(direction)
+        else:
+            image = operator @ direction
         with np.errstate(over="raise", invalid="raise", divide="raise"):
+            curvature = direction @ image
             force = direction @ residual
+            if previous:
+                # After the first line minimum, subtracting measured
+                # components can leave just a null direction (e.g. two
+                # identical rates). Dividing by a dot product at its
+                # roundoff floor can turn tiny score noise into a large
+                # spurious gain. Require both tests before stopping.
+                size = np.hypot.reduce(direction)
+                response = np.hypot.reduce(image)
+                if not (0. < size < np.inf and np.isfinite(response) and np.isfinite(force)):
+                    return False
+                if (abs(curvature) / size <= resolution * response
+                        and abs(force) / size * weight <= floor):
+                    break
+            if not 0. < curvature < np.inf:
+                return False
             gain = force / np.sqrt(curvature)
             current += .5 * gain * gain
             if not 0. <= current < threshold:
@@ -683,7 +704,7 @@ def _stationary(fit, block, spectral=None):
     if block is None:
         try:
             if not _residual_distance_ok(operator, gradient, step, residual, edm,
-                                         remaining_products, threshold):
+                                         remaining_products, threshold, projected_product=multiply):
                 logger.warning("Matrix-free residual search failed the distance test.")
                 return False
             if _negative_curvature(multiply, len(active), scale, remaining_products):
