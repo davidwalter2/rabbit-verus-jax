@@ -3391,3 +3391,68 @@ def test_total_barrier_distance_selection(monkeypatch, case, ok, solves):
     elif case == "missing":
         np.testing.assert_array_equal(rhs[0], [shift, weight])
         np.testing.assert_array_equal(rhs[1], [shift, 0.])
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("case", ["several", "individual", "binding", "tied", "far", "ratio", "exact"])
+def test_many_slack_bounds_with_one_active(monkeypatch, power, case):
+    """Keep a real force while removing several spurious forces together."""
+    import jax.numpy as jnp
+    import scipy.sparse.linalg
+    from rabbit_jax.constraints import BoundsConstraint, solve_trust_constr
+
+    # Four interior coordinates. At unit slack their force times slack
+    # adds to 18e-6. Removing just the largest leaves 12e-6. Removing
+    # the active force as well costs at least .125 in the free problem.
+    s = 1.e-6*np.array([3., 4., 5., 6.])
+    if case == "individual":
+        s[-1] = 16.e-6
+    if case == "tied":
+        s[:] = 4.e-6
+    slack = 1.38e-5 if case == "binding" else 1.e-9
+    end = np.r_[0., np.ones(4)]
+    if case == "ratio":
+        # Force alone would keep the last coordinate ahead of the
+        # third. Its larger slack makes that a poor choice.
+        s[0], end[1], end[4] = 8.e-6, .5, 1.5
+    if case == "exact":
+        slack = 0.
+        s[:] = 2.5e-6
+        assert s.sum() == 1.e-5
+    center = 2.*s
+    if case == "far":
+        center[0] = .005
+    excess = .5*slack*(1.+slack) + .5*(center @ center)
+    assert (excess < 1.e-5) == (case != "far")
+    _stall_barrier(monkeypatch, np.r_[.5, s])
+    names = list("abcde")
+    if power:
+        units = 2.**np.array([power, -power, 0, power, -power])
+        box = LinearConstraint(np.diag(units), lower=[-np.inf]*5, upper=units*end, names=names)
+    else:
+        box = BoundsConstraint(indices=np.arange(5), lower=[-np.inf]*5, upper=end)
+    cg = scipy.sparse.linalg.cg
+    rhs = []
+
+    def solve(op, residual, **kw):
+        rhs.append(residual.copy())
+        assert kw["maxiter"] == 510
+        return cg(op, residual, **kw)
+
+    monkeypatch.setattr(scipy.sparse.linalg, "cg", solve)
+    x0 = np.r_[-slack, np.zeros(4)]
+    result = solve_trust_constr(
+        lambda x: .5*(x[0]-.5)**2 + .5*jnp.sum((x[1:]-center)**2),
+        x0, [box], parms=names, maxiter=4, compute_postfit=False)
+    assert result["success"] == (case != "far")
+    assert result["nit"] == 2 and result["hess"] is None
+    np.testing.assert_array_equal(result["x"], x0)
+    assert len(rhs) == (2 if case == "far" else 1)
+    # Keep the strongest forces relative to their slack only while
+    # the retained total is below the limit. Release ties together.
+    keep = {"several": [3], "individual": [1, 2], "far": [3], "ratio": [0, 2]}.get(case, [])
+    expected = -center
+    expected[keep] += s[keep]
+    np.testing.assert_allclose(rhs[0][1:], expected, rtol=1.e-12, atol=0.)
+    if case == "far":
+        assert "Unresolved inequality" in result["message"]

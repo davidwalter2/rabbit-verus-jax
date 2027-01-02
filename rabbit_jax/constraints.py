@@ -3129,10 +3129,17 @@ def solve_trust_constr(
                         # Finite retained terms are individually at
                         # most the distance tolerance.
                         terms[keep] = force[keep] * gap[keep]
-                        if not drop.any() and terms.sum() >= _BARRIER_EDM_TOL:
-                            # Try releasing the largest terms even when
-                            # no single one reaches the threshold.
-                            drop = terms == terms.max()
+                        if terms.sum() >= _BARRIER_EDM_TOL:
+                            # Keep the strongest forces relative to their
+                            # slack first. Order by the log ratio to avoid
+                            # overflow. Release tied rows together so that
+                            # permuting the bounds cannot change the choice.
+                            rows = np.flatnonzero(keep)
+                            rank = np.log2(force[rows]) - np.log2(gap[rows])
+                            order = np.argsort(-rank)
+                            sums = np.cumsum(terms[rows[order]])
+                            at = min(np.searchsorted(sums, _BARRIER_EDM_TOL), len(order)-1)
+                            drop[rows[rank <= rank[order[at]]]] = True
                         retained = terms[~drop].sum()
                     if drop.any():
                         distance = _release_distance(drop, refined) + retained

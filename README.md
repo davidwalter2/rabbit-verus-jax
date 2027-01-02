@@ -709,9 +709,13 @@ multipliers and keeping the other forces, including equalities. The
 estimated decrease must be below `1e-5` using the same 512-product
 distance check as for a wrong sign. With several gaps, the check adds
 the sum of `|multiplier| × slack` for the retained inequalities to the
-estimated decrease. If only the sum reaches the limit, Rabbit first
-drops the largest gap terms. It never retains a force pointing to a
-missing endpoint in this multiple-gap check. Other inactive inequalities can
+estimated decrease. If the retained terms still sum to at least
+`1e-5`, Rabbit releases further forces in order of increasing
+`|multiplier| / slack` in solver row units until the remaining sum
+is below the limit. Tied ratios are released together. This keeps
+strong forces at nearly binding bounds while discarding small forces
+on slack bounds. Forces pointing to missing endpoints are always
+released in this multiple-gap check. Other inactive inequalities can
 still carry small residual forces. If the measured distance is too
 large and another inequality carries a force, Rabbit can check the
 distance without any inequality forces. Each check can need the same
