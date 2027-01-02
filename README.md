@@ -611,6 +611,14 @@ remaining distance is below `1e-8` standard deviations.
 If projection nearly cancels a score, Rabbit subtracts a multiple of
 the original constraint row and projects again. This preserves small
 forces along the face even when the normal force is much larger.
+For a binding row involving 2 to 64 floating parameters, the solver
+also checks for cancellation at each trial endpoint. When roundoff
+in the normal force could affect the tangent equation at its relative
+tolerance, it differentiates the loss directly along the face. Pairing
+each coefficient with the largest one takes at most 63 directional
+derivatives per endpoint. A discrepancy beyond roundoff rejects the
+correction. Larger rows and custom reverse rules without forward
+derivatives keep the projected gradient check.
 A second tangent step can retain the first step's rounding error at
 the bound, subject to the same slope cap and multiplier check.
 Each linear solve can use up to 128 Hessian-vector products. An interior

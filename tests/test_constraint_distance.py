@@ -2786,3 +2786,108 @@ def test_polish_product_ceiling(monkeypatch):
     assert result["success"] and result["nit"] == 4
     assert limits == [128]*4
     assert result["nhev"] - sum(work) == 517
+
+
+@pytest.mark.parametrize("power,side,n", [(-80, -1., 3), (0, 1., 3), (60, 1., 7)])
+@pytest.mark.parametrize("cubic", [0., .02])
+def test_binding_score_with_flat_directions(monkeypatch, power, side, n, cubic):
+    """The score along a weighted contrast has no component in the flat subspace."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    a = np.arange(1., n+1)
+    b = np.zeros(n)
+    b[-2:] = [a[-1], -a[-2]]
+    start = -.08*a/(a @ a) + .1*b/(b @ b)
+    names = [f"x{i}" for i in range(n)]
+    unit = 2.**power
+    row = dict(zip(names, side*unit*a))
+    bound = LinearConstraint(row, **({"upper": 0.} if side > 0. else {"lower": 0.}))
+
+    def loss(x):
+        z = b @ x - .2
+        return .5*(a @ x - .3)**2 + .5*z*z + cubic*z**3/3.
+
+    _stall_barrier(monkeypatch, side*.3)
+    result = solve_trust_constr(loss, start, [bound], parms=names, compute_postfit=False, maxiter=5)
+    assert result["success"]
+    assert a @ result["x"] == pytest.approx(0., abs=1.e-12)
+    assert b @ result["x"] == pytest.approx(.2, abs=1.e-6)
+    assert result["multipliers"][0]*unit == pytest.approx(side*.3)
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+@pytest.mark.parametrize("coupling", [.25, 1.])
+def test_binding_score_below_normal_roundoff(monkeypatch, side, coupling):
+    """At the origin the two gradient entries round to the same number."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    def loss(x):
+        u = x[0] + x[1]
+        t = (x[0] - x[1])/2.**56 + coupling*(u + side*.125)
+        return .5*(u-side)**2 + .5*t*t
+
+    # An active endpoint at zero would leave at least .5*(.125/4)**2.
+    # Only one Newton step fits. The solver must roll it back.
+    start = -side*np.full(2, .0625)
+    bound = LinearConstraint({"x": side, "y": side}, upper=0.)
+    _stall_barrier(monkeypatch, 1.)
+    points = []
+    result = solve_trust_constr(
+        loss, start, [bound], parms=["x", "y"], maxiter=3,
+        compute_postfit=False, on_iterate=lambda x: points.append(x.copy()))
+    assert not result["success"] and result["nit"] == 2
+    np.testing.assert_array_equal(result["x"], start)
+    np.testing.assert_array_equal(points, [start, start])
+
+
+@pytest.mark.parametrize("mode", ["frozen", "reverse", "nonfinite", "inconsistent", "large"])
+def test_binding_score_derivative_checks(monkeypatch, mode):
+    """Probe only floating pairs, cross-check the gradient and limit the work."""
+    import jax
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    @jax.custom_vjp
+    def identity(x):
+        return x
+
+    identity.defvjp(lambda x: (x, None), lambda _, g: (g,))
+
+    def loss(x):
+        y = identity(x) if mode == "reverse" else x
+        return .5*(jnp.sum(y[:-1]) - 1.)**2 + .5*(y[:-1] @ y[:-1]) + y[-1]
+
+    jit, probes = jax.jit, []
+
+    def record(fn, *args, **kwargs):
+        compiled = jit(fn, *args, **kwargs)
+        if getattr(fn, "__name__", "") != "derivative_jit":
+            return compiled
+
+        def derivative(x, v):
+            probes.append(np.asarray(v))
+            if mode == "nonfinite":
+                return np.nan
+            if mode == "inconsistent":
+                return 1.e-9
+            return compiled(x, v)
+
+        return derivative
+
+    _stall_barrier(monkeypatch, 1.)
+    monkeypatch.setattr(jax, "jit", record)
+    n = 65 if mode == "large" else 3
+    names = [f"x{i}" for i in range(n+1)]
+    bound = LinearConstraint(dict.fromkeys(names, 1.), upper=17.)
+    start = np.r_[np.full(n, -.125/n), 17.]
+    result = solve_trust_constr(
+        loss, start, [bound], parms=names, floating_mask=np.arange(n),
+        compute_postfit=False, maxiter=4)
+    assert len(probes) == (2 if mode == "frozen" else 0 if mode == "large" else 1)
+    assert all(p[-1] == 0. and p.sum() == 0. and np.count_nonzero(p) == 2 for p in probes)
+    if mode in ("inconsistent", "nonfinite"):
+        assert not result["success"]
+        np.testing.assert_array_equal(result["x"], start)
+    else:
+        assert result["success"]
+        np.testing.assert_allclose(result["x"], np.r_[np.zeros(n), 17.], atol=1.e-12)

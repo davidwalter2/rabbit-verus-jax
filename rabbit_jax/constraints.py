@@ -2102,6 +2102,10 @@ def solve_trust_constr(
     grad_fn = jax.grad(total_loss_jax)
 
     @jax.jit
+    def derivative_jit(x, v):
+        return jax.jvp(total_loss_jax, (x,), (v,))[1]
+
+    @jax.jit
     def hvp_jit(x_raw: jnp.ndarray, p_raw: jnp.ndarray) -> jnp.ndarray:
         p_eff = jnp.where(fmask_jax, p_raw, 0.0)
         _, hv = jax.jvp(grad_fn, (x_raw,), (p_eff,))
@@ -2583,7 +2587,48 @@ def solve_trust_constr(
                 return tangent(_normal_residual(v, row[:, None], force))
             return score
 
-        def direction(at, grad, shift, image):
+        def endpoint_score(at, grad):
+            """Measure small tangent derivatives before adding the normal force."""
+            nonlocal total_njev, total_nfev
+            score = tangent_score(grad)
+            if pivot is None:
+                return score
+            # Cancellation at the scale of the CG tolerance can create a
+            # spurious force in a flat direction or hide a real weak force.
+            eps = np.finfo(float).eps
+            peak = np.max(np.abs(grad))
+            if peak == 0. or np.max(np.abs(score)) > (16.*eps/1.e-9)*peak:
+                return score
+            ids = np.flatnonzero(row)
+            if not 2 <= len(ids) <= 64:
+                return score
+            # Pair each coefficient with the largest one. Keep the
+            # direction exactly tangent by scaling both by a power of two.
+            a = row / _constraint_units(row[None, :])[0]
+            reduced = grad.copy()
+            reduced[pivot] = 0.
+            for j in ids:
+                if j == pivot:
+                    continue
+                v = np.zeros_like(row)
+                v[j], v[pivot] = a[pivot], -a[j]
+                try:
+                    slope = float(derivative_jit(jnp.asarray(at), jnp.asarray(v)))
+                except TypeError as exc:
+                    # A custom reverse rule need not support forward AD.
+                    if "custom_vjp" in str(exc):
+                        return score
+                    raise
+                total_njev += 1
+                total_nfev += 1
+                reduced[j] = slope / a[pivot]
+                common = grad[pivot]*(a[j]/a[pivot])
+                tol = (32.*eps)*abs(grad[j]) + (32.*eps)*abs(common)
+                if not abs(reduced[j] - (grad[j] - common)) <= tol:
+                    return None
+            return tangent(reduced)
+
+        def direction(at, score, shift):
             def matvec(v):
                 product = tangent(hvp(at, tangent(v)))
                 if not 0. < v @ product < np.inf:
@@ -2595,14 +2640,14 @@ def solve_trust_constr(
             H = scipy.sparse.linalg.LinearOperator((n, n), matvec=matvec, dtype=np.float64)
             try:
                 z, failed = scipy.sparse.linalg.cg(
-                    H, -tangent_score(grad + image), rtol=1.e-9, atol=0.,
+                    H, -score, rtol=1.e-9, atol=0.,
                     maxiter=128)
             except np.linalg.LinAlgError:
                 return None
             step = shift + tangent(z)
             return None if failed or not np.isfinite(step).all() else step
 
-        step = direction(x_curr, g, zero, zero)
+        step = direction(x_curr, g, zero)
         if step is None:
             # A restricted minimum can have invalid free curvature.
             # Retain the original one-dimensional bound prediction,
@@ -2629,7 +2674,7 @@ def solve_trust_constr(
             initial = hvp(x_curr, offset)
             if step is None and not 0. < offset @ initial < min(-g @ offset, 1.):
                 return False
-            step = direction(x_curr, g, offset, initial)
+            step = direction(x_curr, tangent_score(g + initial), offset)
             if step is None:
                 return False
 
@@ -2695,11 +2740,11 @@ def solve_trust_constr(
         if first is None:
             return False
         steps = [first]
-        def remaining(at, grad):
+
+        def remaining(at, score):
             # The score left along a face can be small because of the
             # parameter units. Estimate the distance in that same space.
-            score = tangent_score(grad)
-            step = direction(at, grad, zero, zero)
+            step = direction(at, score, zero)
             if step is None:
                 return None
             image = hvp(at, step)
@@ -2708,10 +2753,13 @@ def solve_trust_constr(
             return step, image, cost, gain, confirmed
 
         large_score = first[-1] >= 1.e-6
-        if large_score or np.any(tangent_score(first[2])):
+        score = endpoint_score(first[0], first[2])
+        if score is None:
+            return False
+        if large_score or np.any(score):
             if large_score and total_nit + 2 > maxiter:
                 return False
-            check = remaining(first[0], first[2])
+            check = remaining(first[0], score)
             if check is None:
                 return False
             step, image, cost, gain, confirmed = check
@@ -2737,8 +2785,12 @@ def solve_trust_constr(
                     return False
                 steps.append(second)
 
-        if len(steps) == 2 and np.any(tangent_score(steps[-1][2])):
-            check = remaining(steps[-1][0], steps[-1][2])
+        if len(steps) == 2:
+            score = endpoint_score(steps[-1][0], steps[-1][2])
+            if score is None:
+                return False
+        if len(steps) == 2 and np.any(score):
+            check = remaining(steps[-1][0], score)
             if check is None:
                 return False
             _, _, cost, gain, confirmed = check
