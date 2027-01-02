@@ -334,6 +334,13 @@ distance threshold and the remaining score must still pass the
 trigger for searching. The extension allows 518 products, enough
 for two full cycles. It retains the earlier line minima, the overall
 12-cycle limit, the 80-direction minimum and the 16 MiB basis limit.
+If a material decrease still leaves an unresolved score after the
+extension, Rabbit runs the curvature screens before spending any
+remaining products on one last cycle. This cycle needs at least
+83 products, including the independent check. Within GMRES it
+subtracts `Hp (Hp · v) / (p · Hp)` from `Hv` for each saved
+direction `p`, so strongly measured components need less work.
+The gain still uses a fresh product with the original Hessian.
 With less space or fewer products at the start, Rabbit uses at most
 1,024 conjugate gradient
 iterations targeting the same floor or half the residual norm,
@@ -387,9 +394,9 @@ The solves, initial residual checks and first two curvature searches
 share a limit of 1,586 Hessian-vector products. If at least 44 remain
 after the distance checks, the optional prior search can use up to
 217 additional products. The overall ceiling is 1,803 without the
-residual extension and 2,321 with it. Both allowances use any spare
-products first. This keeps a long residual search from suppressing
-the prior check. With fewer than 44 remaining, Rabbit keeps the
+residual extension and 2,321 with it. The curvature screens take
+priority over the last residual cycle. If that cycle is possible,
+it uses only the products left after those screens. With fewer than 44 remaining, Rabbit keeps the
 original eight-direction screen within the original budget.
 These searches can miss a saddle
 outside the sampled directions. If the iterative solve is inconclusive

@@ -2287,3 +2287,91 @@ def test_extended_search_reaches_flat_direction(monkeypatch, flat_score, expecte
     assert ok == expected
     assert calls == [256, 256, 162, 256]
     np.testing.assert_array_equal(residual, original)
+
+
+@pytest.mark.parametrize("extra,spare,negative,ok", [
+    (1.95e-6, 83, False, True), (2.05e-6, 83, False, False),
+    (2.05e-6, 82, False, True), (1.95e-6, 83, True, False),
+    (1.95e-6, 260, False, True), (2.05e-6, 260, False, False),
+])
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_unused_curvature_products(monkeypatch, extra, spare, negative, ok, duplicate):
+    """Only a sixth direction can reveal the last part of the decrease."""
+    from types import SimpleNamespace
+    import rabbit_jax.saturated_projection as projection
+
+    # H = L D L.T has six independent columns. The last parameter
+    # is unused or duplicates the sixth one. The optimum is unchanged.
+    n = 1025
+    factor = np.eye(7, 6)
+    factor[1:6] += np.eye(5, 6)*.25  # keep the two-rate shortcut off
+    if duplicate:
+        factor[6] = factor[5]
+    diagonal = np.exp2(np.arange(6) - 44.)
+    step, residual = np.zeros((2, n))
+    step[0] = .004
+    residual[1:8] = factor @ np.sqrt(2.*extra*diagonal/6.)
+    score = step + residual
+    original = score.copy()
+    assert np.linalg.norm(residual) < 1.e-6 * np.linalg.norm(step)
+    widths = []
+    screens = []
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        out = v.copy()
+        out[1:8] = factor @ (diagonal * (factor.T @ v[1:8]))
+        return out
+
+    def primary(op, rhs, **kw):
+        for _ in range(512):
+            op @ rhs
+        return step, 512
+
+    def retry(op, rhs, gradient, **kw):
+        # Leave exactly three partial cycles before the extension.
+        for _ in range(1586-727-514):
+            op @ rhs
+        return np.zeros_like(gradient), 0, np.ones(n)
+
+    def partial(op, rhs, **kw):
+        i = len(widths)
+        widths.append(kw["restart"])
+        # All previous searches see the original operator. Only the
+        # last cycle deflates the first five column contributions.
+        assert bool(screens) == (i == 5)
+        first = 5 if i == 5 else 0
+        probe = np.zeros(n)
+        probe[1:8] = [1., -1., 4., 1., .5, 2., -1.]
+        columns = factor[:, first:]
+        expected = columns @ (diagonal[first:] * (columns.T @ probe[1:8]))
+        np.testing.assert_array_equal((op @ probe)[1:8], expected)
+        # Leave one product after the extension. It must be combined
+        # with the unused curvature allowance, even at the 80 cutoff.
+        for _ in range(kw["restart"] + 1 - int(i == 4)):
+            op @ rhs
+        direction = np.zeros(n)
+        direction[i+1] = 1.
+        return direction, 1
+
+    def screen(multiply, size, scale, remaining, confirm):
+        screens.append((len(widths), remaining))
+        for _ in range(remaining-spare):
+            multiply(step)
+        return negative
+
+    monkeypatch.setattr("scipy.sparse.linalg.cg", primary)
+    monkeypatch.setattr(projection, "_retry_scaled_cg", retry)
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", partial)
+    monkeypatch.setattr(projection, "_negative_curvature", screen)
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product)
+    assert projection._stationary(fit, None) == ok
+    assert screens == [(5, 262)]
+    last = spare >= 83 and not negative
+    assert widths == [256, 256, 162, 256, 256] + ([min(256, spare-3)] if last else [])
+    assert calls == 2321 - spare + (min(259, spare) if last else 0)
+    np.testing.assert_array_equal(original, score)

@@ -474,7 +474,7 @@ def _negative_curvature(product, n, scale, remaining, confirm=None):
 
 
 def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, threshold,
-                          *, projected_product=None, extend=None):
+                          *, projected_product=None, extend=None, spare=None):
     """Look for a larger quadratic decrease along a weak combination.
 
     For r = g - Hs the decrease at s + a*d, maximized over a, is
@@ -526,12 +526,21 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
         if budget <= 0:
             raise np.linalg.LinAlgError("Residual search product limit reached")
         budget -= 1
-        return operator @ v
+        response = operator @ v
+        if final_cycle:
+            # Deflate previously measured directions inside the last
+            # Krylov search. For H-conjugate p this is H applied to the
+            # projected vector. Only use this to choose a direction.
+            # Every gain uses a fresh product with the original Hessian.
+            for _, hp, cost in previous:
+                response = response - hp * ((hp @ v) / cost)
+        return response
 
     if width >= 80:
         search = LinearOperator((len(step), len(step)), matvec=counted, dtype=np.float64)
     previous = []
     pair = None
+    extended = final_cycle = False
     cycles = 12
     for attempt in range(cycles):
         if pair is not None:
@@ -585,7 +594,7 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
             current += .5 * gain * gain
             if not 0. <= current < threshold:
                 return False
-            if pair is not None or info == 0 or width < 80 or attempt + 1 == cycles:
+            if pair is not None or final_cycle or info == 0 or width < 80 or attempt + 1 == cycles:
                 break
             # Charge the independent product. After two partial cycles
             # leave room for a further pair if both can use at least
@@ -606,7 +615,8 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
                 mask = np.abs(direction) >= .5 * np.max(np.abs(direction))
                 if budget >= 0 and np.count_nonzero(mask) == 2:
                     pair = np.where(mask, np.sign(direction), 0.)
-                elif (extend is None or len(previous) < 3
+                elif ((extend is None and not (extended and spare is not None))
+                      or len(previous) < 3
                       or current - initial <= 1.e-6 * threshold):
                     break
             residual = residual - (force / curvature) * image
@@ -623,8 +633,18 @@ def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, th
                 width = _cycle_width(len(step), 2 * len(previous))
                 if width < 80 or residual_norm * weight <= floor:
                     break
-                budget = extend() - 1
-                extend = None
+                if extend is not None:
+                    budget = extend() - 1
+                    extended = True
+                    extend = None
+                else:
+                    # Run all curvature screens first. Only spend what
+                    # they leave, including the independent product.
+                    budget = spare() - 1
+                    width = min(width, budget - 2)
+                    if width < 80:
+                        break
+                    final_cycle = True
     return True
 
 
@@ -763,12 +783,6 @@ def _stationary(fit, block, spectral=None):
                 remaining_products = max(remaining_products, _BASE_SCREENS + _RESIDUAL_EXTENSION)
                 return _RESIDUAL_EXTENSION
 
-            if not _residual_distance_ok(operator, gradient, step, residual, edm,
-                                         remaining_products, threshold, projected_product=multiply,
-                                         extend=extend_residual):
-                logger.warning("Matrix-free residual search failed the distance test.")
-                return False
-
             def downhill(direction, curvature):
                 # A quadratic along this direction would fall by at least
                 # threshold on one side. Keep frozen coordinates untouched.
@@ -787,15 +801,31 @@ def _stationary(fit, block, spectral=None):
                         return True
                 return False
 
-            # A long residual search can leave room for the first two
-            # screens but hide a saddle in unequal prior units. Protect
-            # the optional third screen here, after all distance checks.
-            # Taking its cost from the residual budget can mask a weak
-            # score. Use any unspent products first, up to 217 extra.
-            if len(active) <= _MAX_PRIOR_SIZE and remaining_products >= _BASE_SCREENS:
-                remaining_products = max(remaining_products,
-                                         _BASE_SCREENS + _PRIOR_SCREEN + _EXTRA_DIRECTIONS)
-            if _negative_curvature(multiply, len(active), scale, remaining_products, downhill):
+            negative = None
+
+            def screen(reclaim=True):
+                # Do not take the cost of the optional prior screen
+                # from the residual search. Use unspent products first,
+                # up to 217 extra. Return any unused allowance once.
+                nonlocal remaining_products, negative
+                if len(active) <= _MAX_PRIOR_SIZE and remaining_products >= _BASE_SCREENS:
+                    extra = _PRIOR_SCREEN + _EXTRA_DIRECTIONS
+                    if reclaim:
+                        remaining_products += extra
+                    else:
+                        remaining_products = max(remaining_products, _BASE_SCREENS + extra)
+                negative = _negative_curvature(multiply, len(active), scale, remaining_products, downhill)
+                return 0 if negative else remaining_products
+
+            if not _residual_distance_ok(operator, gradient, step, residual, edm,
+                                         remaining_products, threshold, projected_product=multiply,
+                                         extend=extend_residual, spare=screen):
+                logger.warning("Matrix-free residual search failed the distance test.")
+                return False
+
+            if negative is None:
+                screen(reclaim=False)
+            if negative:
                 logger.warning("Matrix-free stationarity check found negative curvature.")
                 return False
         except (np.linalg.LinAlgError, FloatingPointError) as exc:
