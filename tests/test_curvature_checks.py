@@ -746,3 +746,69 @@ def test_matrix_free_iteration_limit_uses_full_score(monkeypatch):
     monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
     assert _stationary(fit, None)
     assert len(attempts) == 2
+
+
+@pytest.mark.parametrize("n", [1025, 6920])
+@pytest.mark.parametrize("exceptional", [-1., 0., 1.])
+def test_matrix_free_saddle_among_strong_modes(n, exceptional):
+    """Diagonal scaling can spread the repeated unit-prior eigenvalue."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    rng = np.random.default_rng(17)
+    directions = np.linalg.qr(rng.normal(size=(n-1, 25)), mode="reduced")[0]
+    update = np.r_[np.geomspace(10., 1.e6, 24), exceptional - 1.]
+    score = np.zeros(n)
+    score[-1] = .001
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        out = v.copy()
+        out[:-1] += directions @ (update * (directions.T @ v[:-1]))
+        return out
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product,
+                          minimizer_result=SimpleNamespace(fun=1.))
+    assert _stationary(fit, None) == (exceptional >= 0.)
+    assert calls <= 2 + 44  # One CG step, its residual and the two searches.
+
+
+def test_two_curvature_searches_respect_remaining_budget():
+    """The extra search must fit after the original scaled check."""
+    from rabbit_jax.saturated_projection import _negative_curvature
+
+    diagonal = np.linspace(1., 4., 1025)
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        return diagonal * v
+
+    scales = np.ones_like(diagonal)
+    assert not _negative_curvature(product, len(scales), scales, remaining=8)
+    assert calls == 8
+    calls = 0
+    assert not _negative_curvature(product, len(scales), scales, remaining=44)
+    assert calls == 8 + 32
+
+
+def test_ritz_direction_is_rechecked_in_fit_coordinates():
+    """A candidate negative mode needs a separate, unscaled product."""
+    from rabbit_jax.saturated_projection import _negative_ritz
+
+    scale = np.array([.5, .25])
+    probes = []
+
+    def product(v):
+        probes.append(v.copy())
+        return -v / scale**2
+
+    negative, used = _negative_ritz(product, np.random.default_rng(1), 2, scale, 8)
+    assert negative and used == 1
+    assert len(probes) == 2
+    assert np.linalg.norm(probes[-1] / scale) == pytest.approx(1.)
+    np.testing.assert_allclose(np.abs(probes[0]), np.abs(probes[-1]), rtol=1.e-14)

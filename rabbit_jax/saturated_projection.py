@@ -232,24 +232,11 @@ def _scaled_residual_ok(scale, gradient, residual):
         return np.isfinite(norm) and np.linalg.norm(scale * residual) <= 1.e-6 * norm
 
 
-def _negative_curvature(product, n, scale):
-    """Look outside the score Krylov space for a direction of descent.
-
-    A small EDM can hide a saddle if CG never sees the unstable mode.
-    Search in a second, fixed Krylov space of S H S, and confirm a
-    negative Ritz value by evaluating the direction in fit coordinates.
-    This bounded test cannot certify positive semidefiniteness.
-    """
-    rng = np.random.default_rng(1)
-    if scale is None:
-        # Two sign products give the exact relative scales on a diagonal
-        # problem and a cheap estimate for coupled rows.
-        a, b = (product(rng.choice((-1., 1.), size=n)) for _ in range(2))
-        norms = np.maximum(np.abs(a), np.abs(b))
-        scale = 1. / np.sqrt(np.where(norms > 0., norms, 1.))
+def _negative_ritz(product, rng, n, scale, steps):
+    """Find a negative Ritz value and confirm it in the fit coordinates."""
     q = rng.normal(size=n)
     q /= np.linalg.norm(q)
-    basis = np.empty((8, n))
+    basis = np.empty((steps, n))
     images = np.empty_like(basis)
     for i in range(len(basis)):
         basis[i] = q
@@ -272,12 +259,39 @@ def _negative_curvature(product, n, scale):
         raise np.linalg.LinAlgError("Non-finite projected spectrum")
     cutoff = _FLAT_RTOL * np.max(np.abs(eig))
     if eig[0] >= -cutoff:
-        return False
+        return False, len(rows)
     direction = scale * (vectors[:, 0] @ rows)
     curvature = direction @ product(direction)
     if not np.isfinite(curvature):
         raise np.linalg.LinAlgError("Non-finite curvature")
-    return curvature < -cutoff
+    return curvature < -cutoff, len(rows)
+
+
+def _negative_curvature(product, n, scale, remaining):
+    """Screen for saddles independently of the score, within the HVP budget.
+
+    Row scaling resolves weak individual coordinates but can spread a
+    repeated eigenvalue from unit priors over the whole spectrum. In
+    that case a second Krylov search in the original coordinates can
+    separate the few measured modes. Neither search certifies the full
+    Hessian is positive semidefinite.
+    """
+    rng = np.random.default_rng(1)
+    if scale is None:
+        # Two sign products give the exact relative scales on a diagonal
+        # problem and a cheap estimate for coupled rows.
+        a, b = (product(rng.choice((-1., 1.), size=n)) for _ in range(2))
+        norms = np.maximum(np.abs(a), np.abs(b))
+        scale = 1. / np.sqrt(np.where(norms > 0., norms, 1.))
+    negative, used = _negative_ritz(product, rng, n, scale, 8)
+    # Keep the original screen near the work limit. Its two scaling
+    # probes, eight directions and confirmation cost at most 11 HVPs.
+    # An early invariant subspace already captured the sampled spectrum.
+    if negative or used < 8 or remaining < 11 + 32 + 1:
+        return negative
+    # One common factor preserves eigenvalue multiplicities and keeps
+    # the product scales bounded even for very large curvatures.
+    return _negative_ritz(product, rng, n, scale.min(), 32)[0]
 
 
 def _stationary(fit, block, spectral=None):
@@ -407,7 +421,7 @@ def _stationary(fit, block, spectral=None):
         return False
     if block is None:
         try:
-            if _negative_curvature(multiply, len(active), scale):
+            if _negative_curvature(multiply, len(active), scale, remaining_products):
                 logger.warning("Matrix-free stationarity check found negative curvature.")
                 return False
         except (np.linalg.LinAlgError, FloatingPointError) as exc:
