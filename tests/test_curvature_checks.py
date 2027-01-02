@@ -2244,3 +2244,46 @@ def test_residual_extension_requires_unresolved_score(monkeypatch, mode):
         assert widths == [256, 256]
     else:
         assert widths == [256, 256, 162] + ([256] if mode == "extend" else [])
+
+
+@pytest.mark.parametrize("flat_score,expected", [(0., True), (1.e-10, False)])
+def test_extended_search_reaches_flat_direction(monkeypatch, flat_score, expected):
+    """A partial solve after the extension can find a null direction."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    step = np.zeros(1025)
+    step[0] = .004
+    residual = np.zeros_like(step)
+    weak = 2.**-40
+    residual[1:4] = np.sqrt(8.e-12*weak)
+    residual[4:6] = [flat_score, 1.e-10]
+    original = residual.copy()
+    calls = []
+
+    def product(v):
+        y = v.copy()
+        y[1:4] *= weak
+        y[4] = 0.
+        return y
+
+    def strict(v):
+        y = product(v)
+        assert v @ y > 0.
+        return y
+
+    def partial(op, rhs, **kw):
+        calls.append(kw["restart"])
+        for _ in range(kw["restart"] + 2):
+            op @ rhs
+        direction = np.zeros_like(rhs)
+        direction[len(calls)] = 1.
+        return direction, 1
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", partial)
+    op = LinearOperator((len(step),)*2, matvec=strict, dtype=float)
+    ok = _residual_distance_ok(op, step+residual, step, residual, 8.e-6, 727, 1.e-5,
+                               projected_product=product, extend=lambda: 518)
+    assert ok == expected
+    assert calls == [256, 256, 162, 256]
+    np.testing.assert_array_equal(residual, original)

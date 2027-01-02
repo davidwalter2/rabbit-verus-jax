@@ -3228,3 +3228,32 @@ def test_sparse_endpoint_repeats(monkeypatch, readings, success):
         np.testing.assert_allclose(result["x"], np.r_[np.zeros(n), 17.], atol=1.e-12)
     else:
         np.testing.assert_array_equal(result["x"], start)
+
+
+@pytest.mark.parametrize("power,side", [(-80, -1.), (0, 1.), (60, 1.)])
+def test_second_correction_with_frozen_offset(monkeypatch, power, side):
+    """The endpoint still contains the fixed term on the second tangent step."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    names = ["x", "offset", "y"]
+    anchor = -1024.
+    start = [-.125 - 5.*2.**-45, anchor, -.1]
+    unit = 2.**power
+    bounds = {"lower" if side < 0. else "upper": side*unit*anchor}
+    bound = LinearConstraint(dict.fromkeys(names[:2], side*unit), **bounds)
+
+    def loss(x):
+        y = x[2]
+        return .5*(x[0]-.25)**2 + .5*y*y + .02*y**3/3.
+
+    _stall_barrier(monkeypatch, side*.25)
+    points = []
+    result = solve_trust_constr(
+        loss, start, [bound], parms=names, floating_mask=np.array([0, 2]),
+        maxiter=4, on_iterate=points.append, compute_postfit=False)
+    assert result["success"] and result["nit"] == len(points) == 4
+    assert all(x[1] == anchor for x in points)
+    assert abs(points[-2][2]) > 1.e-6
+    assert abs(points[-1][2]) < 1.e-9
+    assert abs(result["x"][0]) <= np.spacing(abs(anchor))
+    assert result["multipliers"][0]*unit == pytest.approx(side*.25)
