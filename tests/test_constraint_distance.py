@@ -2131,3 +2131,114 @@ def test_three_newton_solves_at_bound(monkeypatch):
     assert np.linalg.norm(scale**2 * points[-2][1:]) > 1.e-6
     np.testing.assert_allclose(res["x"], 0., atol=1.e-9)
     assert res["multipliers"][0] == pytest.approx(.4)
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("side", [-1., 1.])
+def test_binding_step_at_origin(monkeypatch, power, side):
+    """The closest point on the tilted face is the origin."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    row = np.array([-9., -4., -3.])
+    q = row/np.linalg.norm(row)
+    t = np.r_[-q[1], q[0], 0.]
+    start = .03*t/np.linalg.norm(t) - .085*side*q
+    unit = 2.**power
+    names = ["x", "y", "z"]
+    bounds = {"upper": 0.} if side > 0. else {"lower": 0.}
+    cap = LinearConstraint(row[None]*unit, names=names, **bounds)
+    _stall_barrier(monkeypatch, side*.4*8./np.linalg.norm(row))
+    res = solve_trust_constr(lambda x: .5*jnp.sum((x-.4*side*q)**2),
+                             start, [cap], parms=names, maxiter=4, compute_postfit=False)
+    assert res["success"] and res["nit"] == 3
+    np.testing.assert_allclose(res["x"], 0., atol=1.e-15)
+    assert res["multipliers"][0]*unit*np.linalg.norm(row) == pytest.approx(.4*side)
+
+
+@pytest.mark.parametrize("end,width,offset", [
+    (1., 1., 1.e-10), (0., 1., 1.e-14), (0., 2.**34, 3.e-8)])
+def test_binding_slack_must_be_roundoff(monkeypatch, end, width, offset):
+    """Same endpoint derivatives, but a real gap exceeds one of the slack limits."""
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    start = end - width/8.
+
+    def constraint(x):
+        y = (x[0]-start)*8./width
+        return x[0] - offset*(3.*y*y-2.*y*y*y)
+
+    _stall_barrier(monkeypatch, .4/width)
+    res = solve_trust_constr(lambda x: .5*((x[0]-end)/width-.4)**2,
+                             [start], [NonlinearConstraint(constraint, upper=end)],
+                             maxiter=4, compute_postfit=False)
+    assert not res["success"] and res["nit"] == 2
+    np.testing.assert_array_equal(res["x"], [start])
+
+
+def test_failed_prediction_requires_positive_normal_curvature(monkeypatch):
+    """The tangent can hide negative curvature of the normal shift."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, .4)
+    # The free solve encounters negative curvature. Moving both
+    # coordinates to zero would reduce the loss with positive total
+    # curvature, but the normal prediction alone has negative curvature.
+    start = [-.125, .25]
+    res = solve_trust_constr(lambda x: .5*(x[1]**2-x[0]**2) - .4*x[0],
+                             start, [LinearConstraint({"x": 1.}, upper=0.)],
+                             parms=["x", "y"], maxiter=4, compute_postfit=False)
+    assert not res["success"] and res["nit"] == 2
+    np.testing.assert_array_equal(res["x"], start)
+
+
+@pytest.mark.parametrize("relative,small,ok", [
+    (0., True, True), (.1, True, False), (-5.e-7, False, False), (5.e-7, False, False)])
+def test_negligible_step_needs_independent_distance_checks(monkeypatch, relative, small, ok):
+    """Isolate the residual check and both estimates of the squared distance."""
+    import scipy.sparse.linalg as la
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, .4)
+    cg = la.cg
+    count = 0
+    # At a step -a*y, the estimates are a*H*y**2 and a**2*H*y**2.
+    # For either sign of a-1, choose y to straddle 1e-16 while
+    # satisfying the equation to better than 1e-6.
+    a = 1. + relative
+    y = 5.e-13 if small else 1.e-12/a**.75
+
+    def approximate(op, rhs, **kwargs):
+        nonlocal count
+        if kwargs["rtol"] != 1.e-9:
+            return cg(op, rhs, **kwargs)
+        count += 1
+        if count == 1:
+            return np.array([.25, y]), 0
+        return np.array([0., -a*y]), 0
+
+    monkeypatch.setattr(la, "cg", approximate)
+    start = [-.5, 0.]
+    res = solve_trust_constr(lambda x: .5*((x[0]+.25)**2 + 1.e8*x[1]**2),
+                             start, [LinearConstraint({"x": 1.}, upper=0.)],
+                             parms=["x", "y"], maxiter=4, compute_postfit=False)
+    assert count == 2 and bool(res["success"]) == ok
+    assert res["nit"] == 2 + int(ok)
+    np.testing.assert_array_equal(res["x"], [-.25, y] if ok else start)
+
+
+def test_second_tangent_projection(monkeypatch):
+    """The normal force must not limit accuracy along a tilted face."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, .4)
+    q = np.array([1., 2.])/np.sqrt(5.)
+    centre = np.array([.5, .5])
+    target = centre + .4*q
+    start = centre - .001*q + 1.e-9*np.array([-q[1], q[0]])
+    cap = LinearConstraint({"x": 1., "y": 2.}, upper=1.5)
+    res = solve_trust_constr(lambda x: .5*jnp.sum((x-target)**2),
+                             start, [cap], parms=["x", "y"], maxiter=4, compute_postfit=False)
+    assert res["success"]
+    np.testing.assert_allclose(res["x"], centre, atol=1.e-14, rtol=0.)

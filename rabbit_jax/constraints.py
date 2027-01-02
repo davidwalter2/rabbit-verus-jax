@@ -2687,6 +2687,14 @@ def solve_trust_constr(
                 # its individual terms, especially after cancellation.
                 slack = abs(vals[i] - end)
                 tol = (1.e-12*np.abs(row)) @ np.abs(new)
+                # A step ending at zero can lose the last bits of
+                # the starting point. Bound this additional allowance
+                # by the floating-slope part of the feasibility check.
+                if slack > tol:
+                    update = (8.*np.finfo(float).eps*np.abs(row)) @ np.abs(at)
+                    if not np.isfinite(update):
+                        return None
+                    tol = max(tol, min(update, 1.e-8*np.max(np.abs(row))))
                 if not (np.isfinite(tol) and slack <= tol and np.array_equal(jac[i], row)):
                     return None
             elif not lower[i] <= vals[i] <= upper[i]:

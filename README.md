@@ -521,9 +521,14 @@ step predicts whether the correction will reach the bound, including
 correlations between parameters. If the free solve fails, Rabbit can
 still try a step to a bound when the normal has positive curvature
 and the predicted minimum in that direction lies beyond the bound.
-At a binding bound, the row must keep its derivative. The slack cannot
-exceed `1e-12` times the sum of the absolute linear terms in floating
-coordinates. The multiplier times slack cannot exceed `1e-8` in magnitude.
+At a binding bound, the row must keep its derivative. The slack limit
+is `1e-12` times the sum of the absolute linear terms in floating
+coordinates at the trial point. Near zero, the solver also allows
+for cancellation in the step. It uses the larger of that limit and
+eight machine epsilons times the same sum at the start of the step.
+The extra allowance is capped at `1e-8` times the largest absolute
+floating derivative. The multiplier times slack cannot exceed
+`1e-8` in magnitude.
 
 If the gradient along the bound remains large, the fit can spend
 one more available iteration on a tangent step. It checks both steps
