@@ -2537,14 +2537,18 @@ def solve_trust_constr(
         tol = max(gtol, np.finfo(float).eps)
         force = np.sqrt(np.abs(v[wrong])) * np.sqrt(size)
         suspect = wrong.copy()
-        suspect[wrong] = (force > np.sqrt(tol)) & (force*fraction <= np.sqrt(32.*tol))
+        # Step-size termination can precede the gradient tolerance.
+        # The force can still be material even away from the bound.
+        suspect[wrong] = (force > np.sqrt(tol)) & (
+            (last_res.status == 2) | (force*fraction <= np.sqrt(32.*tol)))
         if not suspect.any() or _release_distance(suspect, preconditioner) < limit:
             return None
         return suspect
 
     def _polish_inequality(*, release=False):
         """Try a local Newton correction after a precision-limited barrier solve."""
-        nonlocal x_curr, total_nit, total_nfev, total_njev, total_nhev
+        nonlocal x_curr, total_nit, total_nfev, total_njev, total_nhev, release_gain
+        release_gain = 0.
         if last_live is None or np.count_nonzero(last_live) != 1:
             return False
         i = np.flatnonzero(last_live)[0]
@@ -2740,6 +2744,13 @@ def solve_trust_constr(
         first = trial(x_curr, value, g, step)
         if first is None:
             return False
+        if release:
+            # Even without a spare iteration, a lower feasible loss is
+            # evidence against accepting the old point. Keep it separate
+            # from the optimizer state until both steps are verified.
+            release_gain = value - first[1]
+            if total_nit >= maxiter:
+                return False
         steps = [first]
 
         def remaining(at, score):
@@ -2810,6 +2821,7 @@ def solve_trust_constr(
 
     refined = None
     unresolved = corrected = False
+    release_gain = 0.
     warm_info: dict[str, Any] | None = None
     if not use_warm:
         _run_leg("cold")
@@ -2848,6 +2860,22 @@ def solve_trust_constr(
 
     if has_constraints and last_res.success and not corrected:
         suspect = _stalled_at_bound(1.e-6)
+        # Step-size stops need not have a small gradient. A single
+        # bound can hide an interior minimum even with the expected
+        # multiplier sign and outside the near-bound release test.
+        if (warm_info is not None and warm_info["legs"][-1] == "warm"
+                and last_res.status == 2
+                and (suspect is not None or last_res.optimality > max(gtol, np.finfo(float).eps))):
+            if _polish_inequality(release=True):
+                warm_info["legs"].append("release-newton")
+                corrected = True
+                suspect = None
+            elif suspect is None and release_gain >= _BARRIER_EDM_TOL:
+                # An uncommitted feasible trial disproves convergence.
+                last_res.success = False
+                last_res.status = 0
+                last_res.message = "Unresolved interior decrease after a warm step-size stop."
+                logger.warning("[minimize] %s", last_res.message)
         if suspect is not None and total_nit < maxiter:
             # Start with order-one slacks in the solver coordinates.
             # Without this change of units, a wide preconditioned

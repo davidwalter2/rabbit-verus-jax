@@ -542,7 +542,10 @@ sum over many parameters or a very wide preconditioned parameter.
 With multiplier `v`, gap `s` and derivative row `J` in solver coordinates,
 Rabbit checks forces `|v| max|J|` above the gradient tolerance when
 multiplying by `s² / (||J||² + s²)` brings them within 32 times that
-tolerance.
+tolerance. If SciPy stopped on the step-size limit (`xtol`), the
+gradient can still exceed the tolerance. In that case Rabbit checks
+every wrong-sign force above the gradient tolerance, even farther
+inside a bound.
 
 For these rows Rabbit removes their multipliers from the gradient
 and estimates the distance to the free solution in objective units
@@ -560,7 +563,12 @@ On a warm start with one releasing inequality, a full restart with
 fresh slacks can move a narrow parameter far from a nearby minimum.
 If the warm solve succeeded but the row still needs release after
 the usual release steps, Rabbit first tries the local correction
-described below. It must stay strictly inside the bound and cannot
+described below. It also tries the correction after a warm `xtol`
+stop with a suspect force or an optimality residual above tolerance.
+Even a multiplier with the expected sign can hide an interior minimum.
+If the fit cannot finish the correction or restart, a feasible trial
+that reduces the loss by at least `1e-5` rules out convergence at the
+old point. An uncommitted trial consumes no optimizer iteration. It must stay strictly inside the bound and cannot
 increase the loss. Otherwise the full release leg still runs.
 
 An interior solution can pass the optimizer's gradient check even when

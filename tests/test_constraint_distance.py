@@ -2918,3 +2918,82 @@ def test_second_correction_at_origin(monkeypatch, power, side):
     assert abs(b @ points[-1]) < 1.e-9
     assert abs(a @ result["x"]) < 1.e-15
     assert result["multipliers"][0]*unit == pytest.approx(side*.25)
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+@pytest.mark.parametrize("dense", [False, True])
+@pytest.mark.parametrize("budget", [1, 2])
+def test_warm_step_limit_inside_bound(monkeypatch, budget, dense, side):
+    """A stalled warm solve can return the wrong sign far from an endpoint."""
+    from rabbit_jax.constraints import solve_trust_constr, scipy_supports_slack_override
+
+    if not scipy_supports_slack_override()[0]:
+        pytest.skip("SciPy has no warm-start slack override")
+    _stall_barrier(monkeypatch, -side*.01)
+    bound = LinearConstraint({"x": 1.}, **({"upper": .1} if side > 0. else {"lower": -.1}))
+    start = [side*.01]
+    points = []
+    result = solve_trust_constr(
+        lambda x: .5*x[0]**2, start, [bound], parms=["x"], maxiter=budget,
+        warm_start=True, on_iterate=points.append, compute_postfit=dense)
+    assert result["nit"] == len(points) == budget
+    if budget == 1:
+        assert not result["success"] and "multiplier sign" in result["message"]
+        np.testing.assert_array_equal(result["x"], start)
+    else:
+        assert result["success"] and result["warm_start_legs"] == ["warm", "release-newton"]
+        np.testing.assert_allclose(result["x"], 0., atol=1.e-14)
+        assert result["multipliers"][0] == 0.
+
+
+@pytest.mark.parametrize("rise", [0., 2.e-9])
+def test_warm_step_limit_release_never_increases_loss(monkeypatch, rise):
+    """Both Newton steps must reduce the loss on a warm release."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr, scipy_supports_slack_override
+
+    if not scipy_supports_slack_override()[0]:
+        pytest.skip("SciPy has no warm-start slack override")
+    _stall_barrier(monkeypatch, 10.)
+
+    def loss(x):
+        t = x[0]/.001
+        return .5*t*t + 5.e-4/3.*t**3 + jnp.where(jnp.abs(t) < 1.e-9, rise, 0.)
+
+    start = [-1.e-5]
+    points = []
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"x": 1.}, lower=-.0005)], parms=["x"],
+        maxiter=3, warm_start=True, on_iterate=points.append, compute_postfit=False)
+    if rise:
+        assert not result["success"] and result["nit"] == 2
+        np.testing.assert_array_equal(points, [start, start])
+        np.testing.assert_array_equal(result["x"], start)
+    else:
+        assert result["success"] and result["nit"] == 3
+        assert result["warm_start_legs"] == ["warm", "release-newton"]
+        assert abs(points[-2][0]) > 1.e-11
+        assert abs(result["x"][0]) < 1.e-15
+
+@pytest.mark.parametrize("budget", [1, 2])
+def test_warm_step_limit_expected_sign(monkeypatch, budget):
+    """A small multiplier with the expected sign can still hide an interior solution."""
+    from rabbit_jax.constraints import solve_trust_constr, scipy_supports_slack_override
+
+    if not scipy_supports_slack_override()[0]:
+        pytest.skip("SciPy has no warm-start slack override")
+    _stall_barrier(monkeypatch, 1.e-9)
+    points = []
+    start = [.01]
+    result = solve_trust_constr(
+        lambda x: .5*x[0]**2, start, [LinearConstraint({"x": 1.}, upper=.1)],
+        parms=["x"], warm_start=True, maxiter=budget, compute_postfit=False,
+        on_iterate=points.append)
+    assert result["nit"] == len(points) == budget
+    if budget == 1:
+        assert not result["success"] and "interior decrease" in result["message"]
+        np.testing.assert_array_equal(points, [start])
+        np.testing.assert_array_equal(result["x"], start)
+    else:
+        assert result["success"] and result["warm_start_legs"] == ["warm", "release-newton"]
+        np.testing.assert_allclose(result["x"], 0., atol=1.e-14)
