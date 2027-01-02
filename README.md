@@ -473,13 +473,23 @@ The reported values, derivatives and multipliers stay in the input units.
 A profile scan starts each fit at the nominal point. A bound that holds
 there can become inactive as the scanned parameter moves. After a
 successful solve, Rabbit checks the sign of each multiplier against
-the nearer endpoint. For a gap below one solver unit, a wrong sign
-can be hidden by the small slack. Rabbit checks for a multiplier
-magnitude above the gradient tolerance with magnitude times squared
-gap at most 32 times that tolerance. In this case it restarts once
-with fresh slacks, using the remaining iteration budget and keeping
-all constraints. If this test still fails or there is no budget for a
-restart, Rabbit marks the fit unsuccessful.
+the nearer endpoint. A small slack can hide a wrong sign even for a
+sum over many parameters or a very wide preconditioned parameter.
+With multiplier `v`, gap `s` and derivative row `J` in solver coordinates,
+Rabbit checks forces `|v| max|J|` above the gradient tolerance when
+multiplying by `s² / (||J||² + s²)` brings them within 32 times that
+tolerance.
+
+For these rows Rabbit removes their multipliers from the gradient
+and estimates the distance to the free solution in objective units
+using at most 64 Hessian-vector products. A signed probe scales the
+conjugate gradient solve. An independent product checks the equation
+to relative precision `1e-6`. An estimated decrease of at least `1e-6`
+or a failed check triggers one restart with fresh slacks, allowing for
+the preconditioned row lengths. This uses the remaining iterations and
+keeps all constraints. With no budget left, a failed check after the
+restart, or a remaining decrease of at least `1e-5` on these rows
+after the restart, Rabbit marks the fit unsuccessful.
 
 An interior solution can pass the optimizer's gradient check even when
 a bound on a narrow parameter is still several hundredths of a standard

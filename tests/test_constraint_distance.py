@@ -1897,3 +1897,96 @@ def test_stalled_cap_checks_multiplier_times_slack(monkeypatch):
                              maxiter=4, compute_postfit=False)
     assert not fit["success"] and fit["nit"] == 2
     np.testing.assert_array_equal(fit["x"], start)
+
+
+@pytest.mark.parametrize("side,power", [(1., -80), (-1., 0), (1., 60)])
+@pytest.mark.parametrize("n,width,gap,shift", [(300, 1., 6.e-4, 1.), (1000, 1., .003, .1),
+                                             (1, 1.e4, 5.e-6, 1.), (1, 1.e6, 1.e-9, .1)])
+def test_release_wide_or_summed_row(n, width, gap, shift, side, power):
+    """A small projected gradient need not locate the free minimum."""
+    import jax.numpy as jnp
+    from rabbit.preconditioner import Preconditioner
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    unit = 2.**power
+    start = np.full(n, -side*gap*width/n)
+    target = np.full(n, -side*shift*width/np.sqrt(n))
+    bounds = {"upper": 0.} if side > 0. else {"lower": 0.}
+    row = NonlinearConstraint(lambda x: unit*jnp.sum(x), **bounds)
+    pc = Preconditioner.from_hessian(np.eye(n)/width**2, start, [[0]]) if n == 1 else None
+    visits = []
+    res = solve_trust_constr(
+        lambda x: .5*jnp.sum(((x-target)/width)**2), start, [row], maxiter=64,
+        compute_postfit=False, preconditioner=pc, on_iterate=visits.append)
+    assert res["success"] and res["nit"] == len(visits) <= 64
+    assert res["hess"] is None
+    assert np.linalg.norm((res["x"]-target)/width) < 1.e-6
+    assert res["constraint_values"][0] / (unit*width) == pytest.approx(-side*shift*np.sqrt(n))
+
+
+@pytest.mark.parametrize("edm,steps,ok", [(2.e-11, 1, True), (.99e-6, 1, True),
+                                         (1.01e-6, 2, True), (.99e-5, 2, True),
+                                         (1.01e-5, 2, False)])
+def test_inactive_multiplier_distance(monkeypatch, edm, steps, ok):
+    """Check the physical distance before and after a simulated restart."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, -2.e-6)
+    start = [1.-1.e-8, .3, 8.]
+    mean = start[0] - np.sqrt(2.*edm)
+    res = solve_trust_constr(
+        lambda x: .5*((x[0]-mean)**2 + (x[1]-.3)**2 + x[2]**2), start,
+        [LinearConstraint({"x": 1.}, upper=1.)], parms=["x","y","fixed"],
+        floating_mask=[True, True, False], compute_postfit=False, maxiter=4)
+    assert res["success"] == ok
+    assert res["nit"] == len(res["loss_history"]) == steps
+    np.testing.assert_array_equal(res["x"], start)
+
+
+@pytest.mark.parametrize("case", ["status", "nan", "residual", "negative"])
+def test_unconfirmed_release_distance_rejects(monkeypatch, case):
+    from rabbit_jax.constraints import solve_trust_constr
+    import scipy.sparse.linalg
+
+    _stall_barrier(monkeypatch, -2.e-6)
+    start = [1.-1.e-9]
+    mean = start[0] - 1.e-5
+
+    def solve(operator, rhs, **kwargs):
+        assert kwargs["maxiter"] == 62
+        if case == "nan":
+            return np.full_like(rhs, np.nan), 0
+        if case == "residual":
+            return .99*rhs, 0
+        return rhs, 1
+
+    monkeypatch.setattr(scipy.sparse.linalg, "cg", solve)
+    sign = -1. if case == "negative" else 1.
+    res = solve_trust_constr(
+        lambda x: .5*sign*(x[0]-mean)**2, start, [LinearConstraint({"x": 1.}, upper=1.)],
+        parms=["x"], compute_postfit=False, maxiter=4)
+    assert not res["success"] and res["nit"] == 2
+    assert "multiplier sign" in res["message"]
+
+
+@pytest.mark.parametrize("dense", [True, False])
+def test_independent_positive_rates(dense):
+    """The free Poisson minimum has all fifty signal rates strictly positive."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import BoundsConstraint, solve_trust_constr
+
+    n = 50
+    rng = np.random.default_rng(0)
+    target = rng.uniform(.2, 2., n)
+    sigma = .1*10.**rng.uniform(-1., 1., n)
+    row = BoundsConstraint(indices=np.arange(n), lower=np.zeros(n))
+
+    def loss(x):
+        return jnp.sum((x-target-target*jnp.log(x/target)) * (target/sigma**2))
+
+    res = solve_trust_constr(loss, np.ones(n), [row], compute_postfit=dense, maxiter=500)
+    assert res["success"] and np.linalg.norm((res["x"]-target)/sigma) < 1.e-4
+    if dense:
+        assert not res["postfit"]["active"] and res["postfit"]["edm_tangent"] < 5.e-9
+    else:
+        assert res["hess"] is None

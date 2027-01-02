@@ -2473,34 +2473,104 @@ def solve_trust_constr(
                 break
             warm_info["legs"].append("release-step")
 
-    def _stalled_at_bound():
-        """Check SciPy's multiplier sign against the nearer endpoint."""
+    def _release_distance(drop, pc):
+        """Estimate the loss decrease after dropping suspect barrier forces.
+
+        Work in the coordinates of the last SciPy solve. Form the
+        residual from the retained multipliers, without subtracting
+        two large estimates of the force. Only use this to confirm
+        stationarity when a constraint screen would otherwise fail.
+        """
+        v = np.where(drop, 0., last_res.v[0])
+        r = last_res.grad + last_res.jac[0].T @ v
+        if not np.isfinite(r).all():
+            return np.inf
+        norm = np.linalg.norm(r)
+        if not np.any(r):
+            return 0.
+        if not 0. < norm < np.inf:
+            return np.inf
+
+        def product(p):
+            nonlocal total_nhev
+            if not np.isfinite(p).all():
+                raise np.linalg.LinAlgError("Non-finite release direction")
+            total_nhev += 1
+            if pc is None:
+                y = eval_hessp(x_curr, p)
+            else:
+                y = pc.hessp_to_internal(p, lambda q: eval_hessp(x_curr, q))
+            if not np.isfinite(y).all() or not 0. < p @ y < np.inf:
+                raise np.linalg.LinAlgError("Invalid curvature on release")
+            return y
+
+        H = scipy.sparse.linalg.LinearOperator((n, n), matvec=product, dtype=np.float64)
+        try:
+            # One signed probe is exact for independent parameters.
+            # It is only a preconditioner. Check the actual equation
+            # separately, within the same 64-product budget.
+            signs = np.sign(r)
+            scale = signs * product(signs)
+            M = None
+            if np.all(scale[signs != 0.] > 0.):
+                scale[signs == 0.] = 1.
+                M = scipy.sparse.linalg.LinearOperator(
+                    (n, n), matvec=lambda p: p / scale, dtype=np.float64)
+            step, info = scipy.sparse.linalg.cg(H, r, M=M, rtol=1.e-7, atol=0., maxiter=62)
+            if info or not np.isfinite(step).all():
+                return np.inf
+            if not np.linalg.norm(product(step) - r) <= 1.e-6 * norm:
+                return np.inf
+            edm = float(_vk.edm_dot_half(_vk_f64(r), _vk_f64(step)))
+            return edm if 0. <= edm < np.inf else np.inf
+        except (np.linalg.LinAlgError, FloatingPointError):
+            return np.inf
+
+    def _stalled_at_bound(limit):
+        """Identify multipliers that can hide a genuine displacement."""
         if last_live is None or not last_res.v:
-            return False
+            return None
         lo, hi = lower[last_live], upper[last_live]
         v, value = last_res.v[0], last_res.constr[0]
-        # At a local minimum the multiplier is nonnegative on an
-        # upper face and nonpositive on a lower one. A very small
-        # slack can hide an incorrect sign from the stopping test.
         dl, dh = np.abs(value - lo), np.abs(hi - value)
         wrong = ((v < 0.) & (dh < dl)) | ((v > 0.) & (dl < dh))
-        # In the scaled slack coordinates a wrong multiplier v can
-        # leave a residual of order |v|*gap**2 in the parameter
-        # gradient. Allow for row scaling and roundoff in this screen.
-        # Ignore noise below the gradient tolerance or far from a face.
+        if not wrong.any():
+            return None
+        # SciPy includes the slack coordinate in its stopping test.
+        # The unresolved force in a parameter can be as small as
+        # |v| max|J| gap² / (||J||² + gap²). Include the actual row
+        # length after preconditioning, even for sums over many bins.
+        gap = np.minimum(dl, dh)[wrong]
+        rows = last_res.jac[0][wrong]
+        if not np.isfinite(rows).all():
+            raise ValueError("Non-finite constraint Jacobian")
+        size = np.max(np.abs(rows), axis=1, initial=0.)
+        denom = np.hypot(np.hypot.reduce(rows, axis=1), gap)
+        fraction = np.divide(gap, denom, out=np.zeros_like(gap), where=denom > 0.)
         tol = max(gtol, np.finfo(float).eps)
-        force = np.abs(v)
-        gap = np.minimum(dl, dh)
-        suspect = wrong & (force > tol) & (gap < 1.)
-        return np.any(gap[suspect]**2 * force[suspect] <= 32.*tol)
+        force = np.sqrt(np.abs(v[wrong])) * np.sqrt(size)
+        suspect = wrong.copy()
+        suspect[wrong] = (force > np.sqrt(tol)) & (force*fraction <= np.sqrt(32.*tol))
+        if not suspect.any() or _release_distance(suspect, preconditioner) < limit:
+            return None
+        return suspect
 
-    if has_constraints and last_res.success and _stalled_at_bound():
-        # A profile scan often starts just inside a previous bound.
-        # Reset the slacks once, keeping the same physical constraints
-        # and the remaining iteration budget.
-        if total_nit < maxiter:
+    if has_constraints and last_res.success:
+        suspect = _stalled_at_bound(1.e-6)
+        if suspect is not None and total_nit < maxiter:
+            # Start with order-one slacks in the solver coordinates.
+            # Without this change of units, a wide preconditioned
+            # parameter can still pin the restart to its old bound.
+            indices = np.flatnonzero(last_live)[suspect]
+            slopes = last_res.jac[0][suspect]
+            factors = np.maximum(_constraint_units(slopes), 1.)
+            safe = units[indices] <= np.finfo(float).max / factors
+            units[indices[safe]] *= factors[safe]
+            lower, upper = comp.lower / units, comp.upper / units
             _solve_once("release", None, maxiter-total_nit, False)
-        if last_res.success and _stalled_at_bound():
+            if last_res.success:
+                suspect = _stalled_at_bound(_BARRIER_EDM_TOL)
+        if suspect is not None and last_res.success:
             last_res.success = False
             last_res.status = 0
             last_res.message = "Unresolved multiplier sign after constrained minimization."
