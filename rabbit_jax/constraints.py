@@ -2507,7 +2507,7 @@ def solve_trust_constr(
             logger.warning("[minimize] %s", last_res.message)
 
     def _polish_inequality():
-        """Try one local Newton step after a precision-limited barrier solve."""
+        """Try a local Newton correction after a precision-limited barrier solve."""
         nonlocal x_curr, total_nit, total_nfev, total_njev, total_nhev
         if last_live is None or np.count_nonzero(last_live) != 1:
             return False
@@ -2524,10 +2524,10 @@ def solve_trust_constr(
         if not np.isfinite(value):
             return False
 
-        def hvp(p):
+        def hvp(at, p):
             nonlocal total_nhev
             total_nhev += 1
-            return eval_hessp(x_curr, p)
+            return eval_hessp(at, p)
 
         # Use the face only if a small displacement reaches it before
         # the quadratic minimum along its normal. Otherwise try a free
@@ -2539,7 +2539,7 @@ def solve_trust_constr(
             with np.errstate(over="ignore", invalid="ignore"):
                 offset = normal * ((end - c[i]) / size)
             if np.isfinite(offset).all():
-                initial = hvp(offset)
+                initial = hvp(x_curr, offset)
                 bind = 0. < offset @ initial < min(-g @ offset, 1.)
         if not bind:
             normal = offset = initial = np.zeros_like(g)
@@ -2547,54 +2547,86 @@ def solve_trust_constr(
         def tangent(v):
             return v - normal*(normal @ v)
 
-        def matvec(v):
-            image = tangent(hvp(tangent(v)))
-            if not 0. < v @ image < np.inf:
-                raise np.linalg.LinAlgError("Invalid tangent curvature")
-            return image
+        def allowed_change(at, grad, direction):
+            curvature = direction @ hvp(at, direction)
+            if not 0. < curvature < min(1., -2.*(grad @ direction)):
+                return None
+            # A longer correction must realize at least half of the
+            # decrease predicted by the local quadratic model.
+            predicted = -grad @ direction - .5*curvature
+            return _BARRIER_EDM_TOL if max(.5*curvature, predicted) < _BARRIER_EDM_TOL else -.5*predicted
 
-        H = scipy.sparse.linalg.LinearOperator((n, n), matvec=matvec, dtype=np.float64)
-        try:
-            z, failed = scipy.sparse.linalg.cg(
-                H, -tangent(g + initial), rtol=1.e-9, atol=0., maxiter=min(2*n, 64))
-        except np.linalg.LinAlgError:
+        def trial(at, loss, grad, shift, image):
+            nonlocal total_nfev, total_njev
+
+            def matvec(v):
+                product = tangent(hvp(at, tangent(v)))
+                if not 0. < v @ product < np.inf:
+                    raise np.linalg.LinAlgError("Invalid tangent curvature")
+                return product
+
+            H = scipy.sparse.linalg.LinearOperator((n, n), matvec=matvec, dtype=np.float64)
+            try:
+                z, failed = scipy.sparse.linalg.cg(
+                    H, -tangent(grad + image), rtol=1.e-9, atol=0., maxiter=min(2*n, 64))
+            except np.linalg.LinAlgError:
+                return None
+            step = shift + tangent(z)
+            if failed or not np.isfinite(step).all():
+                return None
+            limit = allowed_change(at, grad, step)
+            if limit is None:
+                return None
+            new = at + step
+            if not np.isfinite(new).all():
+                return None
+            vals, jac = solver_jac(new)
+            if not lower[i] <= vals[i] <= upper[i]:
+                return None
+            if bind and (vals[i] != end or not np.array_equal(jac[i], row)):
+                return None
+            val, score = eval_loss_grad(new)
+            total_nfev += 1
+            total_njev += 1
+            # Check the true objective, multiplier sign and KKT residual.
+            # For a released row the residual is the entire score.
+            v = -(score @ normal)/size
+            if not np.isfinite(v) or (bind and np.sign(v) != np.sign(end-c[i])):
+                return None
+            if not (np.isfinite(val) and val <= loss + limit):
+                return None
+            residual = np.linalg.norm(score + v*row)
+            if not np.isfinite(residual):
+                return None
+            return new, val, score, v, residual
+
+        first = trial(x_curr, value, g, offset, initial)
+        if first is None:
             return False
-        step = offset + tangent(z)
-        if failed or not np.isfinite(step).all():
-            return False
-        curvature = step @ hvp(step)
-        if not 0. < curvature < min(1., -2.*(g @ step)):
-            return False
-        new = x_curr + step
-        if not np.isfinite(new).all():
-            return False
-        vals, jac = solver_jac(new)
-        if not lower[i] <= vals[i] <= upper[i]:
-            return False
-        if bind and (vals[i] != end or not np.array_equal(jac[i], row)):
-            return False
-        val, score = eval_loss_grad(new)
-        total_nfev += 1
-        total_njev += 1
-        # Evaluate the true objective, multiplier sign and KKT residual.
-        # For a released row the residual is the entire score.
-        v = -(score @ normal)/size
-        if not np.isfinite(v) or (bind and np.sign(v) != np.sign(end-c[i])):
-            return False
-        # A longer correction must also realize at least half the
-        # decrease predicted by the local quadratic model.
-        predicted = -g @ step - .5*curvature
-        limit = _BARRIER_EDM_TOL if max(.5*curvature, predicted) < _BARRIER_EDM_TOL else -.5*predicted
-        if not (np.isfinite(val) and val <= value + limit and
-                np.linalg.norm(score + v*row) < 1.e-6):
-            return False
-        x_curr = new
+        steps = [first]
+        # A nonlinear likelihood can have a small remaining score along
+        # a correctly reached face. Try one tangent step there, checking
+        # the combined displacement against the original model as well.
+        if first[-1] >= 1.e-6:
+            if not bind or total_nit + 2 > maxiter:
+                return False
+            zero = np.zeros_like(g)
+            second = trial(*first[:3], zero, zero)
+            if second is None or second[-1] >= 1.e-6:
+                return False
+            combined = allowed_change(x_curr, g, second[0] - x_curr)
+            if combined is None or not second[1] <= value + combined:
+                return False
+            steps.append(second)
+
+        for new, val, _, v, _ in steps:
+            x_curr = new
+            total_nit += 1
+            loss_history.append(val)
+            if on_iterate is not None:
+                on_iterate(new.copy())
         last_res.v[0][0] = v
         last_res.message = "Converged after local inequality correction."
-        total_nit += 1
-        loss_history.append(val)
-        if on_iterate is not None:
-            on_iterate(new.copy())
         return True
 
     refined = None

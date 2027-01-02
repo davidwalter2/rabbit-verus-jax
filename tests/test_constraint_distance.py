@@ -1560,12 +1560,13 @@ def test_release_interior_minimum(mode, unit, side, gap):
 
 
 @pytest.mark.parametrize("side", [1., -1.])
-def test_scan_releases_background_bound(tmp_path, monkeypatch, side):
+@pytest.mark.parametrize("events,ratio", [(1.e4, .2), (3.e7, .02)])
+def test_scan_releases_background_bound(tmp_path, monkeypatch, side, events, ratio):
     """The scan starts at the constrained best fit for each signal value."""
     from scipy.optimize import brentq
 
-    signal = np.array([2500., 0.])
-    background = np.array([10000., 2000.])
+    signal = np.array([.25*events, 0.])
+    background = np.array([events, ratio*events])
     data = signal + background
     logk = np.log(1.05)
     cap = -.5 / np.sqrt(1. + logk**2*background[1])
@@ -1609,7 +1610,10 @@ def test_scan_releases_background_bound(tmp_path, monkeypatch, side):
         assert scan["grid"][4] == pytest.approx(best, abs=1.e-7)
         t, q = np.array([profile(mu) for mu in scan["grid"]]).T
         assert t[0] == cap and t[-1] < cap
-        np.testing.assert_allclose(scan["delta_2nll"], q - profile(best)[1], atol=1.e-7, rtol=0.)
+        # Evaluate the oracle with log1p. The CLI subtracts absolute
+        # log likelihoods, which can lose a few ulps at large counts.
+        atol = max(1.e-7, 64*np.spacing(events))
+        np.testing.assert_allclose(scan["delta_2nll"], q - profile(best)[1], atol=atol, rtol=0.)
         assert np.all((0. <= np.asarray(scan["edms"])) & (np.asarray(scan["edms"]) < 5.e-9))
 
 
@@ -1731,3 +1735,43 @@ def test_row_unit_probe_skips_roundoff_and_respects_fixed_columns(power):
     assert len(visits) == 3
     np.testing.assert_array_equal(units, [scale, scale, scale, .125*scale, .125*scale, 1.])
     np.testing.assert_array_equal(point, [.3, -4.])
+
+
+@pytest.mark.parametrize("side", [1., -1.])
+@pytest.mark.parametrize("dense", [True, False])
+@pytest.mark.parametrize("budget", [3, 4])
+def test_tangent_step_after_reaching_cap(monkeypatch, side, dense, budget):
+    """A Poisson log-rate has residual score 5e-5 on the first Newton step."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, side)
+    bounds = {"upper": 0.} if side > 0. else {"lower": 0.}
+
+    def loss(x):
+        return .5*(x[0] - side)**2 + 1.e6*(jnp.expm1(x[1])-x[1])
+
+    start = [-side*1.e-4, 1.e-5, 3.]
+    points = []
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"rate": 1.}, **bounds)],
+        parms=["rate", "lognorm", "fixed"], floating_mask=[True, True, False],
+        on_iterate=points.append, compute_postfit=dense, maxiter=budget)
+    assert result["nit"] == len(points) == len(result["loss_history"]) <= budget
+    assert all(p[2] == 3. for p in points)
+    if budget == 3:
+        assert not result["success"] and result["nit"] == 2
+        np.testing.assert_array_equal(result["x"], start)
+        return
+    assert result["success"] and result["nit"] == 4
+    assert points[-2][0] == points[-1][0] == 0.
+    assert points[-2][1] == pytest.approx(5.e-11, abs=1.e-15)
+    np.testing.assert_allclose(result["x"], [0., 0., 3.], rtol=0., atol=1.e-15)
+    np.testing.assert_array_equal(points[-1], result["x"])
+    assert result["multipliers"][0] == pytest.approx(side)
+    assert result["optimality"] < 1.e-6
+    if dense:
+        assert result["postfit"]["edm_tangent"] < 5.e-9
+        assert result["postfit"]["cov_held"][1, 1] == pytest.approx(1.e-6)
+    else:
+        assert result["hess"] is None and "postfit" not in result
