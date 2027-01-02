@@ -2583,20 +2583,20 @@ def solve_trust_constr(
                 return tangent(_normal_residual(v, row[:, None], force))
             return score
 
-        def direction(at, grad, shift, image, *, endpoint=False):
+        def direction(at, grad, shift, image):
             def matvec(v):
                 product = tangent(hvp(at, tangent(v)))
                 if not 0. < v @ product < np.inf:
                     raise np.linalg.LinAlgError("Invalid tangent curvature")
                 return product
 
-            # Each solve gets its own 64 products. A difficult prediction
+            # Each solve gets its own 128 products. A difficult prediction
             # must not use up the budget for the final endpoint check.
             H = scipy.sparse.linalg.LinearOperator((n, n), matvec=matvec, dtype=np.float64)
             try:
                 z, failed = scipy.sparse.linalg.cg(
                     H, -tangent_score(grad + image), rtol=1.e-9, atol=0.,
-                    maxiter=64 if endpoint else min(2*n, 64))
+                    maxiter=128)
             except np.linalg.LinAlgError:
                 return None
             step = shift + tangent(z)
@@ -2699,7 +2699,7 @@ def solve_trust_constr(
             # The score left along a face can be small because of the
             # parameter units. Estimate the distance in that same space.
             score = tangent_score(grad)
-            step = direction(at, grad, zero, zero, endpoint=bind)
+            step = direction(at, grad, zero, zero)
             if step is None:
                 return None
             image = hvp(at, step)

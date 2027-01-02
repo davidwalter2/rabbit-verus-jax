@@ -613,11 +613,13 @@ the original constraint row and projects again. This preserves small
 forces along the face even when the normal force is much larger.
 A second tangent step can retain the first step's rounding error at
 the bound, subject to the same slope cap and multiplier check.
-Each linear solve can use up to 64 Hessian-vector products. An interior
+Each linear solve can use up to 128 Hessian-vector products. An interior
 correction gets at most three solves. A binding correction can use four
 for the free prediction, two tangent steps and the endpoint check.
 Including the shift and independent checks, each correction attempt
-uses at most 261 products. A failed
+uses at most 517 products. The larger per-solve limit helps when
+roundoff makes conjugate gradients revisit directions in correlated
+fits. The optimizer iteration limit still applies. A failed
 warm attempt still allows refinement after the full release leg.
 The fit checks the
 step size, feasibility, loss, multiplier sign and gradient at each trial point.

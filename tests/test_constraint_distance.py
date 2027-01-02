@@ -2698,3 +2698,91 @@ def test_small_score_polish_distance(monkeypatch, bind, endpoint, remaining):
         assert not result["success"]
         np.testing.assert_array_equal(result["x"], start)
         np.testing.assert_array_equal(points, [start, start])
+
+
+@pytest.mark.parametrize("n", [76, 96])
+def test_long_correction_at_bound(monkeypatch, n):
+    """A single Newton equation can need more than 64 products."""
+    import jax.numpy as jnp
+    import scipy.sparse.linalg as la
+    from rabbit_jax.constraints import solve_trust_constr
+
+    scale = np.geomspace(1., 13., n)
+    start = np.r_[-.001, .1/np.sqrt(n)/scale]
+
+    def loss(x):
+        y = scale*x[1:]
+        return .5*(x[0]-.4)**2 + jnp.sum(y*y*(.5 + .03*y))
+
+    _stall_barrier(monkeypatch, .4)
+    cg, steps = la.cg, []
+
+    def solve(op, rhs, **kwargs):
+        if kwargs.get("rtol") != 1.e-9:
+            return cg(op, rhs, **kwargs)
+        steps.append(0)
+
+        def count(v):
+            steps[-1] += 1
+
+        return cg(op, rhs, callback=count, **kwargs)
+
+    monkeypatch.setattr(la, "cg", solve)
+    result = solve_trust_constr(
+        loss, start, [LinearConstraint({"x": 1.}, upper=0.)],
+        parms=["x"] + [f"n{i}" for i in range(n)],
+        compute_postfit=False, maxiter=4)
+    assert result["success"] and result["nit"] == 4
+    assert len(steps) == 4 and 64 < max(steps) <= 128
+    np.testing.assert_allclose(result["x"], 0., atol=1.e-9)
+    assert result["multipliers"][0] == pytest.approx(.4)
+
+
+def test_polish_product_ceiling(monkeypatch):
+    """Spend each linear solve's allowance. Count the five extra products."""
+    import jax.numpy as jnp
+    import scipy.optimize
+    import scipy.sparse.linalg as la
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, 1.)
+    minimize, cg = scipy.optimize.minimize, la.cg
+    work, limits = [], []
+
+    def record(*args, **kwargs):
+        result = minimize(*args, **kwargs)
+        work.append(result.nhev)
+        return result
+
+    def full_cost(op, rhs, **kwargs):
+        if kwargs.get("rtol") != 1.e-9:
+            return cg(op, rhs, **kwargs)
+        limit = kwargs["maxiter"]
+        limits.append(limit)
+        calls = 0
+
+        def apply(v):
+            nonlocal calls
+            calls += 1
+            return op @ v
+
+        answer, status = cg(la.LinearOperator(op.shape, matvec=apply, dtype=float), rhs, **kwargs)
+        assert not status and 0 < calls <= limit
+        for _ in range(limit - calls):
+            op @ np.array([0., 1.])
+        return answer, status
+
+    monkeypatch.setattr(scipy.optimize, "minimize", record)
+    monkeypatch.setattr(la, "cg", full_cost)
+
+    def loss(x):
+        t = x[1]/2.**20
+        gap = .5*(t+.0625)**2 - jnp.minimum(t+.125, 0.)**3/3.
+        return .5*(x[0]-1.)**2 + gap + jnp.where(t > -.1, 1.e-9*(t+.0625), 0.)
+
+    result = solve_trust_constr(
+        loss, [-.125, -.375*2.**20], [LinearConstraint({"x": 1.}, upper=0.)],
+        parms=["x", "y"], compute_postfit=False, maxiter=4)
+    assert result["success"] and result["nit"] == 4
+    assert limits == [128]*4
+    assert result["nhev"] - sum(work) == 517
