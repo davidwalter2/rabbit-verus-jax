@@ -590,7 +590,7 @@ def test_weak_coordinate_retry_checks_scaled_residual(monkeypatch):
             return x, 0
         # A solver reporting success without resolving the weak
         # component still passes the original norm test.
-        assert kwargs["maxiter"] == 1024
+        assert kwargs["maxiter"] == 256
         assert rhs[-1] == score[-1] and rhs[0] == 0.
         assert 0. < kwargs["atol"] < abs(score[-1])
         return np.zeros_like(rhs), 0
@@ -796,7 +796,8 @@ def test_two_curvature_searches_respect_remaining_budget():
     assert calls == 8 + 32
 
 
-def test_ritz_direction_is_rechecked_in_fit_coordinates():
+@pytest.mark.parametrize("confirm", [True, False])
+def test_ritz_direction_is_rechecked_in_fit_coordinates(confirm):
     """A candidate negative mode needs a separate, unscaled product."""
     from rabbit_jax.saturated_projection import _negative_ritz
 
@@ -805,10 +806,83 @@ def test_ritz_direction_is_rechecked_in_fit_coordinates():
 
     def product(v):
         probes.append(v.copy())
+        if len(probes) == 2 and not confirm:
+            return v
         return -v / scale**2
 
     negative, used = _negative_ritz(product, np.random.default_rng(1), 2, scale, 8)
-    assert negative and used == 1
+    assert negative == confirm and used == 1
     assert len(probes) == 2
     assert np.linalg.norm(probes[-1] / scale) == pytest.approx(1.)
     np.testing.assert_allclose(np.abs(probes[0]), np.abs(probes[-1]), rtol=1.e-14)
+
+
+@pytest.mark.parametrize("edm", [6.e-19, .99e-5, 1.01e-5])
+@pytest.mark.parametrize("model", ["priors", "weak"])
+def test_matrix_free_residual_correction(edm, model):
+    """Check both a low-rank update to unit priors and many weak directions."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    n = 1025
+    if model == "priors":
+        rng = np.random.default_rng(1)
+        rows = rng.normal(size=(12, n))*np.geomspace(.1, 1.e3, 12)[:, None]
+        rows *= (rng.random(size=rows.shape) < .1)*np.geomspace(.01, 1., n)
+        # Choose the exact Newton displacement first, then form H z.
+        z = rng.normal(size=n)
+        score = z + rows.T @ (rows @ z)
+        score *= np.sqrt(edm/(.5 * score @ z))
+    else:
+        weights = np.r_[1.e8, np.geomspace(1.e-8, .1, n-1)]
+        # The leading coordinate contributes 94% of the exact distance.
+        score = np.sqrt(2.*edm*weights*np.r_[.94, np.full(n-1, .06/(n-1))])
+
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        return v + rows.T @ (rows @ v) if model == "priors" else weights*v
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool), loss_hessp=product,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score))
+    assert _stationary(fit, None) == (edm < 1.e-5)
+    assert calls <= 1586
+
+
+@pytest.mark.parametrize("retry", ["converged", "breakdown", "nan", "inaccurate", "exhausted"])
+def test_matrix_free_correction_budget(monkeypatch, retry):
+    """Only a finite iteration-limit stop allows an unscaled restart."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    weights = np.ones(1025)
+    weights[[0, -1]] = [1.e8, 1.e-8]
+    score = np.zeros_like(weights)
+    score[[0, -1]] = [40., 1.e-7]
+    calls = []
+
+    def solve(op, rhs, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            step = np.zeros_like(rhs)
+            step[0] = rhs[0] / weights[0]
+            return step, 0
+        np.testing.assert_array_equal(rhs, np.r_[np.zeros(1024), score[-1]])
+        if len(calls) == 2:
+            assert kwargs["maxiter"] == 256 and "M" in kwargs
+            step = np.full_like(rhs, np.nan if retry == "nan" else 1.)
+            return step, -1 if retry == "breakdown" else 256
+        assert kwargs["maxiter"] == 768 and kwargs.get("M") is None
+        assert kwargs.get("x0") is None and kwargs["atol"] == calls[1]["atol"]
+        step = np.zeros_like(rhs) if retry == "inaccurate" else rhs / weights
+        return step, 768 if retry == "exhausted" else 0
+
+    fit = SimpleNamespace(npar=len(weights), frozen_mask=np.zeros(len(weights), bool),
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=lambda v: weights*v)
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    assert _stationary(fit, None) == (retry == "converged")
+    assert len(calls) == (2 if retry in ("nan", "breakdown") else 3)

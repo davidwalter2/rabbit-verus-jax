@@ -218,10 +218,17 @@ def _retry_scaled_cg(operator, residual, gradient, *, converged):
     # solve converged but left an unresolved weak direction, target the
     # remaining score so CG does not immediately accept a zero correction.
     tolerance = 1.e-7 * np.linalg.norm(residual if converged else gradient)
+    # When the first solve converged, try a short scaled correction
+    # first. This is effective on weak, nearly independent parameters.
+    # On a stall, solve the same residual from zero without changing
+    # the clustered spectrum of models with unit priors.
+    budget = 256 if converged else 1024
     preconditioner = LinearOperator(operator.shape, matvec=lambda p: diagonal * p,
                                     dtype=np.float64)
-    delta, failed = cg(operator, residual, M=preconditioner, maxiter=1024,
+    delta, failed = cg(operator, residual, M=preconditioner, maxiter=budget,
                        atol=tolerance, rtol=0.)
+    if converged and failed == budget and np.isfinite(delta).all():
+        delta, failed = cg(operator, residual, maxiter=1024 - budget, atol=tolerance, rtol=0.)
     return delta, failed, scale
 
 

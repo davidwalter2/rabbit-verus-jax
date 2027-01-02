@@ -255,7 +255,13 @@ measured directions while retaining accurate solutions in models
 with unit priors and a few strongly measured directions.
 
 Scaling takes 48 products from a fixed sequence independent of toy
-generation. A correction gets up to 1,024 preconditioned iterations.
+generation. A correction gets up to 1,024 iterations. After a first
+solve that reaches its iteration limit, Rabbit uses diagonal
+preconditioning for the whole correction. After a converged first
+solve with a weak component, it tries 256 preconditioned iterations.
+If those reach the limit with a finite step, it restarts the same
+correction from zero for up to 768 iterations without preconditioning.
+This preserves repeated unit-prior eigenvalues on the last attempt.
 Whenever Rabbit estimates row scales the relative residual must be
 at most 0.000001 in both original and scaled coordinates.
 The distance always uses the original coordinates.
