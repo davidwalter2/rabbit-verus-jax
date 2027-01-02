@@ -2997,3 +2997,63 @@ def test_warm_step_limit_expected_sign(monkeypatch, budget):
     else:
         assert result["success"] and result["warm_start_legs"] == ["warm", "release-newton"]
         np.testing.assert_allclose(result["x"], 0., atol=1.e-14)
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+@pytest.mark.parametrize("edm,fault", [
+    (.99e-5, None), (1.01e-5, None), (.99e-5, "negative"),
+    (.99e-5, "nonfinite"), (.99e-5, "residual"),
+])
+def test_contrast_curvature_at_bound(monkeypatch, side, edm, fault):
+    """Even the product at the endpoint can lose the entire contrast."""
+    import jax
+    from rabbit_jax.constraints import solve_trust_constr
+
+    distance = 4.*np.sqrt(2.*edm)
+    start = np.array([-side*distance/2., 13., -side*distance/2.])
+
+    def loss(x):
+        u = x[0] + x[2]
+        t = (x[0] - x[2])/2.**56 + .25*(u + side*distance)
+        return .5*(u-side)**2 + .5*t*t + (x[1]-13.)**2
+
+    jit, probes = jax.jit, []
+
+    def record(fn, *args, **kwargs):
+        compiled = jit(fn, *args, **kwargs)
+        if getattr(fn, "__name__", "") != "mixed_derivative":
+            return compiled
+
+        def measure(at, d, v):
+            assert d[1] == v[1] == 0.
+            probes.append(np.asarray(v))
+            product = compiled(at, d, v)
+            if len(probes) == 1 and fault == "negative":
+                return -product
+            if len(probes) == 2:
+                if fault == "nonfinite":
+                    return np.nan
+                if fault == "residual":
+                    return .99*product
+            return product
+
+        return measure
+
+    monkeypatch.setattr(jax, "jit", record)
+    _stall_barrier(monkeypatch, 1.)
+    bound = LinearConstraint({"x": side, "y": side}, upper=0.)
+    points = []
+    result = solve_trust_constr(
+        loss, start, [bound], parms=["x", "frozen", "y"], maxiter=3,
+        floating_mask=[True, False, True], compute_postfit=False,
+        on_iterate=points.append)
+    assert result["success"] == (fault is None and edm < 1.e-5)
+    assert len(probes) == (1 if fault == "negative" else 2)
+    assert result["nit"] == len(points)
+    if result["success"]:
+        assert result["nit"] == 3
+        assert result["x"][1] == 13.
+        assert float(loss(result["x"]))-.5 == pytest.approx(edm, abs=1.e-14)
+    else:
+        np.testing.assert_array_equal(points, [start, start])
+        np.testing.assert_array_equal(result["x"], start)

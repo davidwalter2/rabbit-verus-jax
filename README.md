@@ -625,7 +625,12 @@ in the normal force could affect the tangent equation at its relative
 tolerance, it differentiates the loss directly along the face. Pairing
 each coefficient with the largest one takes at most 63 directional
 derivatives per endpoint. A discrepancy beyond roundoff rejects the
-correction. Larger rows and custom reverse rules without forward
+correction. When the face has just two floating parameters and both
+enter the bound, a single contrast spans the tangent space. After a
+direct score check Rabbit also computes the curvature along that
+contrast and checks the resulting Newton step with a second directional
+product. This avoids losing the contrast in a much larger normal
+response. Larger rows and custom reverse rules without forward
 derivatives keep the projected gradient check.
 A second tangent step can carry the first step's observed slack plus
 roundoff from the second update. Their sum remains subject to the

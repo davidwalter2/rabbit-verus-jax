@@ -2596,16 +2596,16 @@ def solve_trust_constr(
             nonlocal total_njev, total_nfev
             score = tangent_score(grad)
             if pivot is None:
-                return score
+                return score, None
             # Cancellation at the scale of the CG tolerance can create a
             # spurious force in a flat direction or hide a real weak force.
             eps = np.finfo(float).eps
             peak = np.max(np.abs(grad))
             if peak == 0. or np.max(np.abs(score)) > (16.*eps/1.e-9)*peak:
-                return score
+                return score, None
             ids = np.flatnonzero(row)
             if not 2 <= len(ids) <= 64:
-                return score
+                return score, None
             # Pair each coefficient with the largest one. Keep the
             # direction exactly tangent by scaling both by a power of two.
             a = row / _constraint_units(row[None, :])[0]
@@ -2621,7 +2621,7 @@ def solve_trust_constr(
                 except TypeError as exc:
                     # A custom reverse rule need not support forward AD.
                     if "custom_vjp" in str(exc):
-                        return score
+                        return score, None
                     raise
                 total_njev += 1
                 total_nfev += 1
@@ -2629,8 +2629,10 @@ def solve_trust_constr(
                 common = grad[pivot]*(a[j]/a[pivot])
                 tol = (32.*eps)*abs(grad[j]) + (32.*eps)*abs(common)
                 if not abs(reduced[j] - (grad[j] - common)) <= tol:
-                    return None
-            return tangent(reduced)
+                    return None, None
+            # With exactly two floating parameters this tangent spans
+            # the entire face. Reuse it for the curvature check.
+            return tangent(reduced), v if len(floating_idx) == 2 else None
 
         def direction(at, score, shift):
             def matvec(v):
@@ -2753,25 +2755,49 @@ def solve_trust_constr(
                 return False
         steps = [first]
 
-        def remaining(at, score):
+        @jax.jit
+        def mixed_derivative(at, d, step):
+            return jax.jvp(lambda x: derivative_jit(x, d), (at,), (step,))[1]
+
+        def remaining(at, score, pair):
             # The score left along a face can be small because of the
             # parameter units. Estimate the distance in that same space.
-            step = direction(at, score, zero)
-            if step is None:
-                return None
-            image = hvp(at, step)
+            if pair is None:
+                step = direction(at, score, zero)
+                if step is None:
+                    return None
+                image = hvp(at, step)
+            else:
+                # Even the Hessian product can lose its entire tangent
+                # component. Solve the scalar Newton equation directly
+                # and check the actual step with another derivative.
+                def product(v):
+                    nonlocal total_nhev
+                    total_nhev += 1
+                    return float(mixed_derivative(jnp.asarray(at), jnp.asarray(pair), jnp.asarray(v)))
+
+                curvature = product(pair)
+                if not 0. < curvature < np.inf:
+                    return None
+                with np.errstate(over="ignore", invalid="ignore"):
+                    step = pair*(-(score @ pair)/curvature)
+                if not np.isfinite(step).all():
+                    return None
+                image = pair*(product(step)/(pair @ pair))
+                if not np.isfinite(image).all():
+                    return None
             cost, gain = step @ image, -score @ step
             confirmed = np.linalg.norm(tangent(image) + score) <= 1.e-6*np.linalg.norm(score)
             return step, image, cost, gain, confirmed
 
         large_score = first[-1] >= 1.e-6
-        score = endpoint_score(first[0], first[2])
+        score, pair = endpoint_score(first[0], first[2])
         if score is None:
             return False
         if large_score or np.any(score):
             if large_score and total_nit + 2 > maxiter:
                 return False
-            check = remaining(first[0], score)
+            check = remaining(first[0], score, pair)
             if check is None:
                 return False
             step, image, cost, gain, confirmed = check
@@ -2798,11 +2824,11 @@ def solve_trust_constr(
                 steps.append(second)
 
         if len(steps) == 2:
-            score = endpoint_score(steps[-1][0], steps[-1][2])
+            score, pair = endpoint_score(steps[-1][0], steps[-1][2])
             if score is None:
                 return False
         if len(steps) == 2 and np.any(score):
-            check = remaining(steps[-1][0], score)
+            check = remaining(steps[-1][0], score, pair)
             if check is None:
                 return False
             _, _, cost, gain, confirmed = check
