@@ -489,11 +489,24 @@ gradient settings. It scales the variables using the local barrier
 curvature, after any requested preconditioning. This uses the remaining
 iteration budget and requires no dense Hessian. If a single inequality
 still fails the test, the fit can spend one remaining iteration on a
-local Newton step to the bound or into the interior. If the point
-reaches the bound but the gradient along it is still too large, the
-fit can spend one more available iteration on a tangent step. It
-checks both steps and the total displacement before recording either.
-Together they use at most 132 Hessian-vector products. The fit checks
+local Newton step to the bound or into the interior. The free Newton
+step predicts whether the correction will reach the bound, including
+correlations between parameters. If the free solve fails, Rabbit can
+still try a step to a bound when the normal has positive curvature
+and the predicted minimum in that direction lies beyond the bound.
+At a binding bound, the row must keep its derivative. The slack cannot
+exceed `1e-12` times the sum of the absolute linear terms in floating
+coordinates. The multiplier times slack cannot exceed `1e-8` in magnitude.
+
+If the gradient along the bound remains large, the fit can spend
+one more available iteration on a tangent step. It checks both steps
+and the total displacement before recording either. A large residual
+score can already correspond to a negligible distance on a narrow
+parameter, including in the interior. The solver can keep the first
+step if the Newton equation in the remaining directions passes an
+independent residual check at `1e-6` relative precision and the
+remaining distance is below `1e-8` standard deviations.
+The correction uses at most 132 Hessian-vector products. The fit checks
 the step size, feasibility, loss, multiplier sign and gradient at
 each trial point.
 The displacement must be below one local standard deviation. For a

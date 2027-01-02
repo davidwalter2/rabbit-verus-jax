@@ -2529,26 +2529,71 @@ def solve_trust_constr(
             total_nhev += 1
             return eval_hessp(at, p)
 
-        # Use the face only if a small displacement reaches it before
-        # the quadratic minimum along its normal. Otherwise try a free
-        # step, subject to feasibility at the candidate point.
-        normal = row / size
-        end = upper[i] if g @ normal < 0. else lower[i]
-        bind = False
-        if np.isfinite(end):
-            with np.errstate(over="ignore", invalid="ignore"):
-                offset = normal * ((end - c[i]) / size)
-            if np.isfinite(offset).all():
-                initial = hvp(x_curr, offset)
-                bind = 0. < offset @ initial < min(-g @ offset, 1.)
-        if not bind:
-            normal = offset = initial = np.zeros_like(g)
+        # First predict where the free Newton step would land. With
+        # correlated parameters, a gradient along the bound normal does
+        # not determine which side of the face the minimum lies on.
+        zero = np.zeros_like(g)
+        normal = zero
+        # Share the existing 128 CG products across the free,
+        # projected, and optional second tangent solves. Reserve
+        # four more products for the shift and the loss checks.
+        remaining = 128
 
         def tangent(v):
-            return v - normal*(normal @ v)
+            # Reproject to suppress leakage from a large normal force.
+            y = v - normal*(normal @ v)
+            return y - normal*(normal @ y)
 
-        def allowed_change(at, grad, direction):
-            curvature = direction @ hvp(at, direction)
+        def direction(at, grad, shift, image):
+            def matvec(v):
+                nonlocal remaining
+                remaining -= 1
+                product = tangent(hvp(at, tangent(v)))
+                if not 0. < v @ product < np.inf:
+                    raise np.linalg.LinAlgError("Invalid tangent curvature")
+                return product
+
+            if remaining <= 0:
+                return None
+            H = scipy.sparse.linalg.LinearOperator((n, n), matvec=matvec, dtype=np.float64)
+            try:
+                z, failed = scipy.sparse.linalg.cg(
+                    H, -tangent(grad + image), rtol=1.e-9, atol=0., maxiter=min(2*n, 64, remaining))
+            except np.linalg.LinAlgError:
+                return None
+            step = shift + tangent(z)
+            return None if failed or not np.isfinite(step).all() else step
+
+        step = direction(x_curr, g, zero, zero)
+        if step is None:
+            # A restricted minimum can have invalid free curvature.
+            # Retain the original one-dimensional bound prediction,
+            # provided the normal step itself has positive curvature.
+            end = upper[i] if g @ row < 0. else lower[i]
+            if not np.isfinite(end):
+                return False
+            bind = True
+        else:
+            predicted = c[i] + row @ step
+            if not np.isfinite(predicted):
+                return False
+            end = np.clip(predicted, lower[i], upper[i])
+            bind = end != predicted
+        if bind:
+            normal = row / size
+            with np.errstate(over="ignore", invalid="ignore"):
+                offset = normal * ((end - c[i]) / size)
+            if not np.isfinite(offset).all():
+                return False
+            initial = hvp(x_curr, offset)
+            if step is None and not 0. < offset @ initial < min(-g @ offset, 1.):
+                return False
+            step = direction(x_curr, g, offset, initial)
+            if step is None:
+                return False
+
+        def allowed_change(at, grad, direction, image=None):
+            curvature = direction @ (hvp(at, direction) if image is None else image)
             if not 0. < curvature < min(1., -2.*(grad @ direction)):
                 return None
             # A longer correction must realize at least half of the
@@ -2556,34 +2601,23 @@ def solve_trust_constr(
             predicted = -grad @ direction - .5*curvature
             return _BARRIER_EDM_TOL if max(.5*curvature, predicted) < _BARRIER_EDM_TOL else -.5*predicted
 
-        def trial(at, loss, grad, shift, image):
+        def trial(at, loss, grad, step, image=None):
             nonlocal total_nfev, total_njev
-
-            def matvec(v):
-                product = tangent(hvp(at, tangent(v)))
-                if not 0. < v @ product < np.inf:
-                    raise np.linalg.LinAlgError("Invalid tangent curvature")
-                return product
-
-            H = scipy.sparse.linalg.LinearOperator((n, n), matvec=matvec, dtype=np.float64)
-            try:
-                z, failed = scipy.sparse.linalg.cg(
-                    H, -tangent(grad + image), rtol=1.e-9, atol=0., maxiter=min(2*n, 64))
-            except np.linalg.LinAlgError:
-                return None
-            step = shift + tangent(z)
-            if failed or not np.isfinite(step).all():
-                return None
-            limit = allowed_change(at, grad, step)
+            limit = allowed_change(at, grad, step, image)
             if limit is None:
                 return None
             new = at + step
             if not np.isfinite(new).all():
                 return None
             vals, jac = solver_jac(new)
-            if not lower[i] <= vals[i] <= upper[i]:
-                return None
-            if bind and (vals[i] != end or not np.array_equal(jac[i], row)):
+            if bind:
+                # A dot product can miss the face by the rounding of
+                # its individual terms, especially after cancellation.
+                slack = abs(vals[i] - end)
+                tol = (1.e-12*np.abs(row)) @ np.abs(new)
+                if not (np.isfinite(tol) and slack <= tol and np.array_equal(jac[i], row)):
+                    return None
+            elif not lower[i] <= vals[i] <= upper[i]:
                 return None
             val, score = eval_loss_grad(new)
             total_nfev += 1
@@ -2593,6 +2627,8 @@ def solve_trust_constr(
             v = -(score @ normal)/size
             if not np.isfinite(v) or (bind and np.sign(v) != np.sign(end-c[i])):
                 return None
+            if bind and np.sqrt(slack)*np.sqrt(abs(v)) > 1.e-4:
+                return None
             if not (np.isfinite(val) and val <= loss + limit):
                 return None
             residual = np.linalg.norm(score + v*row)
@@ -2600,24 +2636,33 @@ def solve_trust_constr(
                 return None
             return new, val, score, v, residual
 
-        first = trial(x_curr, value, g, offset, initial)
+        first = trial(x_curr, value, g, step)
         if first is None:
             return False
         steps = [first]
-        # A nonlinear likelihood can have a small remaining score along
-        # a correctly reached face. Try one tangent step there, checking
-        # the combined displacement against the original model as well.
         if first[-1] >= 1.e-6:
-            if not bind or total_nit + 2 > maxiter:
+            if total_nit + 2 > maxiter:
                 return False
-            zero = np.zeros_like(g)
-            second = trial(*first[:3], zero, zero)
-            if second is None or second[-1] >= 1.e-6:
+            step = direction(first[0], first[2], zero, zero)
+            if step is None:
                 return False
-            combined = allowed_change(x_curr, g, second[0] - x_curr)
-            if combined is None or not second[1] <= value + combined:
-                return False
-            steps.append(second)
+            # A very narrow parameter can have a large residual even
+            # when a Newton step is below numerical resolution. Verify
+            # the projected equation and the remaining distance.
+            score = tangent(first[2])
+            image = hvp(first[0], step)
+            tiny = (0. < step @ image < 1.e-16 and 0. < -score @ step < 1.e-16
+                    and np.linalg.norm(tangent(image) + score) <= 1.e-6*np.linalg.norm(score))
+            if not tiny:
+                if not bind:
+                    return False
+                second = trial(*first[:3], step, image)
+                if second is None or second[-1] >= 1.e-6:
+                    return False
+                combined = allowed_change(x_curr, g, second[0] - x_curr)
+                if combined is None or not second[1] <= value + combined:
+                    return False
+                steps.append(second)
 
         for new, val, _, v, _ in steps:
             x_curr = new

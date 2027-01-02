@@ -1775,3 +1775,125 @@ def test_tangent_step_after_reaching_cap(monkeypatch, side, dense, budget):
         assert result["postfit"]["cov_held"][1, 1] == pytest.approx(1.e-6)
     else:
         assert result["hess"] is None and "postfit" not in result
+
+
+@pytest.mark.parametrize("power,side", [(-80, -1.), (0, 1.), (60, -1.)])
+@pytest.mark.parametrize("width", [1., 4.4e-5, 1.e-6])
+@pytest.mark.parametrize("shift", [.011, -.011])
+@pytest.mark.parametrize("dense", [True, False])
+def test_tilted_cap_after_barrier_stop(monkeypatch, power, side, width, shift, dense):
+    """The gradient along the normal predicts the wrong face in both cases."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    q = side*np.array([.6, .8, 0.])
+    t = np.array([-.8, .6, 0.])
+    centre = np.array([1., -.375, 3.])
+    rho = .8
+    unit = 2.**power
+    coeff = side*q*unit
+    endpoint = float(coeff @ centre)
+    bounds = {"upper": endpoint} if side > 0. else {"lower": endpoint}
+    row = LinearConstraint({"x": coeff[0], "y": coeff[1]}, **bounds)
+    _stall_barrier(monkeypatch, side*.1/width)
+
+    def loss(x):
+        d = (x-centre)/width
+        u = d @ q - shift
+        return .5*(u*u + (d @ t + rho*u)**2)
+
+    start = centre + width*(-.001*q + np.sign(shift)*.05*t)
+    goal = centre + width*(rho*shift*t if shift > 0. else shift*q)
+    points = []
+    res = solve_trust_constr(loss, start, [row], parms=["x", "y", "frozen"],
+                             maxiter=4, on_iterate=points.append,
+                             floating_mask=[True, True, False], compute_postfit=dense)
+    assert res["success"] and res["nit"] == len(points) == len(res["loss_history"]) <= 4
+    np.testing.assert_allclose(res["x"], goal, atol=1.e-8*width, rtol=0.)
+    assert all(p[2] == 3. for p in points)
+    assert res["multipliers"][0]*unit*width == pytest.approx(side*max(shift, 0.), abs=1.e-8)
+    if dense:
+        assert bool(res["postfit"]["active"]) == (shift > 0.)
+        assert res["postfit"]["edm_tangent"] < 1.e-16
+    else:
+        assert res["hess"] is None and "postfit" not in res
+
+
+@pytest.mark.parametrize("case", ["cross", "short", "turn", "width", "gain", "curvature",
+                                  "residual", "total", "budget"])
+def test_local_trial_rollback(monkeypatch, case):
+    """Refuse a bad trial without publishing its parameters or callback."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    _stall_barrier(monkeypatch, 1.)
+    offset = .875 if case == "width" else .125
+    start = np.array([-offset, 0. if case == "total" else offset])
+    target = -.0625 if case == "cross" else 1.
+
+    def bound(x):
+        y = (x[0]+offset)/offset
+        if case == "cross":  # the free step crosses a curved upper bound
+            return x[0] + y*y
+        if case == "short":  # same endpoint slope, misses the intended face
+            return x[0] - 1.e-10*(3.*y*y-2.*y*y*y)
+        if case == "turn":   # hits the bound, but its slope changed
+            return x[0] + x[0]*y*y
+        return x[0]
+
+    def loss(x):
+        base = .5*((x[0]-target)**2 + x[1]**2)
+        if case == "gain":  # actual decrease is less than half the prediction
+            return base + jnp.where(x[0] == 0., .1, 0.)
+        if case == "total":
+            # The two tangent displacements are .75 and .375. Each
+            # step fits within one width but their sum does not.
+            return (.5*(x[0]-target)**2 + .25*(x[1]-1.125)**2
+                    - jnp.minimum(x[1]-.75, 0.)**3/9.)
+        if case == "residual":
+            return .5*(x[0]-target)**2 + 16.*(jnp.expm1(x[1]) - x[1])
+        if case == "curvature":
+            return -base
+        return base
+
+    points = []
+    res = solve_trust_constr(loss, start, [NonlinearConstraint(bound, upper=0.)],
+                             maxiter=2 if case == "budget" else 4,
+                             compute_postfit=False, on_iterate=points.append)
+    assert not res["success"] and res["nit"] == len(points) == len(res["loss_history"]) == 2
+    np.testing.assert_array_equal(res["x"], start)
+    np.testing.assert_array_equal(points, [start, start])
+
+
+def test_stalled_cap_only_positive_on_tangent(monkeypatch):
+    """A restricted minimum does not require positive curvature off the face."""
+    from rabbit_jax.constraints import solve_trust_constr
+
+    # The free Hessian has eigenvalues -1 and 3. Minimizing over y gives
+    # .5 - x - 1.5*x**2, decreasing everywhere on [-.25, 0].
+    _stall_barrier(monkeypatch, 1.)
+    fit = solve_trust_constr(
+        lambda x: .5*((x[0]-1.)**2 + x[1]**2) + 2.*x[0]*x[1],
+        [-.0625, 0.], [LinearConstraint({"x": 1.}, lower=-.25, upper=0.)],
+        parms=["x", "y"], maxiter=4, compute_postfit=False)
+    assert fit["success"]
+    np.testing.assert_allclose(fit["x"], [0., 0.], atol=1.e-13)
+    assert fit["multipliers"][0] == pytest.approx(1.)
+
+
+def test_stalled_cap_checks_multiplier_times_slack(monkeypatch):
+    """A roundoff-size gap can still be significant in objective units."""
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    _stall_barrier(monkeypatch, 1.e6)
+    gap = 2.**-23
+    start = [1.-gap]
+
+    def shifted(x):
+        y = (x[0] - start[0])/gap
+        return x[0] - 1.e-13*(3.*y*y - 2.*y*y*y)
+
+    fit = solve_trust_constr(lambda x: .5*(x[0]-1.)**2 - 1.e6*(x[0]-1.), start,
+                             [NonlinearConstraint(shifted, upper=1.)],
+                             maxiter=4, compute_postfit=False)
+    assert not fit["success"] and fit["nit"] == 2
+    np.testing.assert_array_equal(fit["x"], start)
