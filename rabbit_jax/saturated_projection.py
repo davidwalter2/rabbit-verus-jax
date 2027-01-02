@@ -178,7 +178,7 @@ def _spectral_block(block):
     return eig, vectors, cutoff, units
 
 
-def _retry_scaled_cg(operator, residual, tolerance):
+def _retry_scaled_cg(operator, residual, gradient, *, converged):
     """Retry the same equation with a diagonal preconditioner and bounded work.
 
     For independent signs z with equal probabilities, the mean square of
@@ -209,13 +209,27 @@ def _retry_scaled_cg(operator, residual, tolerance):
         diagonal = scale * scale
     if not np.all(np.isfinite(diagonal) & (diagonal > 0.)):
         raise np.linalg.LinAlgError("Invalid preconditioner")
+    # Diagonal preconditioning can turn a few well-measured directions
+    # with unit priors into a much harder system. A converged first step
+    # which passes both actual residual checks needs no correction.
+    if converged and _scaled_residual_ok(scale, gradient, residual):
+        return None, 0, scale
+    # At the iteration cap keep the full-score tolerance. When the first
+    # solve converged but left an unresolved weak direction, target the
+    # remaining score so CG does not immediately accept a zero correction.
+    tolerance = 1.e-7 * np.linalg.norm(residual if converged else gradient)
     preconditioner = LinearOperator(operator.shape, matvec=lambda p: diagonal * p,
                                     dtype=np.float64)
-    # Solve for a correction from zero. Reusing the original right hand
-    # side could stop immediately before applying the preconditioner.
     delta, failed = cg(operator, residual, M=preconditioner, maxiter=1024,
                        atol=tolerance, rtol=0.)
     return delta, failed, scale
+
+
+def _scaled_residual_ok(scale, gradient, residual):
+    """Check the same relative tolerance on the equilibrated equation."""
+    with np.errstate(over="raise", invalid="raise"):
+        norm = np.linalg.norm(scale * gradient)
+        return np.isfinite(norm) and np.linalg.norm(scale * residual) <= 1.e-6 * norm
 
 
 def _negative_curvature(product, n, scale):
@@ -335,7 +349,7 @@ def _stationary(fit, block, spectral=None):
             step, failed = cg(operator, gradient, maxiter=budget, atol=0., rtol=1.e-7)
             small = False
             status = failed
-            scale = None
+            scale = delta = None
             if failed in (0, budget) and np.isfinite(step).all():
                 residual = gradient - apply(step)
                 norm, remaining = np.linalg.norm(gradient), np.linalg.norm(residual)
@@ -345,13 +359,12 @@ def _stationary(fit, block, spectral=None):
                 # unresolved despite norm convergence, retry once.
                 weak = (gradient != 0.) & (np.abs(residual) >= .5 * np.abs(gradient))
                 if failed or (small and np.any(weak)):
-                    logger.info("Retrying stationarity check with scaling (CG status %s).", failed)
-                    # Preserve the original tolerance for a large residual.
-                    # For a small one, resolve the correction relative to it.
-                    tol = 1.e-7 * (remaining if small else norm)
-                    delta, failed, scale = _retry_scaled_cg(operator, residual, tol)
-                    step = step + delta
-                    status = f"{status} then {failed}"
+                    logger.info("Checking scaled stationarity residual (CG status %s).", failed)
+                    delta, failed, scale = _retry_scaled_cg(
+                        operator, residual, gradient, converged=(failed == 0))
+                    if delta is not None:
+                        step = step + delta
+                        status = f"{status} then {failed}"
             if failed:
                 logger.warning("Matrix-free stationarity check failed (CG status %s). "
                                "If a dense Hessian fits in memory, try SciPy without preconditioning "
@@ -363,13 +376,12 @@ def _stationary(fit, block, spectral=None):
             if not np.isfinite(step).all():
                 logger.warning("Matrix-free stationarity check returned a non-finite step.")
                 return False
-            if scale is not None:
+            if delta is not None:
                 residual = gradient - apply(step)
                 # A correction must satisfy both the original equation
                 # and the same relative residual in equilibrated units.
-                with np.errstate(over="raise", invalid="raise"):
-                    small = (np.linalg.norm(residual) <= 1.e-6 * norm and
-                             np.linalg.norm(scale * residual) <= 1.e-6 * np.linalg.norm(scale * gradient))
+                small = (np.linalg.norm(residual) <= 1.e-6 * norm and
+                         _scaled_residual_ok(scale, gradient, residual))
             if not small:
                 logger.warning("Matrix-free stationarity check failed the residual test.")
                 return False

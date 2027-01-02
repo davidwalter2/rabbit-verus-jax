@@ -685,3 +685,64 @@ def test_matrix_free_screen_respects_product_limit(monkeypatch, caplog):
     assert not _stationary(fit, None)
     assert calls == 1586
     assert "product limit" in caplog.text
+
+
+@pytest.mark.parametrize("edm", [6.e-19, .99e-5, 1.01e-5])
+def test_matrix_free_unit_priors_and_strong_directions(edm):
+    """An accurate first solve can leave a tiny score entry unresolved."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    # Each block contributes one measured direction and unit curvature
+    # on its orthogonal complement. The first coordinate has almost no
+    # score of its own. Check the distance analytically in this basis.
+    rng = np.random.default_rng(0)
+    rows = rng.normal(size=(64, 16))
+    rows /= np.linalg.norm(rows, axis=1)[:, None]
+    strength = np.tile(np.geomspace(1., 1.e7, 16), 4)
+    score = rng.normal(size=1025)
+    score[0] = 1.e-18
+    proj = np.sum(rows * score[:-1].reshape(rows.shape), axis=1)
+    rest = score[:-1].reshape(rows.shape) - proj[:, None] * rows
+    distance = .5 * (np.sum(rest**2) + np.sum(proj**2 / (1.+strength)) + score[-1]**2)
+    score *= np.sqrt(edm / distance)
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        u = np.sum(rows * v[:-1].reshape(rows.shape), axis=1)
+        result = v.copy()
+        result[:-1] += ((strength * u)[:, None] * rows).ravel()
+        return result
+
+    fit = SimpleNamespace(npar=len(score), frozen_mask=np.zeros(len(score), bool),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product,
+                          minimizer_result=SimpleNamespace(fun=1.))
+    assert _stationary(fit, None) == (edm < 1.e-5)
+    # The first solve converges in under 100 products. Allow the row
+    # probes and curvature screen but no futile 1,024-iteration retry.
+    assert calls < 256
+
+
+def test_matrix_free_iteration_limit_uses_full_score(monkeypatch):
+    """A small residual at the first iteration cap still needs solver success."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    score = np.full(1025, 1.e-6)
+    attempts = []
+
+    def solve(op, rhs, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            return (1. - 3.e-7)*rhs, kwargs["maxiter"]
+        assert kwargs["atol"] == pytest.approx(1.e-7 * np.linalg.norm(score), abs=0.)
+        return rhs.copy(), 0
+
+    fit = SimpleNamespace(npar=len(score), frozen_mask=np.zeros(len(score), bool),
+                          loss_val_grad=lambda: (1., score), loss_hessp=lambda v: v,
+                          minimizer_result=SimpleNamespace(fun=1.))
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    assert _stationary(fit, None)
+    assert len(attempts) == 2

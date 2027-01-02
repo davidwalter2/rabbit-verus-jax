@@ -245,14 +245,19 @@ inside composite models, so callbacks need no batching rule for the
 check. The temporary block occupies
 at most 8 MiB, plus work space for the products and eigensolver. This
 check does not compute a covariance. Above 1,024 floating parameters it
-tries up to 512 conjugate-gradient iterations. It retries once on
-reaching that limit with a finite step, or if a small residual still
-contains at least half of any nonzero score component. Such a component
-can contribute appreciably to the distance in a weakly measured direction.
-The retry uses 48 products to estimate row scales and up to 1,024
-preconditioned iterations to correct the last step. The probes use a
-fixed sequence independent of toy generation. After a retry the relative
-residual must be at most 0.000001 in both original and scaled coordinates.
+tries up to 512 conjugate-gradient iterations. Reaching that limit
+with a finite step triggers a second solve for the correction with a
+tolerance relative to the full score. A converged first solve can also
+leave at least half of a small score component unresolved. In that
+case Rabbit checks the residual in scaled coordinates and only solves
+for a correction if the scaled check fails. This protects weakly
+measured directions while retaining accurate solutions in models
+with unit priors and a few strongly measured directions.
+
+Scaling takes 48 products from a fixed sequence independent of toy
+generation. A correction gets up to 1,024 preconditioned iterations.
+Whenever Rabbit estimates row scales the relative residual must be
+at most 0.000001 in both original and scaled coordinates.
 The distance always uses the original coordinates. Before accepting a
 small distance, the matrix-free check searches for negative curvature in
 up to eight additional directions independent of the score. It verifies
