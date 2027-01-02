@@ -266,6 +266,17 @@ Whenever Rabbit estimates row scales the relative residual must be
 at most 0.000001 in both original and scaled coordinates.
 The distance always uses the original coordinates.
 
+A small residual in each parameter can still hide a weak combination
+such as the difference between two tightly correlated rates. For an
+otherwise acceptable iterative solve, Rabbit can search the residual
+for up to 1,024 more iterations within the same overall product limit.
+It reserves 44 products for curvature checks and one to measure the
+curvature of the direction it found. Even a partial search can rule
+out the point if moving along that direction would give a quadratic
+decrease of at least `1e-5` in total. The search skips negligible
+residuals and can miss directions outside its budget. It never changes
+the fitted point or relaxes any acceptance test.
+
 Before accepting a small distance, the matrix-free check searches for
 negative curvature independently of the score. It first explores up to
 eight directions after row scaling. If it uses all eight and the budget

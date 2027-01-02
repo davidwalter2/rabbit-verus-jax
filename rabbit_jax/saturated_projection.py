@@ -301,6 +301,47 @@ def _negative_curvature(product, n, scale, remaining):
     return _negative_ritz(product, rng, n, scale.min(), 32)[0]
 
 
+def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, threshold):
+    """Look for a larger quadratic decrease along a weak combination.
+
+    For r = g - Hs the decrease at s + a*d, maximized over a, is
+    (s @ (g + r) + (r @ d)**2 / (d @ H @ d)) / 2. This lower bound on
+    the optimum uses any direction with positive curvature. Even a
+    truncated CG search can disprove stationarity. Never substitute its
+    approximate solution into the original EDM or residual checks.
+    """
+    from scipy.sparse.linalg import cg
+
+    # Leave 44 products for both curvature screens and one for checking
+    # the direction. Skip negligible residuals, weighting by how close
+    # the inferred distance is to the limit. This is a screening rule,
+    # not a bound on the conditioning of an unseen direction.
+    budget = min(1024, remaining - 45)
+    if budget <= 0:
+        return True
+    score = np.linalg.norm(gradient)
+    size = np.linalg.norm(residual) * np.sqrt(edm / threshold)
+    if not np.isfinite(score) or not np.isfinite(size):
+        return False
+    if size <= np.finfo(float).eps**(2./3.) * score:
+        return True
+
+    # Only the direction matters. A coarse solve keeps the cost small
+    # for well-conditioned problems. Check it with an independent HVP.
+    direction, info = cg(operator, residual, maxiter=budget, atol=0., rtol=.02)
+    peak = np.max(np.abs(direction))
+    if info < 0 or not 0. < peak < np.inf:
+        return False
+    direction = direction / peak
+    curvature = direction @ (operator @ direction)
+    if not 0. < curvature < np.inf:
+        return False
+    with np.errstate(over="raise", invalid="raise", divide="raise"):
+        gain = (direction @ residual) / np.sqrt(curvature)
+        lower = .5 * (step @ (gradient + residual) + gain * gain)
+    return 0. <= lower < threshold
+
+
 def _stationary(fit, block, spectral=None):
     """Check a precision-limited optimizer stop without publishing a covariance.
 
@@ -424,10 +465,15 @@ def _stationary(fit, block, spectral=None):
         gradient = score[pos]
         step = gradient / eig[pos]
     edm = float(vk.edm_dot_half(jnp.asarray(gradient), jnp.asarray(step)))
-    if not 0. <= edm < 1.e-5:
+    threshold = 1.e-5
+    if not 0. <= edm < threshold:
         return False
     if block is None:
         try:
+            if not _residual_distance_ok(operator, gradient, step, residual, edm,
+                                         remaining_products, threshold):
+                logger.warning("Matrix-free residual search failed the distance test.")
+                return False
             if _negative_curvature(multiply, len(active), scale, remaining_products):
                 logger.warning("Matrix-free stationarity check found negative curvature.")
                 return False

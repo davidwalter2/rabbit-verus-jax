@@ -886,3 +886,68 @@ def test_matrix_free_correction_budget(monkeypatch, retry):
     monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
     assert _stationary(fit, None) == (retry == "converged")
     assert len(calls) == (2 if retry in ("nan", "breakdown") else 3)
+
+
+@pytest.mark.parametrize("n", [1025, 6920])
+@pytest.mark.parametrize("edm", [.99e-5, 1.01e-5])
+def test_matrix_free_weak_difference(n, edm):
+    """Both score entries look resolved, but their difference carries 30% of EDM."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _stationary
+
+    high, low = 1.e6, 1.e-9
+    common = np.sqrt(.7 * edm * high)
+    difference = np.sqrt(.3 * edm * low)
+    score = np.zeros(n)
+    score[:2] = [common + difference, common - difference]
+    assert difference < 1.e-7 * common
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        u = .5 * high * (v[0] + v[1])
+        w = .5 * low * (v[0] - v[1])
+        out = v.copy()
+        out[:2] = [u + w, u - w]
+        return out
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool), loss_hessp=product,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score))
+    assert _stationary(fit, None) == (edm < 1.e-5)
+    assert calls <= 1586
+
+
+@pytest.mark.parametrize("outcome", ["partial", "large", "nan", "zero", "breakdown"])
+def test_matrix_free_distance_lower_bound(monkeypatch, outcome):
+    """A partial direction needs an explicit product and no arbitrary normalization."""
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    class Product:
+        calls = 0
+
+        def __matmul__(self, v):
+            self.calls += 1
+            return np.array([1., 1.e-16])*v
+
+    calls = []
+
+    def solve(op, rhs, **kwargs):
+        calls.append(kwargs["maxiter"])
+        size = {"large": 1.e260, "nan": np.nan, "zero": 0.}.get(outcome, 1.)
+        return np.array([0., size]), -1 if outcome == "breakdown" else kwargs["maxiter"]
+
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    op = Product()
+    step = np.array([.004, 0.])
+    residual = np.array([0., 3.e-11])
+    score = step + residual
+    # The first direction gives 8e-6. The second gives another 4.5e-6.
+    assert _residual_distance_ok(op, score, step, residual, 8.e-6, 45, 1.e-5)
+    assert not calls and not op.calls
+    assert not _residual_distance_ok(op, score, step, residual, 8.e-6, 46, 1.e-5)
+    assert calls == [1]
+    assert op.calls == int(outcome in ("partial", "large"))
+    assert _residual_distance_ok(op, score, step, residual, 8.e-6, 46, 2.e-5) == (
+        outcome in ("partial", "large"))
