@@ -235,6 +235,7 @@ def _retry_scaled_cg(operator, residual, gradient, *, converged, spare=0):
     # solve converged but left an unresolved weak direction, target the
     # remaining score so CG does not immediately accept a zero correction.
     tolerance = 1.e-7 * np.linalg.norm(residual if converged else gradient)
+    start = None
     limit = 1024
     width = _cycle_width(len(scale))
     if converged:
@@ -251,13 +252,33 @@ def _retry_scaled_cg(operator, residual, gradient, *, converged, spare=0):
         # On a weak component, translate the scaled residual limit
         # into original units using ||S d|| <= max(S) ||d||.
         # Always verify both true residuals after the correction.
-        target = min(5.e-9 * np.linalg.norm(gradient), .02 * np.linalg.norm(residual))
+        reduction = .02 * np.linalg.norm(residual)
+        target = min(5.e-9 * np.linalg.norm(gradient), reduction)
         if converged:
             target = min(target, 1.e-6 * np.linalg.norm((scale / scale.max()) * gradient))
         delta, failed = gmres(operator, residual, restart=width, maxiter=1,
                               rtol=1.e-7, atol=target)
-        if failed != 1 or not np.isfinite(delta).all():
+        if failed not in (0, 1) or not np.isfinite(delta).all():
             return delta, failed, scale
+        # Starting from zero costs at most width + 1 products inside
+        # GMRES, leaving the second residual product for this check.
+        error = residual - operator @ delta
+        raw = np.linalg.norm(error)
+        if not np.isfinite(raw):
+            raise np.linalg.LinAlgError("Invalid GMRES residual")
+        scaled = _scaled_residual_ok(scale, gradient, error)
+        if failed == 0:
+            # A small raw residual can still leave a weak component.
+            # In that case try CG from zero. A failure of the raw
+            # check still goes directly to the caller for rejection.
+            if scaled or raw > 1.e-6 * np.linalg.norm(gradient):
+                return delta, 0, scale
+        elif not converged and scaled and raw < reduction:
+            # Continue a finite, useful partial correction with CG
+            # at exactly the original tolerance. Verify the combined
+            # step in the caller regardless of the CG iteration count.
+            start = delta
+            residual = error
         # When the first CG solve converged, spend only its unused
         # products so a stalled cycle cannot shorten either retry.
         if not converged:
@@ -274,7 +295,7 @@ def _retry_scaled_cg(operator, residual, gradient, *, converged, spare=0):
                        atol=tolerance, rtol=0.)
     if converged and failed == budget and np.isfinite(delta).all():
         delta, failed = cg(operator, residual, maxiter=limit - budget, atol=tolerance, rtol=0.)
-    return delta, failed, scale
+    return (delta if start is None else start + delta), failed, scale
 
 
 def _scaled_residual_ok(scale, gradient, residual):

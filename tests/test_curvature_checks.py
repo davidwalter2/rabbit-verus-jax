@@ -1027,7 +1027,7 @@ def test_matrix_free_coupled_priors(density, edm):
     (False, 0, 256, [766]), (True, 81, 0, [256, 768]), (True, 82, 80, [256, 768]),
     (True, 400, 256, [256, 768])])
 def test_matrix_free_orthogonal_retry_budget(monkeypatch, converged, spare, width, limits):
-    """A finite GMRES timeout restarts from zero within the same total budget."""
+    """A GMRES cycle without progress restarts from zero within the same total budget."""
     from scipy.sparse.linalg import LinearOperator
     from rabbit_jax.saturated_projection import _retry_scaled_cg
 
@@ -1311,3 +1311,62 @@ def test_residual_second_cycle_uses_line_minimum(monkeypatch, left, cycles, ok):
     assert calls == cycles and len(products) == len(cycles)
     assert sum(width+3 for width in cycles) + 44 <= left
     np.testing.assert_array_equal(residual[1:3], [3.e-10, 3.e-10])
+
+
+@pytest.mark.parametrize("case", ["scaled", "scaled_stop", "continue", "slow",
+                                  "no_gain", "weak", "stopped"])
+def test_cycle_correction_uses_true_residual(monkeypatch, case):
+    """Compare the correction with the exact inverse of a rank-one update."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _retry_scaled_cg, _scaled_residual_ok
+
+    n = 1025
+    s = np.ones(n)
+    s[0] = 1.e-5
+    H = LinearOperator((n, n), matvec=lambda v: s*(s*v + s@v), dtype=float)
+
+    def inverse(b):
+        y = b/s
+        return (y - y.sum()/(n+1))/s
+
+    g = np.zeros(n)
+    g[-1] = 1.
+    r = 1.e-4*g
+    weak = case == "weak"
+    if weak:
+        r[-1], r[0] = 0., 1.e-7
+    error = 2.e-7*g
+    if case.startswith("scaled"):
+        # A small original residual can hide a weak component.
+        error[-1], error[0] = 0., 1.e-9
+    if case == "slow":
+        r[-1] = 2.e-6
+    if case == "no_gain":
+        r[-1], error[-1] = 1.e-6, 8.e-7
+    if weak:
+        error[-1] = 1.e-9
+    initial = r.copy()
+    rhs_seen = []
+
+    def cycle(operator, rhs, **kw):
+        np.testing.assert_array_equal(rhs, initial)
+        return inverse(rhs-error), int(case != "scaled")
+
+    def solve(operator, rhs, **kw):
+        rhs_seen.append(rhs)
+        assert kw.get("x0") is None
+        assert kw["atol"] == pytest.approx(1.e-7*np.linalg.norm(initial if weak else g), abs=0.)
+        if case == "stopped":
+            return inverse(rhs), kw["maxiter"]
+        return inverse(rhs), 0
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", cycle)
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    delta, status, scale = _retry_scaled_cg(H, r, g, converged=weak, spare=400)
+    assert _scaled_residual_ok(scale, g, error) == (not case.startswith("scaled"))
+    assert len(rhs_seen) == 1
+    expected = error if case in ("continue", "stopped") else initial
+    np.testing.assert_allclose(rhs_seen[0], expected, atol=1.e-14)
+    np.testing.assert_array_equal(r, initial)
+    assert status == (766 if case == "stopped" else 0)
+    np.testing.assert_allclose(H @ delta, initial, atol=1.e-14)

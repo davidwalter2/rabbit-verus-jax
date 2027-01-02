@@ -266,9 +266,17 @@ When the initial solve converged, the target also accounts for the
 largest diagonal scale. The result must pass the same distance and residual
 checks as any other correction.
 
-If GMRES reaches its limit with a finite step, Rabbit starts over
-with conjugate gradients. After all 512 initial iterations, the
-correction gets 1,024 products including the GMRES allowance (one per
+Even when GMRES reports convergence, a candidate with a small raw
+residual can fail the scaled check. Rabbit then tries preconditioned
+conjugate gradients from the original residual. If both the first CG
+solve and GMRES reach their limits, Rabbit can keep a finite partial
+correction as a starting point for the CG retry. This requires the
+scaled check to pass and the residual norm to fall below 2% of its
+value before GMRES. The CG target stays fixed and Rabbit checks the
+combined step in both coordinate systems.
+
+After all 512 initial iterations, the correction gets 1,024 products
+including the GMRES allowance (one per
 direction plus two for residuals). For a geometric standard deviation
 of the diagonal scales above eight, Rabbit instead reserves the full
 1,024 iterations for diagonally preconditioned conjugate gradients.
