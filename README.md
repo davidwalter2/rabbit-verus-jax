@@ -340,13 +340,19 @@ the last product has norm below 1/32 of the largest absolute Ritz
 value in the second search, Rabbit can also look for unequal prior
 scales. It probes each half of the parameters and combines responses
 that nearly cancel on the opposite half. For a diagonal plus low-rank
-Hessian, this can reveal the diagonal part. A coordinate with zero
-estimated response keeps its earlier scale, so an unused parameter
-does not discard information from the others. These estimates only
-choose units for up to 64 additional search directions. This optional
-search requires at most 8,192 floating parameters and room for all
-209 extra products, including up to 72 probes per half and a final
-confirmation.
+Hessian, this can reveal the diagonal part. Each coordinate keeps its
+earlier scale if the estimated prior response is at most 64 times
+machine epsilon times the largest probe response on that row. This
+avoids amplifying cancellation noise on measured parameters without
+a prior and keeps unused parameters harmless.
+
+This optional search requires at most 8,192 floating parameters and
+room for 209 extra products, including up to 72 probes per half,
+64 search directions and a final confirmation. A row with a nonzero
+response and no resolved prior can split another eigenvalue from
+the repeated unit curvature. When the budget permits, Rabbit allows
+one additional direction per such row, up to eight more. The three
+curvature searches together use at most 261 products.
 
 Every candidate needs a negative projected eigenvalue and an independent
 negative curvature measurement in fit coordinates, both beyond eight

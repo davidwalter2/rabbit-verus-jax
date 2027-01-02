@@ -1572,12 +1572,14 @@ def test_weak_ritz_recheck(cancel):
     assert found == (not cancel)
 
 
-@pytest.mark.parametrize("n,left,weak,used,extra", [
-    (1025, 252, True, 32, False), (8192, 253, True, 32, True),
-    (8193, 253, True, 32, False), (1025, 253, False, 32, False),
-    (1025, 253, True, 31, False),
+@pytest.mark.parametrize("n,left,weak,used,free,expected", [
+    (1025, 252, True, 32, 0, 0), (8192, 253, True, 32, 0, 64),
+    (8193, 253, True, 32, 0, 0), (1025, 253, False, 32, 0, 0),
+    (1025, 253, True, 31, 0, 0), (1025, 253, True, 32, 3, 64),
+    (1025, 255, True, 32, 3, 66), (1025, 261, True, 32, 3, 67),
+    (8192, 300, True, 32, 12, 72), (1025, 300, True, 32, 0, 64),
 ])
-def test_prior_search_limits(monkeypatch, n, left, weak, used, extra):
+def test_prior_search_limits(monkeypatch, n, left, weak, used, free, expected):
     from rabbit_jax import saturated_projection as sp
 
     calls = 0
@@ -1590,17 +1592,17 @@ def test_prior_search_limits(monkeypatch, n, left, weak, used, extra):
     def search(f, rng, size, scale, steps, confirm=None):
         for _ in range(steps+1):
             f(np.ones(size))
-        return steps == 64, used if steps == 32 else steps, weak
+        return steps >= 64, used if steps == 32 else steps, weak
 
     def probe(f, size, scale):
         for _ in range(2*72):
             f(scale)
-        return np.ones(size)
+        return np.ones(size), free
 
     monkeypatch.setattr(sp, "_negative_ritz", search)
     monkeypatch.setattr(sp, "_prior_scale", probe)
-    assert sp._negative_curvature(product, n, None, left) == extra
-    assert calls == (253 if extra else 44)
+    assert sp._negative_curvature(product, n, None, left) == bool(expected)
+    assert calls == (44 + 144 + expected + 1 if expected else 44)
     assert calls <= left
 
 
@@ -1626,12 +1628,14 @@ def test_cross_block_prior_scale(rank, calls, inactive):
     initial = np.ones(n)
     initial[0] = .75
     original = initial.copy()
-    scale = _prior_scale(product, n, initial)
+    result = _prior_scale(product, n, initial)
     assert samples == calls
     np.testing.assert_array_equal(initial, original)
     if rank in (0, 100):
-        assert scale is None
+        assert result is None
     else:
+        scale, count = result
+        assert count == 0
         if inactive:
             assert scale[0] == initial[0]
         np.testing.assert_allclose((scale*d)[d != 0.], 1., rtol=1.e-9)
@@ -1816,3 +1820,67 @@ def test_weak_loss_threshold(ratio, drop, accepted):
         assert any(x[0] < 0. for x in trials)
         for x in trials:
             np.testing.assert_allclose(x @ image(x), -2.e-5, rtol=1.e-5)
+
+
+@pytest.mark.parametrize("free,spread,rank,power", [(1, 2, 10, 8), (3, 4, 10, 8), (3, 0, 60, 6)])
+def test_measured_coordinates_without_priors(free, spread, rank, power):
+    """A zero diagonal prior can give a large response to a model probe."""
+    from types import SimpleNamespace
+    from rabbit_jax.saturated_projection import _prior_scale, _stationary
+
+    n = 1025
+    rng = np.random.default_rng(17)
+    basis = np.linalg.qr(rng.normal(size=(n-1, rank+1)), mode="reduced")[0]
+    units = 10.**rng.uniform(-spread, spread, n-1)
+    prior = np.ones(n-1)
+    prior[:free] = 0.
+    score = np.zeros(n)
+    score[-1] = .001
+    strengths = np.r_[np.geomspace(10., 10.**power, rank), 0.]
+    calls = 0
+
+    def product(v):
+        nonlocal calls
+        calls += 1
+        u = units*v[:-1]
+        out = v.copy()
+        out[:-1] = units*(prior*u + basis @ (strengths*(basis.T @ u)))
+        return out
+
+    initial = np.r_[1./units, 1.]
+    scale, count = _prior_scale(product, n, initial)
+    assert count == free
+    assert calls == (48 if rank == 10 else 144)
+    np.testing.assert_array_equal(scale[:free], initial[:free])
+    np.testing.assert_allclose(scale[free:], initial[free:], rtol=1.e-6)
+
+    def objective(v):
+        u = units*v[:-1]
+        coeff = basis.T @ u
+        return 1. + score @ v + .5*(v[-1]**2 + u @ (prior*u) + coeff @ (strengths*coeff))
+
+    fit = SimpleNamespace(npar=n, frozen_mask=np.zeros(n, bool),
+                          x=np.zeros(n), loss_val=objective,
+                          minimizer_result=SimpleNamespace(fun=1.),
+                          loss_val_grad=lambda: (1., score), loss_hessp=product)
+    calls = 0
+    assert _stationary(fit, None)
+    assert calls <= 255 + free
+    # The last column sees no positive update and prior curvature
+    # at most one. Subtracting two makes this direction negative.
+    strengths[-1] = -2.
+    witness = np.r_[basis[:, -1]/units, 0.]
+    assert witness @ product(witness) < -.99
+    calls = 0
+    assert not _stationary(fit, None)
+    assert calls <= 255 + free
+
+    # Put the exceptional mode entirely in the coordinates with
+    # priors. It is orthogonal to all measured positive updates.
+    basis[:free, -1] = 0.
+    basis[free:, -1] = np.linalg.qr(basis[free:], mode="reduced")[0][:, -1]
+    for curvature in (0., -1.e-5):
+        strengths[-1] = curvature - 1.
+        calls = 0
+        assert _stationary(fit, None) == (curvature == 0.)
+        assert calls <= 255 + free

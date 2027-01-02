@@ -320,6 +320,7 @@ def _prior_scale(product, n, scale):
     rng = np.random.default_rng(2)
     perm = rng.permutation(n)
     estimate = np.empty(n)
+    noise = np.empty(n)
     probe = np.zeros(n)
     for order, k in ((perm, n // 2), (perm[::-1], n - n // 2)):
         active = order[:k]
@@ -353,15 +354,19 @@ def _prior_scale(product, n, scale):
             if not np.all(denom > 0.):
                 return None
             estimate[active] = np.sum(a*b, axis=1) / denom
+            # A measured parameter without a prior can have a large
+            # response before projection. Do not invert cancellation
+            # noise left by the small null-space combination.
+            noise[active] = 64.*np.finfo(float).eps * np.max(np.abs(y[:k, :width]), axis=1)
     if not np.isfinite(estimate).all():
         return None
-    # A parameter absent from the model has no response at all.
-    # Leave it in the original probe units and still use the
-    # information from the other coordinates.
+    # Keep the initial probe units for unresolved priors, including
+    # a parameter with no response at all.
     units = scale.copy()
-    present = estimate != 0.
+    present = np.abs(estimate) > noise
     units[present] = np.sqrt(scale[present]) / np.sqrt(np.abs(estimate[present]))
-    return units
+    measured_free = np.count_nonzero(~present & (noise > 0.))
+    return units, measured_free
 
 
 def _negative_ritz(product, rng, n, scale, steps, confirm=None):
@@ -447,14 +452,19 @@ def _negative_curvature(product, n, scale, remaining, confirm=None):
     negative, used, weak = _negative_ritz(product, rng, n, scale.min(), 32, confirm)
     # The prior search is optional. Only start it with room for both
     # half-probes and the full independent confirmation. Cap storage
-    # for the response matrix at 4.5 MiB and the Ritz basis at 4 MiB.
+    # for the response matrix and Ritz basis at 4.5 MiB each.
     required = 44 + 2 * _PRIOR_PROBES + 64 + 1
     if negative or used < 32 or not weak or remaining < required or n > 8192:
         return negative
-    units = _prior_scale(product, n, scale)
-    if units is None:
+    result = _prior_scale(product, n, scale)
+    if result is None:
         return False
-    return _negative_ritz(product, rng, n, units, 64, confirm)[0]
+    units, measured_free = result
+    # A missing diagonal prior can split off another eigenvalue
+    # from the repeated unit curvature. Allow one extra direction
+    # for each such row within the remaining work and memory limits.
+    extra = min(measured_free, 8, remaining - required)
+    return _negative_ritz(product, rng, n, units, 64 + extra, confirm)[0]
 
 
 def _residual_distance_ok(operator, gradient, step, residual, edm, remaining, threshold,
