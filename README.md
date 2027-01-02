@@ -589,8 +589,12 @@ If the remaining gradient is large, the fit can spend one more
 available iteration on a tangent step at a binding bound or a free
 step in the interior. The latter must satisfy the bound and bring
 the full gradient norm below `1e-6`. A second free step must solve
-the Newton equation to relative precision `1e-6`, keep or reduce the loss
-and have both squared distance estimates at least `1e-16`.
+the Newton equation to relative precision `1e-6` and have both squared
+distance estimates at least `1e-16`. After barrier refinement, a tiny
+second free step may raise the computed loss by at most `1e-5` to
+allow for rounding. In that case the final loss must be no greater
+than before the two steps. Warm releases still require each step
+to keep or reduce the loss.
 The fit checks both steps and the total displacement before
 recording either. After each step with a small residual, Rabbit
 also checks the Newton equation along the binding face, or in all

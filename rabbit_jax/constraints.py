@@ -2724,7 +2724,13 @@ def solve_trust_constr(
                 if (not bind or not large_score) and not (confirmed and cost >= limit and gain >= limit):
                     return False
                 second = trial(*first[:3], step, image, previous_slack=first[4])
-                if second is None or second[-1] >= 1.e-6 or (not bind and second[1] > first[1]):
+                if second is None or second[-1] >= 1.e-6:
+                    return False
+                # For a tiny final step, the score can improve while
+                # the computed loss rises by roundoff. Keep the same
+                # per-step tolerance as trial() and forbid a net rise
+                # in that case. Warm releases still test every step.
+                if not bind and second[1] > max(first[1], value):
                     return False
                 combined = allowed_change(x_curr, g, second[0] - x_curr)
                 if combined is None or not second[1] <= value + combined:

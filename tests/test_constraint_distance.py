@@ -2617,3 +2617,43 @@ def test_tangent_below_normal_roundoff(monkeypatch, budget):
     else:
         assert result["success"] and result["nit"] == 4
         np.testing.assert_allclose(result["x"] / [1., 1., scale], [0., 0., -.0625], atol=1.e-14)
+
+
+@pytest.mark.parametrize("side", [-1., 1.])
+@pytest.mark.parametrize("start,cubic,rise,steps", [
+    (-.01, 5.e-4, 0., 4), (-.01, 5.e-4, 2.e-9, 4),
+    (-.01, 5.e-4, 9.e-6, 4), (-.01, 5.e-4, 1.1e-5, 2),
+    (-1.e-4, 2., 8.e-9, 2),
+])
+def test_roundoff_in_second_free_step(monkeypatch, side, start, cubic, rise, steps):
+    """A narrow fit needs a second step even when its loss change is below roundoff."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, side)
+    width = 1.e-3
+    bound = LinearConstraint({"x": 1.}, **({"upper": .5*width} if side > 0. else {"lower": -.5*width}))
+
+    def loss(x):
+        t = side*x[0]/width
+        # Model the last few bits of a high-count likelihood near its
+        # minimum. The offset leaves the derivatives unchanged.
+        return .5*t*t + cubic/3.*t**3 + jnp.where(jnp.abs(t) < 1.e-9, rise, 0.)
+
+    initial = [side*start*width]
+    points = []
+    result = solve_trust_constr(loss, initial, [bound], parms=["x"], maxiter=4,
+                                compute_postfit=False, on_iterate=points.append)
+    # The last start already passes the independent distance check
+    # after rollback. It must still reject a net loss increase.
+    assert result["success"] == (steps == 4 or abs(start) < .001)
+    assert result["nit"] == len(points) == len(result["loss_history"]) == steps
+    if steps == 4:
+        assert abs(result["x"][0]/width) < 1.e-12
+        assert abs(points[-2][0]/width) > 1.e-8
+        assert loss(points[-1]) <= loss(initial)
+        assert (loss(points[-1]) > loss(points[-2])) == (rise > 0.)
+        assert result["multipliers"][0] == 0.
+    else:
+        np.testing.assert_array_equal(result["x"], initial)
+        np.testing.assert_array_equal(points, [initial, initial])
