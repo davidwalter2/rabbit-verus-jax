@@ -1903,6 +1903,64 @@ def face_held_impacts(
 # =============================================================================
 
 
+class _RefinedCoordinates:
+    """Apply a diagonal rescaling after the caller's affine preconditioner."""
+
+    def __init__(self, base, point, scale):
+        if base is None:
+            from rabbit.preconditioner import Preconditioner
+            base = Preconditioner.identity(point)
+        self.base, self.scale = base, scale
+        self.n, self.blocks = base.n, base.blocks
+        self.centre = base.from_physical(point)
+
+    def to_physical(self, y):
+        return self.base.to_physical(self.centre + self.scale*y)
+
+    def from_physical(self, x):
+        return (self.base.from_physical(x) - self.centre)/self.scale
+
+    def grad_to_internal(self, g):
+        return self.scale*self.base.grad_to_internal(g)
+
+    def jac_to_internal(self, jac):
+        return self.scale*self.base.jac_to_internal(jac)
+
+    def hessp_to_internal(self, p, product):
+        return self.scale*self.base.hessp_to_internal(self.scale*p, product)
+
+
+def _barrier_refinement(result, lower, upper, live):
+    """Return local variable scales when an inequality has a large duality gap.
+
+    SciPy tests the Lagrangian gradient in scaled slack variables. For a
+    very narrow parameter, that gradient can vanish numerically even
+    when the bound is still far away in units of the uncertainty. Test
+    complementarity in objective units, independent of the row units.
+    """
+    if live is None or not result.v:
+        return None
+    lo, hi = lower[live], upper[live]
+    v = np.asarray(result.v[0])
+    if not np.isfinite(v).all():
+        raise ValueError("Non-finite constraint multipliers")
+    gap = np.abs(result.constr[0] - np.where(v < 0., lo, hi))
+    valid = (lo < hi) & (v != 0.) & (gap > 0.) & np.isfinite(gap)
+    # The default initial barrier is 1e-9. Only refine when |v|*gap
+    # exceeds 1e-8, using square roots to avoid squaring large scales.
+    valid[valid] &= np.sqrt(gap[valid])*np.sqrt(np.abs(v[valid])) > 1.e-4
+    if not valid.any():
+        return None
+    # Scale by the largest square root of each barrier curvature
+    # contribution (|v| / gap) J_i^T J_i. No dense Hessian is required.
+    with np.errstate(divide="raise", over="raise", invalid="raise"):
+        weight = np.sqrt(np.abs(v[valid])) / np.sqrt(gap[valid])
+        strength = np.max(np.abs(result.jac[0][valid])*weight[:, None], axis=0)
+    if not np.isfinite(strength).all():
+        raise ValueError("Non-finite constraint refinement scale")
+    return 1./np.maximum(1., strength)
+
+
 def solve_trust_constr(
     loss_fn: Callable[[jnp.ndarray], jnp.ndarray],
     x0: np.ndarray | Sequence[float],
@@ -2122,6 +2180,7 @@ def solve_trust_constr(
             units[flat] = _constraint_units(sizes[flat, None])
             if to_physical is None or coordinatewise or not fmask.any():
                 fixed_rows = _fixed_constraint_rows(comp, fmask)
+                term_sizes[~fixed_rows] = 0.
         with np.errstate(over="raise"):
             lower, upper = comp.lower / units, comp.upper / units
 
@@ -2156,11 +2215,11 @@ def solve_trust_constr(
     last_live: np.ndarray | None = None
     x_curr = x_init.copy()
 
-    def _solve_once(tc_start, warm_barrier, remaining, rescale):
+    def _solve_once(tc_start, warm_barrier, remaining, rescale, refined=None):
         nonlocal x_curr, total_nit, total_nfev, total_njev, total_nhev, last_res, last_live
         # Only SciPy uses transformed coordinates. Active-face detection,
         # release steps, KKT analysis and the returned covariance remain in x.
-        pc = preconditioner
+        pc = preconditioner if refined is None else refined
         if pc is None:
             start = x_curr
             objective, product = eval_loss_grad, eval_hessp
@@ -2235,6 +2294,11 @@ def solve_trust_constr(
             x[~fmask] = x_init[~fmask]
             return x
 
+        if refined is not None:
+            # Refine with a smaller barrier and stricter optimality.
+            for key in ("initial_barrier_parameter", "initial_barrier_tolerance"):
+                opts[key] = min(opts[key], 1.e-13)
+            opts["gtol"] = min(opts["gtol"], 1.e-14)
         base_slope = next_units = None
 
         def cb(xk: np.ndarray, state: Any = None) -> bool:
@@ -2372,6 +2436,22 @@ def solve_trust_constr(
                 break
             warm_info["legs"].append("release-step")
 
+    refined = None
+    if has_constraints and last_res.success and np.any(lower < upper):
+        scales = _barrier_refinement(last_res, lower, upper, last_live)
+        if scales is not None and total_nit < maxiter:
+            # A single correction with the same objective and bounds,
+            # confined to the remaining iteration budget.
+            refined = _RefinedCoordinates(preconditioner, x_curr, scales)
+            _solve_once("cold", None, maxiter-total_nit, False, refined=refined)
+            if last_res.success:
+                scales = _barrier_refinement(last_res, lower, upper, last_live)
+        if last_res.success and scales is not None:
+            last_res.success = False
+            last_res.status = 0
+            last_res.message = "Unresolved inequality after constrained minimization."
+            logger.warning("[minimize] %s", last_res.message)
+
     # Final loss, gradient, optional dense Hessian, and optional postfit KKT analysis
     eff_compute_hessian = (
         bool(compute_postfit) if compute_hessian is None else bool(compute_hessian)
@@ -2423,7 +2503,7 @@ def solve_trust_constr(
     if has_constraints:
         multipliers = multipliers / units
 
-    if preconditioner is not None:
+    if preconditioner is not None or refined is not None:
         # Report the same physical KKT residual as an untransformed fit.
         lagrangian = g_final
         if has_constraints and multipliers.size:

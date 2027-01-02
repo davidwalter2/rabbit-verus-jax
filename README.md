@@ -414,6 +414,15 @@ after a feasibility check. The solver uses a small initial
 barrier on cold starts so a binding inequality can reach its boundary.
 The reported values, derivatives and multipliers stay in the input units.
 
+An interior solution can pass the optimizer's gradient check even when
+a bound on a narrow parameter is still several hundredths of a standard
+deviation away. If the magnitude of a multiplier times its slack exceeds
+`1e-8`, the solver makes one further attempt with tighter barrier and
+gradient settings. It scales the variables using the local barrier
+curvature, after any requested preconditioning. This uses the remaining
+iteration budget and requires no dense Hessian. A fit that exhausts its
+budget with unresolved inequalities is marked unsuccessful.
+
 By default, the fit and covariance recovery count a bound as reached
 within `1e-5` of its local unconstrained standard deviation. If the
 released covariance is unavailable, the tolerance is `1e-5` times

@@ -1175,3 +1175,154 @@ def test_unscaled_feasibility_at_solver_exit(monkeypatch):
         assert not out["success"]
         assert out["status"] == 4 and "constraint" in out["message"]
         assert out["constr_violation"] == unit
+
+
+@pytest.mark.parametrize("n,chisq", [(1, False), (1, True), (9, False)])
+@pytest.mark.parametrize("pull", [.05, .25, .5, -.05])
+def test_narrow_inequality_cli(tmp_path, monkeypatch, n, chisq, pull):
+    # The first yield measures its scale to ~4e-3, 1e-3 or 4e-5.
+    rates = np.full(n, 100.)
+    rates[0] = 5.e4 if chisq else (5.e5 if n == 1 else 5.e8)
+    width = 1./np.sqrt(rates[0])
+    limit = 1.+2.*width
+    counts = rates.copy()
+    counts[0] = rates[0]*(limit+pull*width)
+    writer = TensorWriter()
+    writer.add_channel([SimpleAxis(name="bin", size=n)])
+    writer.add_data(counts, "ch0", variances=rates)
+    for i, values in enumerate(np.diag(rates)):
+        writer.add_process(values, f"s{i}", signal=True)
+    card = str(writer.write(tmp_path))
+
+    class Cap:
+        @staticmethod
+        def parse_args(indata):
+            return LinearConstraint({"s0": 1.}, upper=limit, indata=indata)
+
+    monkeypatch.setitem(helpers.BASELINE_CONSTRAINTS, "Cap", Cap)
+    cli = _load_rabbit_fit_module()
+    common = [card, "-t", "0", "--unblind", ".*", "--allowNegativeParam",
+              "--noBinByBinStat", "--covMode", "observed", "--constraints", "Cap",
+              "--minimizerMethod", "trust-constr"]
+    if chisq:
+        common += ["--chisqFit", "--chisqVariance", "data"]
+
+    def run(label, *flags):
+        dest = tmp_path / label
+        assert cli.main([*common, *flags, "-o", str(dest)]) == 0
+        path = dest / "fitresults.hdf5"
+        with h5py.File(path) as h:
+            result = io_tools.get_fitresult(h)
+            assert result["status"] == 0
+            if "--noHessian" not in flags:
+                # A fully pinned matrix has no positive marginal. The
+                # CLI marks that matrix non-reusable on subsequent loads.
+                assert result["covstatus"] == (0 if n == 1 and pull > 0. else 3)
+                expected = np.diag((rates if chisq else counts)/rates**2)
+                if pull > 0.:
+                    expected[0, 0] = 0.
+                np.testing.assert_allclose(result["cov"].get().values(), expected, rtol=1.e-6, atol=1.e-15)
+                assert 0. <= result["edmval"] < 5.e-9
+            estimate = result["parms"].get().values()[0]
+            assert abs(estimate - min(limit, counts[0]/rates[0])) < width * 1.e-5
+        return str(path)
+
+    run("direct")
+    saved = run("first", "--noHessian", "--noEDM")
+    run("second", "--noFit", "--externalPostfit", saved)
+
+
+@pytest.mark.parametrize("mode", ["cold", "warm", "precondition"])
+@pytest.mark.parametrize("pull", [-.05, .05])
+def test_narrow_inequality_with_correlation(mode, pull):
+    from rabbit.preconditioner import Preconditioner
+    from rabbit_jax.constraints import solve_trust_constr
+
+    width, rho = 4.4e-5, .92
+    unit = 2.**-80
+    # In coordinates b = A (x - reference), constrain b[0] <= 0.
+    # Conditioning b[1] on that bound changes its location and variance.
+    A = np.array([[1./width, .5], [0., 1.]])
+    reference = np.array([1., 0.])
+    centre = np.array([pull, .25])
+    cov = np.array([[1., rho], [rho, 1.]])
+    precision = np.linalg.inv(cov)
+    start = np.array([1.-width, .1, 3.])
+    bound = LinearConstraint({"x": unit, "y": .5*width*unit}, upper=unit)
+
+    def loss(x):
+        residual = A@(x[:2]-reference) - centre
+        return .5*residual@precision@residual
+
+    H = np.eye(3)
+    H[:2, :2] = A.T@precision@A
+    pc = Preconditioner.from_hessian(H, start, [[0, 1]]) if mode == "precondition" else None
+    points = []
+    out = solve_trust_constr(loss, start, [bound], parms=["x", "y", "frozen"],
+                             floating_mask=[True, True, False], warm_start=mode == "warm",
+                             preconditioner=pc, on_iterate=points.append)
+    assert out["success"] and all(x[2] == 3. for x in points)
+    assert out["nit"] == len(points)
+    post = out["postfit"]
+    expected = centre - max(pull, 0.)*cov[:, 0]
+    expected_cov = cov - np.outer(cov[:, 0], cov[0]) if pull > 0. else cov
+    np.testing.assert_allclose(A@(out["x"][:2]-reference), expected, rtol=0., atol=1.e-5)
+    np.testing.assert_allclose(A@post["cov_held"][:2, :2]@A.T, expected_cov, atol=1.e-10)
+    assert bool(post["active"]) == (pull > 0.) and post["edm_tangent"] <= 5.e-9
+
+
+@pytest.mark.parametrize("cap", [1, 2, 100])
+def test_narrow_inequality_refinement_budget(monkeypatch, cap):
+    import jax
+    import scipy.optimize
+    from rabbit_jax.constraints import solve_trust_constr
+
+    minimize = scipy.optimize.minimize
+    calls = []
+
+    def stop_first(*args, **kwargs):
+        opts = kwargs["options"]
+        calls.append(opts["maxiter"])
+        if len(calls) > 1:
+            return minimize(*args, **kwargs)
+        # Model an interior stop with a large residual force on the slack.
+        kwargs["options"] = dict(opts, maxiter=1)
+        res = minimize(*args, **kwargs)
+        res.success = True
+        res.status = 1
+        res.v[0][:] = -100.
+        return res
+
+    monkeypatch.setattr(scipy.optimize, "minimize", stop_first)
+    monkeypatch.setattr(jax, "hessian", lambda *a, **k: pytest.fail("unexpected dense Hessian"))
+    out = solve_trust_constr(lambda x: .5*(1.e3*x[0]+.1)**2, [.001],
+                             [LinearConstraint({"x": 1.}, lower=0.)], parms=["x"],
+                             compute_postfit=False, maxiter=cap)
+    assert calls == ([cap] if cap == 1 else [cap, cap-1])
+    assert out["nit"] <= cap
+    assert out["hess"] is None and "postfit" not in out
+    assert out["success"] == (cap == 100)
+    if out["success"]:
+        assert 0. <= out["x"][0] <= 1.e-8
+
+
+def test_narrow_inequality_refinement_row_units():
+    from types import SimpleNamespace
+    from rabbit_jax.constraints import _barrier_refinement
+
+    # A binding equality, two opposite inequalities, a dropped row,
+    # and a slack inequality. The first three multipliers are large.
+    live = np.array([True, True, True, False, True])
+    for unit in (2.**-80, 1., 2.**60):
+        lower = np.array([0., 0., -np.inf, 0., 0.])
+        upper = np.array([0., np.inf, 0., 0., np.inf])
+        result = SimpleNamespace(constr=[unit*np.array([1.e-11, .25, -.01, 1.])],
+                                 v=[np.array([1.e20, -1., 1., 1.e-13])/unit],
+                                 jac=[unit*np.eye(4)])
+        args = (result, unit*lower, unit*upper, live)
+        np.testing.assert_allclose(_barrier_refinement(*args), [1., .5, .1, 1.])
+        result.v[0][1:3] = 0.
+        assert _barrier_refinement(*args) is None
+        result.v[0][1] = np.nan
+        with pytest.raises(ValueError, match="Non-finite"):
+            _barrier_refinement(*args)
