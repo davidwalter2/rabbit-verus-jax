@@ -2043,3 +2043,62 @@ def test_unconfirmed_barrier_distance_rejects(monkeypatch, case):
         [0., 0.], [box], parms=["x", "y"], compute_postfit=False)
     assert not answer["success"] and answer["nit"] == 2
     assert "Unresolved inequality" in answer["message"]
+
+
+def test_restart_checks_steep_row_in_new_coordinates(monkeypatch):
+    """The restart must repeat the trial and limit the normalized slope."""
+    from types import SimpleNamespace
+    import jax.numpy as jnp
+    import scipy.optimize
+    from rabbit_jax.constraints import NonlinearConstraint, solve_trust_constr
+
+    # Walk a log row from x=1/2 to x=2^-40. The local Newton
+    # extrapolation still misses zero by far more than 10 percent.
+    # Derivative units would leave a slope of 1. Scaling by the
+    # value alone would leave a slope above 10^10.
+    slopes = []
+    start = np.array([.5])
+    stopped = np.array([2.**-40])
+    minimize = scipy.optimize.minimize
+
+    def solve(fun, x, **kw):
+        constraint = kw["constraints"][0]
+        slopes.append(float(constraint.jac(x)[0, 0]))
+        if len(slopes) == 1:
+            for nit, point in enumerate((start, stopped), 1):
+                state = SimpleNamespace(fun=0., nit=nit, constr_violation=1.,
+                                        jac=[constraint.jac(point)])
+                assert bool(kw["callback"](point, state)) == (nit == 2)
+            return SimpleNamespace(x=stopped, nit=2, success=False)
+        np.testing.assert_array_equal(x, stopped)
+        assert kw["options"]["maxiter"] == 1
+        return minimize(fun, x, **kw)
+
+    monkeypatch.setattr(scipy.optimize, "minimize", solve)
+    row = NonlinearConstraint(lambda x: -jnp.log(x[0]), upper=0.)
+    result = solve_trust_constr(lambda x: .5*(x[0]-2.)**2, start, [row],
+                                maxiter=3, compute_postfit=False)
+    assert slopes == [-4., -2.**16]
+    assert not result["success"] and result["nit"] == 3
+
+
+def test_second_polish_requires_a_binding_bound(monkeypatch):
+    """An interior Newton iterate cannot start a second tangent step."""
+    import jax.numpy as jnp
+    from rabbit_jax.constraints import solve_trust_constr
+
+    _stall_barrier(monkeypatch, 1.)
+
+    # The first Newton step reaches -1/8 in the interior. A second
+    # free step would reach the exact minimum at -1/16.
+    def loss(x):
+        return .5*(x[0]+.0625)**2 - jnp.minimum(x[0]+.125, 0.)**3/3.
+
+    start = [-.375]
+    points = []
+    result = solve_trust_constr(loss, start, [LinearConstraint({"x": 1.}, upper=0.)],
+                                parms=["x"], compute_postfit=False,
+                                maxiter=4, on_iterate=points.append)
+    assert not result["success"] and result["nit"] == 2
+    np.testing.assert_array_equal(result["x"], start)
+    np.testing.assert_array_equal(points, [start, start])

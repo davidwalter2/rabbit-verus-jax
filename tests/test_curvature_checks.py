@@ -1163,3 +1163,46 @@ def test_matrix_free_cycle_respects_scaled_residual(monkeypatch):
     expected = 1.e-6 * np.linalg.norm(scale*g)/scale.max()
     assert expected < .02 * np.linalg.norm(r)
     assert targets == pytest.approx([expected], abs=0.)
+
+
+def test_weak_search_threshold_and_curvature(monkeypatch):
+    """Weight the residual by the distance and recheck the direction."""
+    from rabbit_jax.saturated_projection import _residual_distance_ok
+
+    calls = []
+
+    def solve(op, rhs, **kwargs):
+        calls.append(kwargs["atol"])
+        return np.array([0., 1.]), 0
+
+    monkeypatch.setattr("scipy.sparse.linalg.cg", solve)
+    floor = np.finfo(float).eps**(2./3.)
+    score = np.array([1., 0.])
+    residual = np.array([0., 4.*floor])
+    step = score - residual
+    # Both calls have the same score and step. With weights 1/8
+    # and 1/2 only the second should trigger the residual search.
+    assert _residual_distance_ok(np.eye(2), score, step, residual, .5, 64, 32.)
+    assert not calls
+    assert _residual_distance_ok(np.eye(2), score, step, residual, .5, 64, 2.)
+    assert calls == [2.*floor]
+    for curvature in (-1., 0., np.inf):
+        assert not _residual_distance_ok(np.diag([1., curvature]), score, step,
+                                         residual, .5, 64, 2.)
+
+
+@pytest.mark.parametrize("converged", [False, True])
+def test_diagonal_correction_skips_orthogonal_cycle(monkeypatch, converged):
+    """A retry on independent parameters stays on preconditioned CG."""
+    from scipy.sparse.linalg import LinearOperator
+    from rabbit_jax.saturated_projection import _retry_scaled_cg
+
+    n = 1025
+    diagonal = np.linspace(.5, 2., n)
+    H = LinearOperator((n, n), matvec=lambda v: diagonal*v, dtype=float)
+    rhs = np.ones(n)
+    monkeypatch.setattr("scipy.sparse.linalg.gmres",
+                        lambda *a, **k: pytest.fail("cycle on a diagonal Hessian"))
+    step, status, _ = _retry_scaled_cg(H, rhs, rhs, converged=converged, spare=320)
+    assert status == 0
+    np.testing.assert_allclose(step, rhs/diagonal, rtol=1.e-12)
