@@ -3296,3 +3296,98 @@ def test_wrong_sign_after_refinement(monkeypatch, side, precondition, edm, budge
     np.testing.assert_allclose(fit["x"], [target if budget == 3 else 0.], atol=1.e-15)
     if not success:
         assert fit["status"] == 0 and "multiplier sign" in fit["message"]
+
+
+@pytest.mark.parametrize("power", [-80, 0, 60])
+@pytest.mark.parametrize("large", [False, True])
+@pytest.mark.parametrize("decrease,ok", [(.99e-5, True), (1.01e-5, False)])
+def test_total_barrier_distance(monkeypatch, power, large, decrease, ok):
+    """Two inequalities can jointly hide more loss than either one alone."""
+    import jax.numpy as jnp
+    import scipy.sparse.linalg
+    from rabbit_jax.constraints import solve_trust_constr
+
+    # The first coordinate has an interior minimum. The second has
+    # its minimum at the upper bound, with an exact loss difference
+    # of .5*slack*(1+slack). The third is held by an equality.
+    slack = 2.4e-6 if large else 1.3e-5
+    gain = .5*slack*(1.+slack)
+    shift = np.sqrt(2.*(decrease-gain))
+    first_gap = 1.6e-5 if large else 8.5e-6
+    second_gap = slack*(.5+slack)
+    assert (first_gap > 1.e-5) == large
+    assert 0. < second_gap < 1.e-5 < first_gap + second_gap
+    assert decrease-gain < 1.e-5
+    _stall_barrier(monkeypatch, [first_gap/.1, .5+slack, .5])
+    unit = 2.**power
+    bounds = LinearConstraint(np.diag([unit, 1./unit, 1.]),
+                              lower=[-np.inf, -np.inf, 0.], upper=[unit*.1, 0., 0.],
+                              names=["x", "y", "held"])
+    start = [0., -slack, 0.]
+    cg = scipy.sparse.linalg.cg
+    calls = []
+
+    def solve(operator, rhs, **kw):
+        calls.append(kw["maxiter"])
+        return cg(operator, rhs, **kw)
+
+    monkeypatch.setattr(scipy.sparse.linalg, "cg", solve)
+    result = solve_trust_constr(
+        lambda x: .5*jnp.sum((x + jnp.array([shift, -.5, -.5]))**2),
+        start, [bounds], parms=["x", "y", "held"], maxiter=4, compute_postfit=False)
+    assert result["success"] == ok
+    assert result["nit"] == 2 and result["hess"] is None
+    np.testing.assert_array_equal(result["x"], start)
+    assert calls == ([510] if ok else [510, 510])
+    if not ok:
+        assert result["status"] == 0 and "Unresolved inequality" in result["message"]
+
+
+@pytest.mark.parametrize("case,ok,solves", [
+    ("missing", False, 2), ("both", False, 1), ("tied", True, 1), ("small", True, 0),
+])
+def test_total_barrier_distance_selection(monkeypatch, case, ok, solves):
+    """Drop missing endpoints, release tied maxima, and skip small totals."""
+    import jax.numpy as jnp
+    import scipy.optimize
+    import scipy.sparse.linalg
+    from rabbit_jax.constraints import BoundsConstraint, solve_trust_constr
+
+    minimize = scipy.optimize.minimize
+    cg = scipy.sparse.linalg.cg
+    weight = {"small": 4.e-5, "both": 2.e-4}.get(case, 6.e-5)
+    reverse = case in ("missing", "both")
+    shift = .005 if reverse else .001
+    rhs = []
+    calls = []
+
+    def stalled(*args, **kwargs):
+        kwargs["options"] = dict(kwargs["options"], maxiter=1)
+        result = minimize(*args, **kwargs)
+        result.status, result.success = 2, True
+        # After refinement a wrong sign may cancel the first component
+        # of the gradient while the other inequality keeps a finite gap.
+        result.v[0][:] = weight
+        if calls and reverse:
+            result.v[0][0] = -shift
+        calls.append(result.v[0].copy())
+        return result
+
+    def solve(operator, residual, **kw):
+        rhs.append(residual.copy())
+        return cg(operator, residual, **kw)
+
+    monkeypatch.setattr(scipy.optimize, "minimize", stalled)
+    monkeypatch.setattr(scipy.sparse.linalg, "cg", solve)
+    bounds = BoundsConstraint(indices=[0, 1], lower=[-np.inf]*2, upper=[.1]*2)
+    result = solve_trust_constr(
+        lambda x: .5*jnp.sum((x + jnp.array([shift, 0.]))**2),
+        np.zeros(2), [bounds], compute_postfit=False, maxiter=4)
+    assert result["success"] == ok
+    assert result["nit"] == len(calls) == 2
+    assert len(rhs) == solves
+    if case in ("tied", "both"):
+        np.testing.assert_array_equal(rhs[0], [shift, 0.])
+    elif case == "missing":
+        np.testing.assert_array_equal(rhs[0], [shift, weight])
+        np.testing.assert_array_equal(rhs[1], [shift, 0.])

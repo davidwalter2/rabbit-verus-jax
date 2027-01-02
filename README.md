@@ -707,7 +707,11 @@ tangent EDM below `1e-5`. Without a postfit Hessian, Rabbit checks any
 remaining gap above `1e-5` in loss units by dropping the corresponding
 multipliers and keeping the other forces, including equalities. The
 estimated decrease must be below `1e-5` using the same 512-product
-distance check as for a wrong sign. Other inactive inequalities can
+distance check as for a wrong sign. With several gaps, the check adds
+the sum of `|multiplier| × slack` for the retained inequalities to the
+estimated decrease. If only the sum reaches the limit, Rabbit first
+drops the largest gap terms. It never retains a force pointing to a
+missing endpoint in this multiple-gap check. Other inactive inequalities can
 still carry small residual forces. If the measured distance is too
 large and another inequality carries a force, Rabbit can check the
 distance without any inequality forces. Each check can need the same

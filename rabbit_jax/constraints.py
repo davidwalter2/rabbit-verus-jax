@@ -3114,16 +3114,34 @@ def solve_trust_constr(
                 # distance without those forces before rejecting.
                 bad = False
                 if not corrected:
-                    drop, _ = _barrier_rows(last_res, lower, upper, last_live, _BARRIER_EDM_TOL)
+                    drop, gap = _barrier_rows(last_res, lower, upper, last_live, _BARRIER_EDM_TOL)
+                    inequalities = lower[last_live] < upper[last_live]
+                    force = np.abs(last_res.v[0])
+                    charged = inequalities & (force > 0.) & (gap > 0.)
+                    retained = 0.
+                    if np.count_nonzero(charged) > 1:
+                        # The linearized dual bound includes the gaps
+                        # of all retained inequality forces. A sign
+                        # pointing to an infinite bound cannot be kept.
+                        drop |= charged & ~np.isfinite(gap)
+                        keep = charged & ~drop
+                        terms = np.zeros_like(gap)
+                        # Finite retained terms are individually at
+                        # most the distance tolerance.
+                        terms[keep] = force[keep] * gap[keep]
+                        if not drop.any() and terms.sum() >= _BARRIER_EDM_TOL:
+                            # Try releasing the largest terms even when
+                            # no single one reaches the threshold.
+                            drop = terms == terms.max()
+                        retained = terms[~drop].sum()
                     if drop.any():
-                        distance = _release_distance(drop, refined)
+                        distance = _release_distance(drop, refined) + retained
                         if _BARRIER_EDM_TOL <= distance < np.inf:
                             # Other slack inequalities can still carry enough
                             # spurious force to dominate the distance. Check
                             # the larger space without any inequality forces,
                             # retaining equalities. A small decrease even there
                             # suffices. Never retry an unconfirmed solve.
-                            inequalities = lower[last_live] < upper[last_live]
                             if np.any(inequalities & ~drop & (last_res.v[0] != 0.)):
                                 # Both equations can involve the same
                                 # long correlation chain. Give each its
